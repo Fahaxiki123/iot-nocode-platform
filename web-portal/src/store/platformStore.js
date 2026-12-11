@@ -7,23 +7,23 @@ import {
 export const ACCOUNT_OPTIONS = [
   {
     account: 'admin',
-    label: 'admin · 全局管理员 (全部站点)',
-    shortLabel: '全局管理员 (全部站点)',
-    roleBadge: '全局视野 · ALL',
+    label: '全部站点（管理员视角）',
+    shortLabel: '全部站点',
+    roleBadge: '全部站点',
     allowedGroups: ['SITE_GROUP_A', 'SITE_GROUP_B']
   },
   {
     account: 'operator_site_a',
-    label: 'operator_site_a · 一区站点专员 (仅 SITE_GROUP_A)',
-    shortLabel: '一区专员 · SITE_GROUP_A',
-    roleBadge: '数据隔离 · 仅一区(A)',
+    label: '一区站点（浙北片区）',
+    shortLabel: '一区站点',
+    roleBadge: '仅一区站点',
     allowedGroups: ['SITE_GROUP_A']
   },
   {
     account: 'operator_site_b',
-    label: 'operator_site_b · 二区站点专员 (仅 SITE_GROUP_B)',
-    shortLabel: '二区专员 · SITE_GROUP_B',
-    roleBadge: '数据隔离 · 仅二区(B)',
+    label: '二区站点（皖南片区）',
+    shortLabel: '二区站点',
+    roleBadge: '仅二区站点',
     allowedGroups: ['SITE_GROUP_B']
   }
 ];
@@ -32,27 +32,27 @@ export const RECEIPT_META = {
   applied_confirmed: {
     label: '已生效',
     badgeClass: 'badge-online',
-    desc: '14+4N 收到同 SeqID 执行回执确认'
+    desc: '设备已执行并返回确认回执'
   },
   verified_readback: {
-    label: '当前值已核对',
+    label: '数值已核对',
     badgeClass: 'badge-info',
-    desc: '10+4N 无请求号，通过后续上报值回读比对一致'
+    desc: '已通过设备最新上报状态核对一致'
   },
   unknown_or_timeout: {
-    label: '本次执行未知 / 超时',
+    label: '未收到响应（超时）',
     badgeClass: 'badge-warn',
-    desc: '规定时间内未收到同号回执或回读值未吻合'
+    desc: '规定时间内未收到设备回执，请核查现场网络'
   },
   rejected_offline: {
-    label: '离线禁控拒绝',
+    label: '设备离线·已禁控',
     badgeClass: 'badge-alarm',
-    desc: '终端处于离线状态，网关 HTTP 409 拒绝盲控'
+    desc: '设备当前处于离线状态，系统已自动禁止远程控制'
   },
   pending: {
-    label: '等待回执...',
+    label: '等待响应',
     badgeClass: 'badge-purple',
-    desc: '指令已发出，正在等待终端同号回执或回读'
+    desc: '指令已发送，正在等待设备响应确认'
   }
 };
 
@@ -461,10 +461,11 @@ const seed = createSeedDemoData();
 
 export const store = reactive({
   currentAccount: 'admin',
-  activeTab: 'gis', // Start on or switch cleanly across: 'protocol' | 'nocode' | 'grid' | 'canvas' | 'gis'
+  activeTab: 'grid', // Default landing page: 运行总览 ('grid' | 'canvas' | 'gis' | 'nocode' | 'protocol')
   selectedTerminalAddr: '0x0101',
-  nocodeSubTab: 'schema', // 'schema' | 'mapping' | 'ledger' | 'query'
-  ledgerEntityTab: 'terminals', // 'projects' | 'sites' | 'terminals' | 'maintenance_records'
+  gisOpenDetailAddr: '',
+  nocodeSubTab: 'query', // Default in 数据与台账: 'query' | 'ledger' | 'schema'
+  ledgerEntityTab: 'terminals', // 'terminals' | 'sites' | 'projects' | 'maintenance_records'
   ledgerFilterAddr: '',
 
   // Connectivity state
@@ -584,14 +585,14 @@ export const selectedTerminal = computed(() => {
  */
 export function getControlLockState(terminal) {
   if (!terminal) {
-    return { locked: true, reason: '未选择终端 · 禁止盲控' };
+    return { locked: true, reason: '未选择设备，无法执行远程控制' };
   }
   const channelAlive = store.apiConnected ? store.wsConnected : store.standaloneSandboxWs;
   if (!channelAlive) {
-    return { locked: true, reason: '实时 WebSocket 通道断开 · 禁止盲控' };
+    return { locked: true, reason: '实时连接已断开，已禁止远程控制' };
   }
   if (terminal.onlineStatus !== 'online') {
-    return { locked: true, reason: '终端离线 · 禁止盲控' };
+    return { locked: true, reason: '设备当前离线，已禁止远程控制' };
   }
   return { locked: false, reason: '' };
 }
@@ -1413,6 +1414,9 @@ export async function switchActiveAccount(account) {
 
 export function drillDownToTerminal(deviceAddr, targetTab, options = {}) {
   store.selectedTerminalAddr = normalizeAddr(deviceAddr);
+  if (targetTab === 'gis') {
+    store.gisOpenDetailAddr = store.selectedTerminalAddr;
+  }
   if (targetTab === 'nocode') {
     store.nocodeSubTab = options.nocodeSubTab || 'ledger';
     store.ledgerEntityTab = options.ledgerEntityTab || 'maintenance_records';
