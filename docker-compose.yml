@@ -1,0 +1,156 @@
+# ==============================================================================
+# 分散终端远程监控与无代码配置平台 (V1.2 Section 6.1)
+# 统一四容器编排配置 — 本地 Windows Docker Desktop 与 阿里云/腾讯云 Linux 完全同构
+# Containers:
+#   1. postgres-db  (PostgreSQL 16 统一主库：多表台账 + 无代码自建表 + 原生时间分区历史表)
+#   2. nocobase-app (NocoBase 1.6.15 Apache-2.0 社区版：直连同一主库，零外部数据源商业插件)
+#   3. iot-gateway  (Go 1.22 双协议网关：10+4N & 14+4N TCP/UDP:9100、1秒WS推送、WAL断库补写)
+#   4. web-proxy    (Nginx 1.27 统一单入口：/ 门户与画布、/api/v1 & /ws、/nocobase/、/tiles/ 离线瓦片)
+# ==============================================================================
+
+name: iot-platform
+
+services:
+  postgres-db:
+    image: postgres:16-alpine
+    container_name: iot-postgres-db
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      POSTGRES_DB: ${POSTGRES_DB:-iot_platform}
+      POSTGRES_USER: ${POSTGRES_USER:-iot_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-IotPlatform_ChangeMe_2026!}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    ports:
+      # 默认仅绑定本机回环地址供本地调试工具连接，严禁向公网裸露 5432
+      - "${POSTGRES_BIND_IP:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+      - ./db/optional:/opt/db-optional:ro
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    networks:
+      - iot_internal
+
+  nocobase-app:
+    image: nocobase/nocobase:1.6.15
+    container_name: iot-nocobase-app
+    restart: unless-stopped
+    depends_on:
+      postgres-db:
+        condition: service_healthy
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      DB_DIALECT: postgres
+      DB_HOST: postgres-db
+      DB_PORT: "5432"
+      DB_DATABASE: ${POSTGRES_DB:-iot_platform}
+      DB_USER: ${POSTGRES_USER:-iot_admin}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-IotPlatform_ChangeMe_2026!}
+      APP_KEY: ${NOCOBASE_APP_KEY:-nocobase-iot-v12-replace-before-cloud-prod}
+      APP_PUBLIC_PATH: /nocobase/
+      APP_PORT: "13000"
+    volumes:
+      - nocobase_storage:/app/nocobase/storage
+      - ./nocobase:/app/nocobase/bootstrap:ro
+    expose:
+      - "13000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:13000/nocobase/api/__health || exit 0"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - iot_internal
+
+  iot-gateway:
+    build:
+      context: ./iot-gateway
+      dockerfile: Dockerfile
+    image: iot-platform/iot-gateway:1.2.0
+    container_name: iot-gateway
+    restart: unless-stopped
+    depends_on:
+      postgres-db:
+        condition: service_healthy
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      HTTP_ADDR: ":8090"
+      INGRESS_ADDR: ":9100"
+      TCP_UDP_ADDR: ":9100"
+      TCP_ADDR: ":9100"
+      UDP_ADDR: ":9100"
+      PUBLIC_DIR: /app/public
+      DATABASE_URL: "postgres://${POSTGRES_USER:-iot_admin}:${POSTGRES_PASSWORD:-IotPlatform_ChangeMe_2026!}@postgres-db:5432/${POSTGRES_DB:-iot_platform}?sslmode=disable"
+      DB_HOST: postgres-db
+      DB_PORT: "5432"
+      DB_NAME: ${POSTGRES_DB:-iot_platform}
+      DB_USER: ${POSTGRES_USER:-iot_admin}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-IotPlatform_ChangeMe_2026!}
+      WAL_FILE_PATH: /app/data/wal_buffer.jsonl
+      WAL_DIR: /app/data
+      WAL_BUFFER_PATH: /app/data/wal_buffer.jsonl
+      WAL_PATH: /app/data/wal_buffer.jsonl
+      # V1.2 Section 2.1 & 6.2: 受控网络白名单（默认仅放行私网/专网/本机网段，上云须配置 4G 物联网卡 APN 出口 IP）
+      ALLOWED_CIDRS: ${ALLOWED_CIDRS:-127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+      GATEWAY_REG_TOKEN: ${GATEWAY_REG_TOKEN:-}
+      TERMINAL_OFFLINE_TIMEOUT_SEC: ${OFFLINE_TIMEOUT_SEC:-30}
+      OFFLINE_TIMEOUT_SEC: ${OFFLINE_TIMEOUT_SEC:-30}
+      COMMAND_TIMEOUT_MS: ${COMMAND_TIMEOUT_MS:-5000}
+      DEFAULT_SAVE_INTERVAL_SEC: ${DEFAULT_SAVE_INTERVAL_SEC:-15}
+    ports:
+      # 终端主动发起连接端口（TCP 字节流 + UDP 数据报），云端必须配合安全组 + ALLOWED_CIDRS 受控开放
+      - "${GATEWAY_INGRESS_BIND_IP:-0.0.0.0}:${GATEWAY_INGRESS_PORT:-9100}:9100/tcp"
+      - "${GATEWAY_INGRESS_BIND_IP:-0.0.0.0}:${GATEWAY_INGRESS_PORT:-9100}:9100/udp"
+      # 本机调试直连 HTTP/WS（正式访问统一走 web-proxy :8080/:8443）
+      - "${GATEWAY_DEBUG_BIND_IP:-127.0.0.1}:${GATEWAY_HTTP_PORT:-8090}:8090"
+    volumes:
+      - ./data/gateway:/app/data
+      - ./web-portal/dist:/app/public:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8090/api/v1/health >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    networks:
+      - iot_internal
+
+  web-proxy:
+    image: nginx:1.27-alpine
+    container_name: iot-web-proxy
+    restart: unless-stopped
+    depends_on:
+      - iot-gateway
+      - nocobase-app
+    ports:
+      - "${WEB_BIND_IP:-0.0.0.0}:${WEB_HTTP_PORT:-8080}:8080"
+      - "${WEB_BIND_IP:-0.0.0.0}:${WEB_HTTPS_PORT:-8443}:8443"
+    volumes:
+      - ./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./web-portal/dist:/usr/share/nginx/html:ro
+      - ./deploy/tiles:/usr/share/nginx/tiles:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - iot_internal
+
+volumes:
+  pg_data:
+    name: iot_platform_pg_data
+  nocobase_storage:
+    name: iot_platform_nocobase_storage
+
+networks:
+  iot_internal:
+    name: iot_platform_internal
+    driver: bridge

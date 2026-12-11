@@ -1,0 +1,750 @@
+{
+  "$schema": "https://docs.nocobase.com/schemas/collections-bootstrap-v1.6.json",
+  "meta": {
+    "platform": "分散终端远程监控与无代码配置平台 V1.2",
+    "nocobaseVersion": "1.6.15",
+    "edition": "Apache-2.0 Community Edition",
+    "dataSourceKey": "main",
+    "database": "iot_platform",
+    "dialect": "postgres",
+    "schema": "public",
+    "commercialExternalDbPluginRequired": false,
+    "description": "NocoBase 社区版直接以统一 PostgreSQL 16 (iot_platform) 作为主数据源 (main)，零商业外部数据源插件直接纳管四级关系台账、分区遥测历史与无代码字段元数据。"
+  },
+  "collections": [
+    {
+      "name": "projects",
+      "title": "项目台账 (projects)",
+      "tableName": "projects",
+      "schema": "public",
+      "inherit": false,
+      "hidden": false,
+      "autoGenId": true,
+      "createdAt": "created_at",
+      "updatedAt": "updated_at",
+      "sortable": false,
+      "filterTargetKey": "id",
+      "fields": [
+        {
+          "name": "id",
+          "type": "bigInt",
+          "autoIncrement": true,
+          "primaryKey": true,
+          "allowNull": false,
+          "interface": "id",
+          "uiSchema": { "title": "项目ID", "x-component": "InputNumber", "x-read-pretty": true }
+        },
+        {
+          "name": "code",
+          "type": "string",
+          "unique": true,
+          "allowNull": false,
+          "interface": "input",
+          "uiSchema": { "title": "项目编码", "x-component": "Input", "required": true }
+        },
+        {
+          "name": "name",
+          "type": "string",
+          "allowNull": false,
+          "interface": "input",
+          "uiSchema": { "title": "项目名称", "x-component": "Input", "required": true }
+        },
+        {
+          "name": "region",
+          "type": "string",
+          "interface": "input",
+          "uiSchema": { "title": "所属区域", "x-component": "Input" }
+        },
+        {
+          "name": "owner_org",
+          "type": "string",
+          "interface": "input",
+          "uiSchema": { "title": "业主/运维单位", "x-component": "Input" }
+        },
+        {
+          "name": "remark",
+          "type": "text",
+          "interface": "textarea",
+          "uiSchema": { "title": "备注说明", "x-component": "Input.TextArea" }
+        },
+        {
+          "name": "sites",
+          "type": "hasMany",
+          "target": "sites",
+          "foreignKey": "project_id",
+          "sourceKey": "id",
+          "interface": "o2m",
+          "uiSchema": { "title": "下辖站点列表", "x-component": "AssociationField" }
+        },
+        {
+          "name": "terminals",
+          "type": "hasMany",
+          "target": "terminals",
+          "foreignKey": "project_id",
+          "sourceKey": "id",
+          "interface": "o2m",
+          "uiSchema": { "title": "项目关联终端", "x-component": "AssociationField" }
+        },
+        {
+          "name": "created_at",
+          "type": "date",
+          "field": "created_at",
+          "interface": "createdAt",
+          "uiSchema": { "title": "创建时间", "x-component": "DatePicker", "x-read-pretty": true }
+        },
+        {
+          "name": "updated_at",
+          "type": "date",
+          "field": "updated_at",
+          "interface": "updatedAt",
+          "uiSchema": { "title": "更新时间", "x-component": "DatePicker", "x-read-pretty": true }
+        }
+      ]
+    },
+    {
+      "name": "sites",
+      "title": "站点台账 (sites)",
+      "tableName": "sites",
+      "schema": "public",
+      "autoGenId": true,
+      "createdAt": "created_at",
+      "updatedAt": "updated_at",
+      "filterTargetKey": "id",
+      "fields": [
+        {
+          "name": "id",
+          "type": "bigInt",
+          "autoIncrement": true,
+          "primaryKey": true,
+          "allowNull": false,
+          "interface": "id",
+          "uiSchema": { "title": "站点ID", "x-component": "InputNumber", "x-read-pretty": true }
+        },
+        {
+          "name": "project_id",
+          "type": "bigInt",
+          "allowNull": false,
+          "interface": "integer",
+          "uiSchema": { "title": "所属项目ID", "x-component": "InputNumber" }
+        },
+        {
+          "name": "project",
+          "type": "belongsTo",
+          "target": "projects",
+          "foreignKey": "project_id",
+          "targetKey": "id",
+          "interface": "m2o",
+          "uiSchema": {
+            "title": "所属项目",
+            "x-component": "AssociationField",
+            "x-component-props": { "fieldNames": { "label": "name", "value": "id" } }
+          }
+        },
+        {
+          "name": "code",
+          "type": "string",
+          "unique": true,
+          "allowNull": false,
+          "interface": "input",
+          "uiSchema": { "title": "站点编码", "x-component": "Input", "required": true }
+        },
+        {
+          "name": "name",
+          "type": "string",
+          "allowNull": false,
+          "interface": "input",
+          "uiSchema": { "title": "站点名称", "x-component": "Input", "required": true }
+        },
+        {
+          "name": "address",
+          "type": "string",
+          "interface": "input",
+          "uiSchema": { "title": "详细地址", "x-component": "Input" }
+        },
+        {
+          "name": "site_group",
+          "type": "string",
+          "allowNull": false,
+          "defaultValue": "SITE_GROUP_A",
+          "interface": "select",
+          "uiSchema": {
+            "title": "权限隔离站点组",
+            "x-component": "Select",
+            "required": true,
+            "enum": [
+              { "value": "SITE_GROUP_A", "label": "一区站点组 (SITE_GROUP_A - 浙北片区)", "color": "blue" },
+              { "value": "SITE_GROUP_B", "label": "二区站点组 (SITE_GROUP_B - 皖南片区)", "color": "green" }
+            ]
+          }
+        },
+        {
+          "name": "contact_person",
+          "type": "string",
+          "interface": "input",
+          "uiSchema": { "title": "现场负责人", "x-component": "Input" }
+        },
+        {
+          "name": "terminals",
+          "type": "hasMany",
+          "target": "terminals",
+          "foreignKey": "site_id",
+          "sourceKey": "id",
+          "interface": "o2m",
+          "uiSchema": { "title": "站点下挂终端", "x-component": "AssociationField" }
+        },
+        {
+          "name": "maintenance_records",
+          "type": "hasMany",
+          "target": "maintenance_records",
+          "foreignKey": "site_id",
+          "sourceKey": "id",
+          "interface": "o2m",
+          "uiSchema": { "title": "站点检修记录", "x-component": "AssociationField" }
+        },
+        {
+          "name": "created_at",
+          "type": "date",
+          "field": "created_at",
+          "interface": "createdAt",
+          "uiSchema": { "title": "创建时间", "x-component": "DatePicker", "x-read-pretty": true }
+        },
+        {
+          "name": "updated_at",
+          "type": "date",
+          "field": "updated_at",
+          "interface": "updatedAt",
+          "uiSchema": { "title": "更新时间", "x-component": "DatePicker", "x-read-pretty": true }
+        }
+      ]
+    },
+    {
+      "name": "terminals",
+      "title": "分散终端台账 (terminals)",
+      "tableName": "terminals",
+      "schema": "public",
+      "autoGenId": true,
+      "createdAt": "created_at",
+      "updatedAt": "updated_at",
+      "filterTargetKey": "id",
+      "fields": [
+        {
+          "name": "id",
+          "type": "bigInt",
+          "autoIncrement": true,
+          "primaryKey": true,
+          "allowNull": false,
+          "interface": "id",
+          "uiSchema": { "title": "终端ID", "x-component": "InputNumber", "x-read-pretty": true }
+        },
+        {
+          "name": "device_addr",
+          "type": "string",
+          "unique": true,
+          "allowNull": false,
+          "interface": "input",
+          "uiSchema": { "title": "设备地址(Hex)", "x-component": "Input", "required": true }
+        },
+        {
+          "name": "name",
+          "type": "string",
+          "allowNull": false,
+          "interface": "input",
+          "uiSchema": { "title": "终端名称", "x-component": "Input", "required": true }
+        },
+        {
+          "name": "project_id",
+          "type": "bigInt",
+          "interface": "integer",
+          "uiSchema": { "title": "项目ID", "x-component": "InputNumber" }
+        },
+        {
+          "name": "project",
+          "type": "belongsTo",
+          "target": "projects",
+          "foreignKey": "project_id",
+          "targetKey": "id",
+          "interface": "m2o",
+          "uiSchema": {
+            "title": "所属项目",
+            "x-component": "AssociationField",
+            "x-component-props": { "fieldNames": { "label": "name", "value": "id" } }
+          }
+        },
+        {
+          "name": "site_id",
+          "type": "bigInt",
+          "interface": "integer",
+          "uiSchema": { "title": "站点ID", "x-component": "InputNumber" }
+        },
+        {
+          "name": "site",
+          "type": "belongsTo",
+          "target": "sites",
+          "foreignKey": "site_id",
+          "targetKey": "id",
+          "interface": "m2o",
+          "uiSchema": {
+            "title": "所属站点",
+            "x-component": "AssociationField",
+            "x-component-props": { "fieldNames": { "label": "name", "value": "id" } }
+          }
+        },
+        {
+          "name": "protocol_version",
+          "type": "string",
+          "defaultValue": "14+4N",
+          "interface": "select",
+          "uiSchema": {
+            "title": "协议版本",
+            "x-component": "Select",
+            "enum": [
+              { "value": "14+4N", "label": "新版 14+4N (含帧长+SeqID+CRC16)", "color": "cyan" },
+              { "value": "10+4N", "label": "旧版 10+4N (存量兼容+回读核对)", "color": "orange" }
+            ]
+          }
+        },
+        {
+          "name": "template_id",
+          "type": "string",
+          "interface": "input",
+          "uiSchema": { "title": "绑定协议模板ID", "x-component": "Input" }
+        },
+        {
+          "name": "lon",
+          "type": "double",
+          "interface": "number",
+          "uiSchema": {
+            "title": "经度 (WGS-84)",
+            "x-component": "InputNumber",
+            "x-component-props": { "step": 0.000001, "precision": 6 }
+          }
+        },
+        {
+          "name": "lat",
+          "type": "double",
+          "interface": "number",
+          "uiSchema": {
+            "title": "纬度 (WGS-84)",
+            "x-component": "InputNumber",
+            "x-component-props": { "step": 0.000001, "precision": 6 }
+          }
+        },
+        {
+          "name": "coord_system",
+          "type": "string",
+          "defaultValue": "WGS84",
+          "interface": "select",
+          "uiSchema": {
+            "title": "坐标系",
+            "x-component": "Select",
+            "enum": [
+              { "value": "WGS84", "label": "WGS-84 (GPS原始标准坐标)" },
+              { "value": "GCJ02", "label": "GCJ-02 (国测局火星坐标)" },
+              { "value": "BD09",  "label": "BD-09 (百度坐标)" }
+            ]
+          }
+        },
+        {
+          "name": "manual_coord_override",
+          "type": "boolean",
+          "defaultValue": false,
+          "interface": "checkbox",
+          "uiSchema": { "title": "锁定人工校准坐标(防上报覆盖)", "x-component": "Checkbox" }
+        },
+        {
+          "name": "location_updated_at",
+          "type": "date",
+          "interface": "datetime",
+          "uiSchema": { "title": "位置最后更新时间", "x-component": "DatePicker", "x-read-pretty": true }
+        },
+        {
+          "name": "online_status",
+          "type": "string",
+          "defaultValue": "offline",
+          "interface": "select",
+          "uiSchema": {
+            "title": "在线状态",
+            "x-component": "Select",
+            "enum": [
+              { "value": "online",  "label": "在线正常", "color": "success" },
+              { "value": "alarm",   "label": "在线告警", "color": "error" },
+              { "value": "offline", "label": "离线失联(禁止盲控)", "color": "default" }
+            ]
+          }
+        },
+        {
+          "name": "last_seen_at",
+          "type": "date",
+          "interface": "datetime",
+          "uiSchema": { "title": "最后通信时间", "x-component": "DatePicker", "x-read-pretty": true }
+        },
+        {
+          "name": "latest_metrics",
+          "type": "json",
+          "interface": "json",
+          "uiSchema": { "title": "最新秒级指标快照(JSONB)", "x-component": "Input.JSON" }
+        },
+        {
+          "name": "firmware_ver",
+          "type": "string",
+          "interface": "input",
+          "uiSchema": { "title": "固件版本", "x-component": "Input" }
+        },
+        {
+          "name": "remark",
+          "type": "text",
+          "interface": "textarea",
+          "uiSchema": { "title": "台账备注", "x-component": "Input.TextArea" }
+        },
+        {
+          "name": "maintenance_records",
+          "type": "hasMany",
+          "target": "maintenance_records",
+          "foreignKey": "terminal_id",
+          "sourceKey": "id",
+          "interface": "o2m",
+          "uiSchema": { "title": "历史检修记录", "x-component": "AssociationField" }
+        },
+        {
+          "name": "telemetry_records",
+          "type": "hasMany",
+          "target": "telemetry_records",
+          "foreignKey": "terminal_id",
+          "sourceKey": "id",
+          "interface": "o2m",
+          "uiSchema": { "title": "历史遥测曲线记录", "x-component": "AssociationField" }
+        }
+      ]
+    },
+    {
+      "name": "maintenance_records",
+      "title": "现场检修记录 (maintenance_records)",
+      "tableName": "maintenance_records",
+      "schema": "public",
+      "autoGenId": true,
+      "createdAt": "created_at",
+      "updatedAt": false,
+      "filterTargetKey": "id",
+      "fields": [
+        {
+          "name": "id",
+          "type": "bigInt",
+          "autoIncrement": true,
+          "primaryKey": true,
+          "allowNull": false,
+          "interface": "id",
+          "uiSchema": { "title": "记录ID", "x-component": "InputNumber", "x-read-pretty": true }
+        },
+        {
+          "name": "terminal_id",
+          "type": "bigInt",
+          "allowNull": false,
+          "interface": "integer",
+          "uiSchema": { "title": "终端ID", "x-component": "InputNumber" }
+        },
+        {
+          "name": "terminal",
+          "type": "belongsTo",
+          "target": "terminals",
+          "foreignKey": "terminal_id",
+          "targetKey": "id",
+          "interface": "m2o",
+          "uiSchema": {
+            "title": "关联终端",
+            "x-component": "AssociationField",
+            "x-component-props": { "fieldNames": { "label": "name", "value": "id" } }
+          }
+        },
+        {
+          "name": "site_id",
+          "type": "bigInt",
+          "interface": "integer",
+          "uiSchema": { "title": "站点ID", "x-component": "InputNumber" }
+        },
+        {
+          "name": "site",
+          "type": "belongsTo",
+          "target": "sites",
+          "foreignKey": "site_id",
+          "targetKey": "id",
+          "interface": "m2o",
+          "uiSchema": {
+            "title": "所属站点",
+            "x-component": "AssociationField",
+            "x-component-props": { "fieldNames": { "label": "name", "value": "id" } }
+          }
+        },
+        {
+          "name": "maintainer",
+          "type": "string",
+          "allowNull": false,
+          "interface": "input",
+          "uiSchema": { "title": "检修人", "x-component": "Input", "required": true }
+        },
+        {
+          "name": "record_type",
+          "type": "string",
+          "defaultValue": "routine",
+          "interface": "select",
+          "uiSchema": {
+            "title": "检修类别",
+            "x-component": "Select",
+            "enum": [
+              { "value": "routine",     "label": "例行巡检", "color": "blue" },
+              { "value": "calibration", "label": "传感器/坐标标定", "color": "cyan" },
+              { "value": "repair",      "label": "故障抢修", "color": "orange" },
+              { "value": "emergency",   "label": "应急处置", "color": "red" }
+            ]
+          }
+        },
+        {
+          "name": "summary",
+          "type": "text",
+          "interface": "textarea",
+          "uiSchema": { "title": "检修处理纪要", "x-component": "Input.TextArea" }
+        },
+        {
+          "name": "handled_at",
+          "type": "date",
+          "interface": "datetime",
+          "uiSchema": { "title": "现场处置时间", "x-component": "DatePicker" }
+        },
+        {
+          "name": "created_at",
+          "type": "date",
+          "field": "created_at",
+          "interface": "createdAt",
+          "uiSchema": { "title": "登记时间", "x-component": "DatePicker", "x-read-pretty": true }
+        }
+      ]
+    },
+    {
+      "name": "telemetry_records",
+      "title": "终端遥测历史分区表 (telemetry_records)",
+      "tableName": "telemetry_records",
+      "schema": "public",
+      "autoGenId": false,
+      "createdAt": false,
+      "updatedAt": false,
+      "filterTargetKey": "id",
+      "partitionedBy": "RANGE (recorded_at)",
+      "fields": [
+        {
+          "name": "id",
+          "type": "bigInt",
+          "autoIncrement": true,
+          "primaryKey": true,
+          "interface": "id",
+          "uiSchema": { "title": "流水ID", "x-component": "InputNumber", "x-read-pretty": true }
+        },
+        {
+          "name": "recorded_at",
+          "type": "date",
+          "primaryKey": true,
+          "allowNull": false,
+          "interface": "datetime",
+          "uiSchema": { "title": "采集时间戳", "x-component": "DatePicker" }
+        },
+        {
+          "name": "device_addr",
+          "type": "string",
+          "allowNull": false,
+          "interface": "input",
+          "uiSchema": { "title": "设备地址", "x-component": "Input" }
+        },
+        {
+          "name": "terminal_id",
+          "type": "bigInt",
+          "interface": "integer",
+          "uiSchema": { "title": "终端ID", "x-component": "InputNumber" }
+        },
+        {
+          "name": "terminal",
+          "type": "belongsTo",
+          "target": "terminals",
+          "foreignKey": "terminal_id",
+          "targetKey": "id",
+          "interface": "m2o",
+          "uiSchema": {
+            "title": "关联终端",
+            "x-component": "AssociationField",
+            "x-component-props": { "fieldNames": { "label": "name", "value": "id" } }
+          }
+        },
+        {
+          "name": "site_id",
+          "type": "bigInt",
+          "interface": "integer",
+          "uiSchema": { "title": "站点ID", "x-component": "InputNumber" }
+        },
+        {
+          "name": "site",
+          "type": "belongsTo",
+          "target": "sites",
+          "foreignKey": "site_id",
+          "targetKey": "id",
+          "interface": "m2o",
+          "uiSchema": {
+            "title": "所属站点",
+            "x-component": "AssociationField",
+            "x-component-props": { "fieldNames": { "label": "name", "value": "id" } }
+          }
+        },
+        {
+          "name": "cmd_hex",
+          "type": "string",
+          "interface": "input",
+          "uiSchema": { "title": "命令字", "x-component": "Input" }
+        },
+        {
+          "name": "seq_id",
+          "type": "integer",
+          "interface": "integer",
+          "uiSchema": { "title": "请求帧序号(SeqID)", "x-component": "InputNumber" }
+        },
+        {
+          "name": "temperature",
+          "type": "double",
+          "interface": "number",
+          "uiSchema": { "title": "温度 (°C)", "x-component": "InputNumber" }
+        },
+        {
+          "name": "pressure",
+          "type": "double",
+          "interface": "number",
+          "uiSchema": { "title": "压力 (MPa)", "x-component": "InputNumber" }
+        },
+        {
+          "name": "flow_rate",
+          "type": "double",
+          "interface": "number",
+          "uiSchema": { "title": "瞬时流量 (m³/h)", "x-component": "InputNumber" }
+        },
+        {
+          "name": "voltage",
+          "type": "double",
+          "interface": "number",
+          "uiSchema": { "title": "供电电压 (V)", "x-component": "InputNumber" }
+        },
+        {
+          "name": "pump_running",
+          "type": "boolean",
+          "interface": "checkbox",
+          "uiSchema": { "title": "水泵运行中", "x-component": "Checkbox" }
+        },
+        {
+          "name": "alarm_code",
+          "type": "integer",
+          "interface": "integer",
+          "uiSchema": { "title": "告警码", "x-component": "InputNumber" }
+        },
+        {
+          "name": "lon",
+          "type": "double",
+          "interface": "number",
+          "uiSchema": { "title": "经度 (WGS-84)", "x-component": "InputNumber" }
+        },
+        {
+          "name": "lat",
+          "type": "double",
+          "interface": "number",
+          "uiSchema": { "title": "纬度 (WGS-84)", "x-component": "InputNumber" }
+        },
+        {
+          "name": "metrics",
+          "type": "json",
+          "interface": "json",
+          "uiSchema": { "title": "动态扩展指标(JSONB)", "x-component": "Input.JSON" }
+        },
+        {
+          "name": "trigger_reason",
+          "type": "string",
+          "interface": "select",
+          "uiSchema": {
+            "title": "入库触发策略",
+            "x-component": "Select",
+            "enum": [
+              { "value": "periodic",     "label": "15s定时周期落盘" },
+              { "value": "on_change",    "label": "变化超阈值落盘" },
+              { "value": "on_alarm",     "label": "告警触发即时落盘" },
+              { "value": "wal_backfill", "label": "断网本地WAL补传" }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "nocode_columns",
+      "title": "无代码动态列配置桥接表 (nocode_columns)",
+      "tableName": "nocode_columns",
+      "schema": "public",
+      "autoGenId": true,
+      "createdAt": false,
+      "updatedAt": "updated_at",
+      "filterTargetKey": "id",
+      "description": "在 NocoBase 中直接新增或编辑此表记录，将自动触发 PostgreSQL tg_nocode_columns_direct_sync 补齐物理列并向 iot-gateway 广播 pg_notify 热重载！",
+      "fields": [
+        {
+          "name": "id",
+          "type": "bigInt",
+          "autoIncrement": true,
+          "primaryKey": true,
+          "interface": "id",
+          "uiSchema": { "title": "ID", "x-component": "InputNumber", "x-read-pretty": true }
+        },
+        {
+          "name": "table_name",
+          "type": "string",
+          "allowNull": false,
+          "interface": "input",
+          "uiSchema": { "title": "目标物理表名", "x-component": "Input", "required": true }
+        },
+        {
+          "name": "col_key",
+          "type": "string",
+          "allowNull": false,
+          "interface": "input",
+          "uiSchema": { "title": "字段英文标识(a-z0-9_)", "x-component": "Input", "required": true }
+        },
+        {
+          "name": "display_name",
+          "type": "string",
+          "allowNull": false,
+          "interface": "input",
+          "uiSchema": { "title": "字段中文名称", "x-component": "Input", "required": true }
+        },
+        {
+          "name": "data_type",
+          "type": "string",
+          "defaultValue": "number",
+          "interface": "select",
+          "uiSchema": {
+            "title": "字段类型",
+            "x-component": "Select",
+            "enum": [
+              { "value": "number",    "label": "数值 (DOUBLE PRECISION)" },
+              { "value": "integer",   "label": "整数 (BIGINT)" },
+              { "value": "text",      "label": "文本 (TEXT)" },
+              { "value": "boolean",   "label": "开关 (BOOLEAN)" },
+              { "value": "timestamp", "label": "时间 (TIMESTAMPTZ)" },
+              { "value": "gps",       "label": "经纬度 (DOUBLE PRECISION)" }
+            ]
+          }
+        },
+        {
+          "name": "unit",
+          "type": "string",
+          "interface": "input",
+          "uiSchema": { "title": "工程单位", "x-component": "Input" }
+        },
+        {
+          "name": "sort_order",
+          "type": "integer",
+          "defaultValue": 100,
+          "interface": "integer",
+          "uiSchema": { "title": "展示排序", "x-component": "InputNumber" }
+        }
+      ]
+    }
+  ]
+}

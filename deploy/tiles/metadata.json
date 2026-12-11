@@ -1,0 +1,35 @@
+{
+  "scheme": "xyz",
+  "format": "png",
+  "tileSize": 256,
+  "crs": "EPSG:3857 / WGS-84 aligned",
+  "minZoom": 0,
+  "maxZoom": 10,
+  "center": [
+    119.92,
+    30.65
+  ],
+  "bounds": [
+    117.6,
+    29.2,
+    121.8,
+    31.9
+  ],
+  "fallbackTile": "/tiles/fallback.png",
+  "totalTiles": 354,
+  "totalBytes": 1013485,
+  "perZoomCounts": {
+    "0": 1,
+    "1": 4,
+    "2": 16,
+    "3": 9,
+    "4": 9,
+    "5": 9,
+    "6": 12,
+    "7": 20,
+    "8": 30,
+    "9": 63,
+    "10": 180
+  },
+  "generatedAt": "2026-12-11T05:19:53.723Z"
+}

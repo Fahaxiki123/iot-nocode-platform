@@ -1,0 +1,205 @@
+{
+  "$schema": "https://docs.nocobase.com/schemas/acl-roles-v1.6.json",
+  "meta": {
+    "platform": "分散终端远程监控与无代码配置平台 V1.2",
+    "nocobaseVersion": "1.6.15",
+    "description": "基于站点组 (site_group = SITE_GROUP_A / SITE_GROUP_B) 的多角色行级数据隔离配置，与 PostgreSQL site_permissions 表、v_scoped_* 视图及 Web Portal X-User-Account 头保持 100% 同口径隔离。"
+  },
+  "accounts": [
+    {
+      "username": "admin",
+      "nickname": "全局系统管理员（全部站点）",
+      "roles": ["root", "global_admin"],
+      "pgSitePermissionGroup": "ALL"
+    },
+    {
+      "username": "operator_site_a",
+      "nickname": "一区站点运维专员（仅浙北片区 SITE_GROUP_A）",
+      "roles": ["site_a_operator"],
+      "pgSitePermissionGroup": "SITE_GROUP_A"
+    },
+    {
+      "username": "operator_site_b",
+      "nickname": "二区站点运维专员（仅皖南片区 SITE_GROUP_B）",
+      "roles": ["site_b_operator"],
+      "pgSitePermissionGroup": "SITE_GROUP_B"
+    }
+  ],
+  "roles": [
+    {
+      "name": "global_admin",
+      "title": "全局管理员 (全部站点与无代码建模)",
+      "allowConfigure": true,
+      "allowNewMenu": true,
+      "strategy": {
+        "actions": ["view", "create", "update", "destroy", "export", "importXlsx"]
+      },
+      "snippets": ["ui.*", "pm.*", "app"],
+      "resources": []
+    },
+    {
+      "name": "site_a_operator",
+      "title": "一区站点运维专员 (仅 SITE_GROUP_A 可见可操作)",
+      "default": false,
+      "hidden": false,
+      "allowConfigure": false,
+      "allowNewMenu": false,
+      "strategy": {
+        "actions": []
+      },
+      "snippets": ["!ui.*", "!pm.*", "!app"],
+      "dataScopes": {
+        "scopeSiteGroupA_Direct": {
+          "title": "仅限 SITE_GROUP_A 直属站点",
+          "collectionName": "sites",
+          "filter": {
+            "site_group": { "$eq": "SITE_GROUP_A" }
+          }
+        },
+        "scopeSiteGroupA_ViaSite": {
+          "title": "仅限关联站点属于 SITE_GROUP_A 的记录",
+          "filter": {
+            "site": {
+              "site_group": { "$eq": "SITE_GROUP_A" }
+            }
+          }
+        },
+        "scopeSiteGroupA_Projects": {
+          "title": "仅限含 SITE_GROUP_A 站点的项目",
+          "collectionName": "projects",
+          "filter": {
+            "sites": {
+              "site_group": { "$eq": "SITE_GROUP_A" }
+            }
+          }
+        }
+      },
+      "resources": [
+        {
+          "name": "projects",
+          "usingActionsConfig": true,
+          "actions": [
+            { "name": "view", "scopeKey": "scopeSiteGroupA_Projects" }
+          ]
+        },
+        {
+          "name": "sites",
+          "usingActionsConfig": true,
+          "actions": [
+            { "name": "view",   "scopeKey": "scopeSiteGroupA_Direct" },
+            { "name": "update", "scopeKey": "scopeSiteGroupA_Direct", "fields": ["name", "address", "contact_person"] }
+          ]
+        },
+        {
+          "name": "terminals",
+          "usingActionsConfig": true,
+          "actions": [
+            { "name": "view",   "scopeKey": "scopeSiteGroupA_ViaSite" },
+            { "name": "update", "scopeKey": "scopeSiteGroupA_ViaSite", "fields": ["name", "lon", "lat", "coord_system", "manual_coord_override", "remark"] },
+            { "name": "export", "scopeKey": "scopeSiteGroupA_ViaSite" }
+          ]
+        },
+        {
+          "name": "maintenance_records",
+          "usingActionsConfig": true,
+          "actions": [
+            { "name": "view",   "scopeKey": "scopeSiteGroupA_ViaSite" },
+            { "name": "create", "scopeKey": "scopeSiteGroupA_ViaSite" },
+            { "name": "update", "scopeKey": "scopeSiteGroupA_ViaSite" },
+            { "name": "export", "scopeKey": "scopeSiteGroupA_ViaSite" }
+          ]
+        },
+        {
+          "name": "telemetry_records",
+          "usingActionsConfig": true,
+          "actions": [
+            { "name": "view",   "scopeKey": "scopeSiteGroupA_ViaSite" },
+            { "name": "export", "scopeKey": "scopeSiteGroupA_ViaSite" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "site_b_operator",
+      "title": "二区站点运维专员 (仅 SITE_GROUP_B 可见可操作)",
+      "default": false,
+      "hidden": false,
+      "allowConfigure": false,
+      "allowNewMenu": false,
+      "strategy": {
+        "actions": []
+      },
+      "snippets": ["!ui.*", "!pm.*", "!app"],
+      "dataScopes": {
+        "scopeSiteGroupB_Direct": {
+          "title": "仅限 SITE_GROUP_B 直属站点",
+          "collectionName": "sites",
+          "filter": {
+            "site_group": { "$eq": "SITE_GROUP_B" }
+          }
+        },
+        "scopeSiteGroupB_ViaSite": {
+          "title": "仅限关联站点属于 SITE_GROUP_B 的记录",
+          "filter": {
+            "site": {
+              "site_group": { "$eq": "SITE_GROUP_B" }
+            }
+          }
+        },
+        "scopeSiteGroupB_Projects": {
+          "title": "仅限含 SITE_GROUP_B 站点的项目",
+          "collectionName": "projects",
+          "filter": {
+            "sites": {
+              "site_group": { "$eq": "SITE_GROUP_B" }
+            }
+          }
+        }
+      },
+      "resources": [
+        {
+          "name": "projects",
+          "usingActionsConfig": true,
+          "actions": [
+            { "name": "view", "scopeKey": "scopeSiteGroupB_Projects" }
+          ]
+        },
+        {
+          "name": "sites",
+          "usingActionsConfig": true,
+          "actions": [
+            { "name": "view",   "scopeKey": "scopeSiteGroupB_Direct" },
+            { "name": "update", "scopeKey": "scopeSiteGroupB_Direct", "fields": ["name", "address", "contact_person"] }
+          ]
+        },
+        {
+          "name": "terminals",
+          "usingActionsConfig": true,
+          "actions": [
+            { "name": "view",   "scopeKey": "scopeSiteGroupB_ViaSite" },
+            { "name": "update", "scopeKey": "scopeSiteGroupB_ViaSite", "fields": ["name", "lon", "lat", "coord_system", "manual_coord_override", "remark"] },
+            { "name": "export", "scopeKey": "scopeSiteGroupB_ViaSite" }
+          ]
+        },
+        {
+          "name": "maintenance_records",
+          "usingActionsConfig": true,
+          "actions": [
+            { "name": "view",   "scopeKey": "scopeSiteGroupB_ViaSite" },
+            { "name": "create", "scopeKey": "scopeSiteGroupB_ViaSite" },
+            { "name": "update", "scopeKey": "scopeSiteGroupB_ViaSite" },
+            { "name": "export", "scopeKey": "scopeSiteGroupB_ViaSite" }
+          ]
+        },
+        {
+          "name": "telemetry_records",
+          "usingActionsConfig": true,
+          "actions": [
+            { "name": "view",   "scopeKey": "scopeSiteGroupB_ViaSite" },
+            { "name": "export", "scopeKey": "scopeSiteGroupB_ViaSite" }
+          ]
+        }
+      ]
+    }
+  ]
+}

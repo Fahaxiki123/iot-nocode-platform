@@ -1,0 +1,53 @@
+# ==============================================================================
+# 分散终端远程监控与无代码配置平台 (V1.2 Section 6.1 & 6.2)
+# Caddy 自动 HTTPS 云端可选配置（阿里云 / 腾讯云域名一键自动签发与续期 TLS 证书）
+# ==============================================================================
+{
+	email {$ACME_EMAIL:ops@example.com}
+}
+
+{$CLOUD_DOMAIN:localhost} {
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	}
+
+	handle /healthz {
+		header Content-Type application/json
+		respond `{"status":"ok","service":"caddy-web-proxy"}` 200
+	}
+
+	# 1. Go 协议网关 REST API & 1秒实时 WebSocket
+	handle /api/v1/* {
+		reverse_proxy iot-gateway:8090
+	}
+
+	handle /ws/realtime* {
+		reverse_proxy iot-gateway:8090
+	}
+
+	# 2. NocoBase 社区版无代码底座
+	redir /nocobase /nocobase/ 301
+	handle /nocobase/* {
+		reverse_proxy nocobase-app:13000
+	}
+
+	# 3. 本地离线 GIS 地图瓦片静态高速分发（越界自动兜底 fallback.png）
+	handle_path /tiles/* {
+		root * /usr/share/nginx/tiles
+		header Cache-Control "public, max-age=2592000, immutable"
+		try_files {path} /fallback.png
+		file_server
+	}
+
+	# 4. Vue 3 统一门户 SPA
+	handle {
+		root * /usr/share/nginx/html
+		try_files {path} /index.html
+		file_server
+	}
+}
