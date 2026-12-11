@@ -8,11 +8,14 @@ web-portal/node_modules/
 .env.*.local
 !.env.example
 
-# Runtime data, WAL buffers, backups & logs
+# Runtime data, WAL buffers, backups, compiled Go binaries & logs
 data/
 backups/
 *.log
 npm-debug.log*
+*.exe
+*.test
+*.out
 
 # OS & Editor metadata
 .DS_Store

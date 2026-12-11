@@ -19,12 +19,13 @@ import (
 const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 const (
-	wsOpContinuation = 0x0
-	wsOpText         = 0x1
-	wsOpBinary       = 0x2
-	wsOpClose        = 0x8
-	wsOpPing         = 0x9
-	wsOpPong         = 0xA
+	wsOpContinuation    = 0x0
+	wsOpText            = 0x1
+	wsOpBinary          = 0x2
+	wsOpClose           = 0x8
+	wsOpPing            = 0x9
+	wsOpPong            = 0xA
+	maxWSClientMsgBytes = 1 << 20 // 1 MB single/fragmented client message cap against memory DoS (#32)
 )
 
 // WSConn is a zero-dependency RFC 6455 server WebSocket connection built on net/http.Hijacker.
@@ -169,8 +170,9 @@ func (c *WSConn) ReadMessage() (byte, []byte, error) {
 			}
 			payloadLen = binary.BigEndian.Uint64(ext[:])
 		}
-		if payloadLen > 4*1024*1024 {
-			return 0, nil, errors.New("websocket client frame too large")
+		if payloadLen > maxWSClientMsgBytes || uint64(len(msgBuf))+payloadLen > maxWSClientMsgBytes {
+			_ = c.Close()
+			return 0, nil, errors.New("websocket client message exceeds 1MB limit")
 		}
 
 		var maskKey [4]byte

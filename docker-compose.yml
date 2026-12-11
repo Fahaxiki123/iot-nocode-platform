@@ -1,10 +1,10 @@
 # ==============================================================================
-# 分散终端远程监控与无代码配置平台 (V1.2 Section 6.1)
+# 分散终端远程监控与无代码配置平台 (V2.0 Production Hardened)
 # 统一四容器编排配置 — 本地 Windows Docker Desktop 与 阿里云/腾讯云 Linux 完全同构
 # Containers:
-#   1. postgres-db  (PostgreSQL 16 统一主库：多表台账 + 无代码自建表 + 原生时间分区历史表)
-#   2. nocobase-app (NocoBase 1.6.15 Apache-2.0 社区版：直连同一主库，零外部数据源商业插件)
-#   3. iot-gateway  (Go 1.22 双协议网关：10+4N & 14+4N TCP/UDP:9100、1秒WS推送、WAL断库补写)
+#   1. postgres-db  (PostgreSQL 16 统一主库：非超级用户角色分离 + FORCE RLS 强行级隔离 + 原生时间分区)
+#   2. nocobase-app (NocoBase 1.6.15 AGPL-3.0 开源社区版：以独立 nocobase_user 直连同一主库)
+#   3. iot-gateway  (Go 1.23 双协议网关：10+4N & 14+4N、会话纪元隔离、PBKDF2 认证、WAL 幂等补写)
 #   4. web-proxy    (Nginx 1.27 统一单入口：/ 门户与画布、/api/v1 & /ws、/nocobase/、/tiles/ 离线瓦片)
 # ==============================================================================
 
@@ -18,22 +18,27 @@ services:
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       POSTGRES_DB: ${POSTGRES_DB:-iot_platform}
-      POSTGRES_USER: ${POSTGRES_USER:-iot_admin}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-IotPlatform_ChangeMe_2026!}
+      POSTGRES_USER: ${POSTGRES_SUPERUSER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:-PgSuper_ChangeBeforeProd_2026!}
+      IOT_MIGRATOR_PASSWORD: ${IOT_MIGRATOR_PASSWORD:-iot_migrator_2026}
+      IOT_INGESTOR_PASSWORD: ${IOT_INGESTOR_PASSWORD:-iot_ingestor_2026}
+      IOT_APP_PASSWORD: ${IOT_APP_PASSWORD:-iot_app_2026}
+      NOCOBASE_DB_PASSWORD: ${NOCOBASE_DB_PASSWORD:-nocobase_2026}
       PGDATA: /var/lib/postgresql/data/pgdata
     ports:
-      # 默认仅绑定本机回环地址供本地调试工具连接，严禁向公网裸露 5432
+      # 默认严格绑定本机回环地址 127.0.0.1，严禁向公网裸露 5432
       - "${POSTGRES_BIND_IP:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - ./db/init:/docker-entrypoint-initdb.d:ro
       - ./db/optional:/opt/db-optional:ro
       - pg_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      # #8 & Addendum 修复：同时验证 pg_isready 与 iot_schema_meta.init_complete = true，杜绝半初始化库重启假阳性 healthy
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB} && psql -U $${POSTGRES_USER} -d $${POSTGRES_DB} -tAc 'SELECT 1 FROM public.iot_schema_meta WHERE init_complete = true' | grep -q 1"]
       interval: 5s
       timeout: 5s
-      retries: 12
-      start_period: 10s
+      retries: 15
+      start_period: 15s
     networks:
       - iot_internal
 
@@ -50,22 +55,23 @@ services:
       DB_HOST: postgres-db
       DB_PORT: "5432"
       DB_DATABASE: ${POSTGRES_DB:-iot_platform}
-      DB_USER: ${POSTGRES_USER:-iot_admin}
-      DB_PASSWORD: ${POSTGRES_PASSWORD:-IotPlatform_ChangeMe_2026!}
-      APP_KEY: ${NOCOBASE_APP_KEY:-nocobase-iot-v12-replace-before-cloud-prod}
+      # 使用非超级用户 nocobase_user 连接统一主库（与 public.iot_users 完全隔离，避免 public.users 表冲突）
+      DB_USER: ${NOCOBASE_DB_USER:-nocobase_user}
+      DB_PASSWORD: ${NOCOBASE_DB_PASSWORD:-nocobase_2026}
+      APP_KEY: ${NOCOBASE_APP_KEY:-nocobase-iot-v20-replace-before-cloud-prod}
       APP_PUBLIC_PATH: /nocobase/
-      APP_PORT: "13000"
     volumes:
       - nocobase_storage:/app/nocobase/storage
       - ./nocobase:/app/nocobase/bootstrap:ro
     expose:
-      - "13000"
+      - "80"
+    # 真实健康检查（#15 修复：移除 || exit 0 假阳性兜底，监听 nocobase:1.6.15 容器内部真实 80 Web 入口）
     healthcheck:
-      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:13000/nocobase/api/__health || exit 0"]
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:80/nocobase/ || wget -q -O /dev/null http://127.0.0.1:80/api/__health"]
       interval: 15s
       timeout: 5s
       retries: 10
-      start_period: 30s
+      start_period: 40s
     networks:
       - iot_internal
 
@@ -73,7 +79,7 @@ services:
     build:
       context: ./iot-gateway
       dockerfile: Dockerfile
-    image: iot-platform/iot-gateway:1.2.0
+    image: iot-platform/iot-gateway:2.0.0
     container_name: iot-gateway
     restart: unless-stopped
     depends_on:
@@ -87,34 +93,41 @@ services:
       TCP_ADDR: ":9100"
       UDP_ADDR: ":9100"
       PUBLIC_DIR: /app/public
-      DATABASE_URL: "postgres://${POSTGRES_USER:-iot_admin}:${POSTGRES_PASSWORD:-IotPlatform_ChangeMe_2026!}@postgres-db:5432/${POSTGRES_DB:-iot_platform}?sslmode=disable"
+      # #3 修复：业务查询/台账/导出连接池强制使用非超级用户 iot_app (NOSUPERUSER NOBYPASSRLS) 接受 FORCE RLS 约束！
+      DATABASE_URL: "postgres://${IOT_APP_USER:-iot_app}:${IOT_APP_PASSWORD:-iot_app_2026}@postgres-db:5432/${POSTGRES_DB:-iot_platform}?sslmode=disable"
+      APP_DATABASE_URL: "postgres://${IOT_APP_USER:-iot_app}:${IOT_APP_PASSWORD:-iot_app_2026}@postgres-db:5432/${POSTGRES_DB:-iot_platform}?sslmode=disable"
+      # 采集批量写入与无代码受控 DDL 专用连接（非超级用户 iot_ingestor / iot_migrator）
+      INGEST_DATABASE_URL: "postgres://${IOT_INGESTOR_USER:-iot_ingestor}:${IOT_INGESTOR_PASSWORD:-iot_ingestor_2026}@postgres-db:5432/${POSTGRES_DB:-iot_platform}?sslmode=disable"
+      DDL_DATABASE_URL: "postgres://${IOT_MIGRATOR_USER:-iot_migrator}:${IOT_MIGRATOR_PASSWORD:-iot_migrator_2026}@postgres-db:5432/${POSTGRES_DB:-iot_platform}?sslmode=disable"
       DB_HOST: postgres-db
       DB_PORT: "5432"
       DB_NAME: ${POSTGRES_DB:-iot_platform}
-      DB_USER: ${POSTGRES_USER:-iot_admin}
-      DB_PASSWORD: ${POSTGRES_PASSWORD:-IotPlatform_ChangeMe_2026!}
+      DB_USER: ${IOT_APP_USER:-iot_app}
+      DB_PASSWORD: ${IOT_APP_PASSWORD:-iot_app_2026}
       WAL_FILE_PATH: /app/data/wal_buffer.jsonl
+      WAL_QUARANTINE_PATH: /app/data/wal_quarantine.jsonl
       WAL_DIR: /app/data
       WAL_BUFFER_PATH: /app/data/wal_buffer.jsonl
       WAL_PATH: /app/data/wal_buffer.jsonl
-      # V1.2 Section 2.1 & 6.2: 受控网络白名单（默认仅放行私网/专网/本机网段，上云须配置 4G 物联网卡 APN 出口 IP）
+      # 受控网络白名单：默认仅放行回环与私网/专网 CIDR，严禁配置 0.0.0.0/0
       ALLOWED_CIDRS: ${ALLOWED_CIDRS:-127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       GATEWAY_REG_TOKEN: ${GATEWAY_REG_TOKEN:-}
+      SESSION_SECRET: ${SESSION_SECRET:-iot-gateway-v20-session-secret-replace-in-prod}
       TERMINAL_OFFLINE_TIMEOUT_SEC: ${OFFLINE_TIMEOUT_SEC:-30}
       OFFLINE_TIMEOUT_SEC: ${OFFLINE_TIMEOUT_SEC:-30}
+      FRAME_ASSEMBLY_TIMEOUT_MS: ${FRAME_ASSEMBLY_TIMEOUT_MS:-500}
       COMMAND_TIMEOUT_MS: ${COMMAND_TIMEOUT_MS:-5000}
       DEFAULT_SAVE_INTERVAL_SEC: ${DEFAULT_SAVE_INTERVAL_SEC:-15}
     ports:
-      # 终端主动发起连接端口（TCP 字节流 + UDP 数据报），云端必须配合安全组 + ALLOWED_CIDRS 受控开放
-      - "${GATEWAY_INGRESS_BIND_IP:-0.0.0.0}:${GATEWAY_INGRESS_PORT:-9100}:9100/tcp"
-      - "${GATEWAY_INGRESS_BIND_IP:-0.0.0.0}:${GATEWAY_INGRESS_PORT:-9100}:9100/udp"
-      # 本机调试直连 HTTP/WS（正式访问统一走 web-proxy :8080/:8443）
+      # #3 修复：默认仅绑定 127.0.0.1:9100 防止公网裸露；云端仅在绑定专网网卡/VPN IP + 安全组白名单后按需改绑专网 IP
+      - "${GATEWAY_BIND_IP:-127.0.0.1}:${GATEWAY_INGRESS_PORT:-9100}:9100/tcp"
+      - "${GATEWAY_BIND_IP:-127.0.0.1}:${GATEWAY_INGRESS_PORT:-9100}:9100/udp"
       - "${GATEWAY_DEBUG_BIND_IP:-127.0.0.1}:${GATEWAY_HTTP_PORT:-8090}:8090"
     volumes:
       - ./data/gateway:/app/data
       - ./web-portal/dist:/app/public:ro
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8090/api/v1/health >/dev/null 2>&1 || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8090/api/v1/health >/dev/null 2>&1"]
       interval: 10s
       timeout: 5s
       retries: 6
@@ -127,17 +140,19 @@ services:
     container_name: iot-web-proxy
     restart: unless-stopped
     depends_on:
-      - iot-gateway
-      - nocobase-app
+      iot-gateway:
+        condition: service_healthy
+      nocobase-app:
+        condition: service_healthy
     ports:
-      - "${WEB_BIND_IP:-0.0.0.0}:${WEB_HTTP_PORT:-8080}:8080"
+      - "${WEB_BIND_IP:-127.0.0.1}:${WEB_HTTP_PORT:-8080}:8080"
       - "${WEB_BIND_IP:-0.0.0.0}:${WEB_HTTPS_PORT:-8443}:8443"
     volumes:
       - ./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./web-portal/dist:/usr/share/nginx/html:ro
       - ./deploy/tiles:/usr/share/nginx/tiles:ro
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1"]
       interval: 10s
       timeout: 5s
       retries: 5

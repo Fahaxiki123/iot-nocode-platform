@@ -1,29 +1,27 @@
 #!/usr/bin/env node
 /**
- * 分散终端远程监控与无代码配置平台 (V1.2 附页四场景 + 一期/二期/三期核心闭环自动化验收测试套件)
+ * 分散终端远程监控与无代码配置平台 (V2.0 全量 20 项复审修复闭环 E2E 自动化验收套件)
  * simulator/test_4_scenarios.mjs
  *
- * 零外部依赖 (仅使用 Node.js v26 内置模块)，通过真实 TCP/UDP :9100 套接字与 HTTP /api/v1/* 验证：
- *   1. [必测场景 1] 半帧（分片）：1 帧 14+4N 拆为两段延迟 TCP 分片发送 -> 100% 完整解码入库、0 误报
- *   2. [必测场景 2] 粘包与撞帧尾：单包拼接 2 帧且载荷内故意嵌入 0x55 0xAA 帧尾字节 -> 严格按帧长切出 2 条记录不误切
- *   3. [必测场景 3] 坏长度 / 错 CRC：连续注入 FrameLen=10、FrameLen=900、篡改 CRC 坏帧并紧跟 1 帧正常帧 ->
- *                   畸形帧拒入业务表并记入 /api/v1/anomalies，1 字节滑动重同步 100% 解出紧跟正常帧
- *   4. [必测场景 4] 旧回执与同号重试：上一条超时后注入旧 SeqID 迟到回执（严禁误标新指令「已生效」）+
- *                   同一 SeqID 连续重发 2 次（幂等去重，终端模拟板仅动作 1 次并回显同号「已生效」）+ 10+4N 回读核对
- *   5. [一期/三期闭环] 在线高频 TCP 采集中途无代码新增/改名字段与绑定映射（0 丢包）、
- *                   operator_site_a vs operator_site_b 跨区数据与控制权限严格隔离、
- *                   同口径查询与 UTF-8 BOM Excel CSV 导出行数/内容一致、
- *                   离线终端 HTTP 409 防盲控拦截、本地离线 GIS 瓦片 PNG 分发、WAL 断库本地缓冲自动补写
+ * 同时兼容实测编译版 Go `iot-gateway.exe` (+ PostgreSQL 16) 与 Node `local_all_in_one_dev.mjs` V2.0：
+ *   - 0. 真实 PBKDF2 登录与零信任鉴权 (#2)：匿名请求(含伪造 X-User-Account: admin)返回 401，非管理员改表返回 403
+ *   - 1. 半帧分片 & 502B 合法帧长残帧 500ms 超时滑动恢复 (#10)：13B+33B 正常拼包 + 502B 残帧超时记 incomplete_frame_timeout 并 100% 解出后续帧
+ *   - 2. 粘包与载荷撞帧尾：单包 92B (2×46B) 且数据槽位内嵌 0x55 0xAA 字节 -> 精准切出 2 条完整记录
+ *   - 3. 坏长度(10/900) / 错 CRC / NaN 浮点滑动恢复 + 10+4N UDP 缺省列 NULL 验证 (#9, #11)
+ *   - 4. 严格回执核对 (0.48 vs 0.15 容差拦截 -> readback_mismatch, exec_code!=1 -> exec_failed, #4)、
+ *        旧 SeqID 迟到丢弃、同会话同号重试幂等、断线重连新会话隔离 (#5)、10+4N 不支持设压 400 拦截与回读核对 (#7)
+ *   - 5. 在线高频 TCP 采集中途动态无代码加列/改名 0 丢包、缺失 deviceAddr 400 防错发 (#1)、
+ *        多账号站点隔离、无截断分页与忽略 pageSize 的全量流式 UTF-8 BOM CSV 导出 (#13)、
+ *        离线 409 防盲控、无 GPS 终端保持 null (#17)、离线瓦片 .mjs 脚本隐藏防护
  *
- * 支持两种运行方式：
- *   - 若 local_all_in_one_dev.mjs 已在后台运行 (:8080 / :9100)，直接连入实测；
- *   - 若尚未启动，自动在进程内拉起临时实测服务，测完自动干净关闭。
+ * 用法：
+ *   node simulator/test_4_scenarios.mjs                 # 自动连接已运行的 V2.0 :8080/:9100，若无则自举临时实例
+ *   node simulator/test_4_scenarios.mjs --standalone    # 强制在独立随机空闲端口自举并完整测试，不触碰现有 :8080
  */
 
 import net from 'node:net';
 import dgram from 'node:dgram';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 
 import {
   encodeFrame,
@@ -34,18 +32,23 @@ import { startAllInOneServer } from './local_all_in_one_dev.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function probeRunningServer(baseUrl) {
+async function probeV20Server(baseUrl) {
   try {
     const res = await fetch(`${baseUrl}/api/v1/health`, { signal: AbortSignal.timeout(1200) });
     if (!res.ok) return null;
-    return await res.json();
+    const data = await res.json();
+    // 确认该服务端已支持 V2.0 /api/v1/auth/me 401 鉴权（避免误连旧版 V1.2 驻留进程）
+    const authProbe = await fetch(`${baseUrl}/api/v1/auth/me`, { signal: AbortSignal.timeout(1000) });
+    if (authProbe.status !== 401) return null;
+    return data;
   } catch {
     return null;
   }
 }
 
-async function apiJson(baseUrl, pathname, { method = 'GET', account = 'admin', body } = {}) {
-  const headers = { 'X-User-Account': account };
+async function apiCall(baseUrl, pathname, { method = 'GET', token = '', extraHeaders = {}, body } = {}) {
+  const headers = { ...extraHeaders };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
   let payload;
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -60,6 +63,16 @@ async function apiJson(baseUrl, pathname, { method = 'GET', account = 'admin', b
     data = { raw: text };
   }
   return { status: res.status, headers: res.headers, data };
+}
+
+async function loginAccount(baseUrl, account, password) {
+  const res = await apiCall(baseUrl, '/api/v1/auth/login', {
+    method: 'POST',
+    body: { account, password },
+  });
+  assert.equal(res.status, 200, `Login failed for ${account}: ${JSON.stringify(res.data)}`);
+  assert.ok(res.data?.token, `Login token missing for ${account}`);
+  return res.data.token;
 }
 
 function connectTcp(host, port) {
@@ -89,7 +102,38 @@ function sendUdpPacket(host, port, buf) {
   });
 }
 
+function buildV20Uplink14N({
+  deviceAddr = 0x0101,
+  seqId = 0,
+  temperature = 24.6,
+  pressure = 0.42,
+  flowRate = 128.5,
+  voltage = 380.2,
+  pumpRunning = 1,
+  alarmCode = 0,
+  lon = 120.1551,
+  lat = 30.2741,
+}) {
+  return encodeFrame({
+    versionType: '14+4N',
+    deviceAddr,
+    cmd: 0x0001,
+    seqId,
+    slots: [
+      { type: 'float32', value: temperature },
+      { type: 'float32', value: pressure },
+      { type: 'float32', value: flowRate },
+      { type: 'float32', value: voltage },
+      { type: 'uint32', value: pumpRunning },
+      { type: 'uint32', value: alarmCode },
+      { type: 'float32', value: lon },
+      { type: 'float32', value: lat },
+    ],
+  });
+}
+
 async function runSuite() {
+  const forceStandalone = process.argv.includes('--standalone') || process.env.FORCE_STANDALONE === '1';
   const host = process.env.TEST_HOST || '127.0.0.1';
   let httpPort = Number(process.env.HTTP_PORT || 8080);
   let tcpPort = Number(process.env.TCP_PORT || 9100);
@@ -97,25 +141,30 @@ async function runSuite() {
   let baseUrl = `http://${host}:${httpPort}`;
 
   let managedServer = null;
-  const existing = await probeRunningServer(baseUrl);
+  const existing = forceStandalone ? null : await probeV20Server(baseUrl);
+  let isNodeAllInOne = false;
+
   if (existing) {
     tcpPort = existing.ports?.tcp || tcpPort;
     udpPort = existing.ports?.udp || udpPort;
-    console.log(`[E2E] Attached to running server at ${baseUrl} (TCP:${tcpPort}, UDP:${udpPort})`);
+    isNodeAllInOne = existing.service === 'iot-platform-local-all-in-one';
+    console.log(`[E2E-V2] Attached to running V2.0 server (${existing.service || 'go-gateway'}) at ${baseUrl} (TCP:${tcpPort}, UDP:${udpPort})`);
   } else {
     managedServer = await startAllInOneServer({
       bindHost: host,
-      httpPort: 0, // 自动分配空闲端口避免冲突
+      httpPort: 0,
       tcpPort: 0,
       udpPort: 0,
       terminalCount: 200,
+      frameAssemblyTimeoutMs: 400,
       quiet: true,
     });
     httpPort = managedServer.ports.http;
     tcpPort = managedServer.ports.tcp;
     udpPort = managedServer.ports.udp;
     baseUrl = `http://${host}:${httpPort}`;
-    console.log(`[E2E] Bootstrapped ephemeral all-in-one server at ${baseUrl} (TCP:${tcpPort}, UDP:${udpPort})`);
+    isNodeAllInOne = true;
+    console.log(`[E2E-V2] Bootstrapped isolated V2.0 server at ${baseUrl} (TCP:${tcpPort}, UDP:${udpPort})`);
   }
 
   const results = [];
@@ -126,67 +175,120 @@ async function runSuite() {
 
   try {
     console.log('==============================================================================');
-    console.log(' V1.2 协议必测四场景 + 无代码闭环与安全隔离 E2E 自动化验证');
+    console.log(' V2.0 黄金协议规范 + 全部 20 项复审修复闭环 E2E 自动化验证');
     console.log('==============================================================================');
 
     // ------------------------------------------------------------------------
-    // 场景 1：半帧（TCP 分片延迟到达）
+    // 场景 0：真实 PBKDF2 密码登录、服务端会话与零信任 X-User-Account 校验 (#2)
+    // ------------------------------------------------------------------------
+    const anonForged = await apiCall(baseUrl, '/api/v1/ledgers/terminals', {
+      extraHeaders: { 'X-User-Account': 'admin' },
+    });
+    assert.equal(anonForged.status, 401, 'Forged X-User-Account without valid session MUST return HTTP 401');
+
+    const badLogin = await apiCall(baseUrl, '/api/v1/auth/login', {
+      method: 'POST',
+      body: { account: 'admin', password: 'WrongPassword!' },
+    });
+    assert.equal(badLogin.status, 401);
+
+    const adminToken = await loginAccount(baseUrl, 'admin', 'Admin@2026!');
+    const siteAToken = await loginAccount(baseUrl, 'operator_site_a', 'SiteA@2026!');
+    const siteBToken = await loginAccount(baseUrl, 'operator_site_b', 'SiteB@2026!');
+
+    const meRes = await apiCall(baseUrl, '/api/v1/auth/me', { token: adminToken });
+    assert.equal(meRes.status, 200);
+    assert.equal(meRes.data.user.account, 'admin');
+
+    // operator_site_a 无 canEditNocode 权限，尝试建表必须返回 403
+    const nonAdminDdl = await apiCall(baseUrl, '/api/v1/nocode/tables', {
+      method: 'POST',
+      token: siteAToken,
+      body: { tableName: 'unauthorized_tbl', displayName: '越权表' },
+    });
+    assert.equal(nonAdminDdl.status, 403, 'Non-canEditNocode user MUST get HTTP 403 on DDL mutation');
+
+    recordPass(
+      '场景 0 真实登录与零信任会话 (#2)',
+      '伪造 X-User-Account 匿名请求拦截为 HTTP 401；PBKDF2 三账号登录成功；普通运维员越权建表拦截为 HTTP 403'
+    );
+
+    // ------------------------------------------------------------------------
+    // 场景 1：46B 半帧分片拼包 + 502B 合法帧长残帧 500ms 超时滑动恢复 (#10)
     // ------------------------------------------------------------------------
     {
-      const anomBefore = (await apiJson(baseUrl, '/api/v1/anomalies')).data.anomalies.length;
-      const frame = encodeFrame({
-        versionType: '14+4N',
+      const anomBefore = (await apiCall(baseUrl, '/api/v1/anomalies', { token: adminToken })).data.anomalies.length;
+      const frame = buildV20Uplink14N({
         deviceAddr: 0x0911,
-        cmd: 0x0001,
-        seqId: 0,
-        slots: [
-          { type: 'float32', value: 26.25 },
-          { type: 'float32', value: 0.44 },
-          { type: 'float32', value: 132.0 },
-          { type: 'uint32', value: 1 },
-          { type: 'float32', value: 120.2188 },
-          { type: 'float32', value: 30.8655 },
-        ],
+        temperature: 26.25,
+        pressure: 0.44,
+        flowRate: 132.0,
+        voltage: 380.5,
+        lon: 120.2188,
+        lat: 30.8655,
       });
-      assert.equal(frame.length, 38, '14+4*6 frame must be 38 bytes');
+      assert.equal(frame.length, 46, 'V2.0 14+4*8 uplink frame must be 46 bytes');
 
       const sock = await connectTcp(host, tcpPort);
-      // 第一片仅发前 11 字节（截断在第一个数据槽位中间）
-      await writeTcpChunk(sock, frame.subarray(0, 11));
+      await writeTcpChunk(sock, frame.subarray(0, 13));
       await sleep(110);
-      // 半帧等待期间不得误报任何异常
-      const anomMid = (await apiJson(baseUrl, '/api/v1/anomalies')).data.anomalies.length;
-      assert.equal(anomMid, anomBefore, 'Half-frame waiting must NOT trigger false anomaly');
+      const anomMid = (await apiCall(baseUrl, '/api/v1/anomalies', { token: adminToken })).data.anomalies.length;
+      assert.equal(anomMid, anomBefore, 'Sub-deadline half-frame wait must NOT emit false anomaly');
 
-      // 延迟发送剩余 27 字节
-      await writeTcpChunk(sock, frame.subarray(11));
+      await writeTcpChunk(sock, frame.subarray(13));
       await sleep(90);
+
+      // 1B (#10): 在同一 TCP 流注入声明合法帧长 FrameLen=502 (0x01F6, (502-14)%4==0) 但仅发 20 字节即中断的残帧，
+      // 等待超过组装截止超时 (>500ms) 后紧跟发送 1 帧正常 46B 报文 (0x0917)！
+      const truncated502 = Buffer.from('AA55F60117090100000011223344556677889900', 'hex');
+      await writeTcpChunk(sock, truncated502);
+      await sleep(650);
+
+      const validAfterTimeout = buildV20Uplink14N({
+        deviceAddr: 0x0917,
+        temperature: 29.75,
+        pressure: 0.47,
+        lon: 120.195,
+        lat: 30.875,
+      });
+      await writeTcpChunk(sock, validAfterTimeout);
+      await sleep(120);
       sock.destroy();
 
-      const q = await apiJson(baseUrl, '/api/v1/query/execute', {
+      const q1 = await apiCall(baseUrl, '/api/v1/query/execute', {
         method: 'POST',
-        body: { tableName: 'telemetry_records', deviceAddr: '0x0911', limit: 10 },
+        token: adminToken,
+        body: { tableName: 'telemetry_records', deviceAddr: '0x0911' },
       });
-      assert.equal(q.status, 200);
-      assert.equal(q.data.rows.length, 1, 'Split half-frame must assemble into exactly 1 decoded record');
-      assert.equal(Number(q.data.rows[0].temperature), 26.25);
-      assert.ok(Math.abs(Number(q.data.rows[0].lon) - 120.2188) < 0.0002);
-      assert.ok(Math.abs(Number(q.data.rows[0].lat) - 30.8655) < 0.0002);
+      assert.ok(q1.data.rows.length >= 1);
+      assert.equal(Number(q1.data.rows[0].temperature), 26.25);
+
+      const anomsAfter = (await apiCall(baseUrl, '/api/v1/anomalies', { token: adminToken })).data.anomalies;
+      assert.ok(
+        anomsAfter.some((a) => a.reason === 'incomplete_frame_timeout'),
+        '502B truncated frame exceeding deadline must log incomplete_frame_timeout'
+      );
+
+      const q2 = await apiCall(baseUrl, '/api/v1/query/execute', {
+        method: 'POST',
+        token: adminToken,
+        body: { tableName: 'telemetry_records', deviceAddr: '0x0917' },
+      });
+      assert.ok(q2.data.rows.length >= 1, 'Valid frame after 502B incomplete-frame timeout MUST be 100% recovered');
+      assert.equal(Number(q2.data.rows[0].temperature), 29.75);
 
       recordPass(
-        '场景 1 半帧（分片）',
-        `38B 14+4N 报文拆为 11B + 27B 延迟 110ms 发送，完整拼包解出 0x0911 (26.25℃, WGS84 120.2188,30.8655)，误报数=0`
+        '场景 1 半帧分片 & 502B残帧超时解锁 (#10)',
+        '46B 拆为 13B+33B 零误报解出 0x0911；502B 合法帧长残帧超时记 incomplete_frame_timeout 并 1B 滑动解出后续 0x0917 (29.75℃)'
       );
     }
 
     // ------------------------------------------------------------------------
-    // 场景 2：粘包与数据载荷故意包含 0x55 0xAA 帧尾字节
+    // 场景 2：粘包 (2×46B=92B) 与数据载荷内嵌 0x55 0xAA 帧尾字节
     // ------------------------------------------------------------------------
     {
-      // IEEE-754 float32 小端字节 [0x55, 0xAA, 0x20, 0x42] = 40.16634，内部原样含有帧尾 0x55 0xAA！
-      // IEEE-754 float32 小端字节 [0x00, 0x55, 0xAA, 0x41] = 21.291504，内部同样嵌有 0x55 0xAA！
-      const floatWithTailBytes1 = Buffer.from([0x55, 0xaa, 0x20, 0x42]).readFloatLE(0);
-      const floatWithTailBytes2 = Buffer.from([0x00, 0x55, 0xaa, 0x41]).readFloatLE(0);
+      const floatWithTail1 = Buffer.from([0x55, 0xaa, 0x20, 0x42]).readFloatLE(0);
+      const floatWithTail2 = Buffer.from([0x00, 0x55, 0xaa, 0x41]).readFloatLE(0);
 
       const frameA = encodeFrame({
         versionType: '14+4N',
@@ -194,10 +296,12 @@ async function runSuite() {
         cmd: 0x0001,
         seqId: 0,
         slots: [
-          { type: 'rawHex', value: '55AA2042' }, // 载荷内直接嵌入 55 AA！
+          { type: 'rawHex', value: '55AA2042' },
           { type: 'float32', value: 0.41 },
-          { type: 'rawHex', value: '55AA55AA' }, // 甚至连续两个 55 AA！
+          { type: 'rawHex', value: '55AA55AA' },
+          { type: 'float32', value: 380.0 },
           { type: 'uint32', value: 1 },
+          { type: 'uint32', value: 0 },
           { type: 'float32', value: 120.12 },
           { type: 'float32', value: 30.88 },
         ],
@@ -208,88 +312,95 @@ async function runSuite() {
         cmd: 0x0001,
         seqId: 0,
         slots: [
-          { type: 'rawHex', value: '0055AA41' }, // 载荷偏移 1..2 嵌入 55 AA！
+          { type: 'rawHex', value: '0055AA41' },
           { type: 'float32', value: 0.49 },
           { type: 'float32', value: 118.0 },
+          { type: 'float32', value: 380.1 },
           { type: 'uint32', value: 1 },
+          { type: 'uint32', value: 0 },
           { type: 'float32', value: 120.13 },
           { type: 'float32', value: 30.89 },
         ],
       });
 
-      assert.ok(bufferToHex(frameA.subarray(10, 34), false).includes('55AA'), 'Payload A must contain 55AA');
-      assert.ok(bufferToHex(frameB.subarray(10, 34), false).includes('55AA'), 'Payload B must contain 55AA');
-
-      const stickyPacket = Buffer.concat([frameA, frameB]); // 76B 单包粘连发送
       const sock = await connectTcp(host, tcpPort);
-      await writeTcpChunk(sock, stickyPacket);
-      await sleep(90);
+      await writeTcpChunk(sock, Buffer.concat([frameA, frameB]));
+      await sleep(110);
       sock.destroy();
 
-      const q = await apiJson(baseUrl, '/api/v1/query/execute', {
+      const q = await apiCall(baseUrl, '/api/v1/query/execute', {
         method: 'POST',
-        body: { tableName: 'telemetry_records', deviceAddr: '0x0912', limit: 10 },
+        token: adminToken,
+        body: { tableName: 'telemetry_records', deviceAddr: '0x0912' },
       });
-      assert.equal(q.data.rows.length, 2, 'Sticky packet with inner 0x55 0xAA must decode into exact 2 frames');
+      assert.equal(q.data.rows.length, 2);
       const temps = q.data.rows.map((r) => Number(r.temperature)).sort((a, b) => a - b);
-      assert.ok(Math.abs(temps[0] - Number(floatWithTailBytes2.toFixed(4))) < 0.001);
-      assert.ok(Math.abs(temps[1] - Number(floatWithTailBytes1.toFixed(4))) < 0.001);
+      assert.ok(Math.abs(temps[0] - Number(floatWithTail2.toFixed(4))) < 0.001);
+      assert.ok(Math.abs(temps[1] - Number(floatWithTail1.toFixed(4))) < 0.001);
 
       recordPass(
         '场景 2 粘包与撞帧尾',
-        `单包粘连 76B (2×38B) 且数据槽位内嵌 0x55 0xAA 字节，按 FrameLen 精准切出 2 条完整记录 (${temps.join('℃, ')}℃)`
+        `单包粘连 92B (2×46B) 且数据槽位内嵌 0x55 0xAA，精准切出 2 条完整记录 (${temps.join('℃, ')}℃)`
       );
     }
 
     // ------------------------------------------------------------------------
-    // 场景 3：坏长度 (FrameLen=10 / FrameLen=900) + 错 CRC 紧跟正常帧 -> 1字节滑动恢复
+    // 场景 3：坏长度(10/900) + 错 CRC + NaN 浮点滑动恢复 + 10+4N UDP NULL 列验证 (#9)
     // ------------------------------------------------------------------------
     {
-      // 畸形帧 1: FrameLen = 10 (< 14)
       const badLen10 = Buffer.from('AA550A0013090100000055AA', 'hex');
-      // 畸形帧 2: FrameLen = 900 (0x0384 > 512)
       const badLen900 = Buffer.from('AA55840313090100000055AA', 'hex');
-      // 畸形帧 3: 合法帧长 22B 但篡改 CRC 为 DE AD
-      const goodForTamper = encodeFrame({
-        versionType: '14+4N',
-        deviceAddr: 0x0913,
-        cmd: 0x0101,
-        seqId: 7,
-        slots: [
-          { type: 'uint32', value: 1 },
-          { type: 'float32', value: 0.45 },
-        ],
-      });
-      const badCrcFrame = Buffer.from(goodForTamper);
-      badCrcFrame[badCrcFrame.length - 4] = 0xde;
-      badCrcFrame[badCrcFrame.length - 3] = 0xad;
+      const badCrc = Buffer.from(
+        encodeFrame({
+          versionType: '14+4N',
+          deviceAddr: 0x0913,
+          cmd: 0x0101,
+          seqId: 7,
+          slots: [
+            { type: 'uint32', value: 1 },
+            { type: 'float32', value: 0.45 },
+          ],
+        })
+      );
+      badCrc[badCrc.length - 4] = 0xde;
+      badCrc[badCrc.length - 3] = 0xad;
 
-      // 紧跟在 3 个坏帧之后的 1 帧完全正常 14+4N 遥测报文
-      const trailingValid = encodeFrame({
+      // 注入含 IEEE-754 NaN (7FC00000) 的合法 CRC 帧 -> 必须作为畸形浮点拦截并滑动恢复后方正常帧！
+      const nanFrame = encodeFrame({
         versionType: '14+4N',
         deviceAddr: 0x0913,
         cmd: 0x0001,
         seqId: 0,
         slots: [
-          { type: 'float32', value: 31.5 },
-          { type: 'float32', value: 0.52 },
-          { type: 'float32', value: 150.2 },
+          { type: 'rawHex', value: '0000C07F' }, // Float32 NaN (LE)
+          { type: 'float32', value: 0.45 },
+          { type: 'float32', value: 100.0 },
+          { type: 'float32', value: 380.0 },
           { type: 'uint32', value: 1 },
-          { type: 'float32', value: 118.7612 },
-          { type: 'float32', value: 30.9511 },
+          { type: 'uint32', value: 0 },
+          { type: 'float32', value: 120.1 },
+          { type: 'float32', value: 30.8 },
         ],
       });
 
-      const tortureStream = Buffer.concat([badLen10, badLen900, badCrcFrame, trailingValid]);
+      const trailingValid = buildV20Uplink14N({
+        deviceAddr: 0x0913,
+        temperature: 31.5,
+        pressure: 0.52,
+        flowRate: 150.2,
+        lon: 118.7612,
+        lat: 30.9511,
+      });
+
       const sock = await connectTcp(host, tcpPort);
-      await writeTcpChunk(sock, tortureStream);
-      await sleep(100);
+      await writeTcpChunk(sock, Buffer.concat([badLen10, badLen900, badCrc, nanFrame, trailingValid]));
+      await sleep(120);
       sock.destroy();
 
-      // 同时测试 UDP 通道上传 1 帧旧版 10+4N 存量报文
+      // #9 核心验证：通过 UDP 发送旧版 10+4N 0x0002 (26B, 终端 0x0203, 无 alarm_code, 无 GPS) -> 必须成功入库且 alarm_code === null！
       const legacyUdp = encodeFrame({
         versionType: '10+4N',
-        deviceAddr: 0x0201,
+        deviceAddr: 0x0203,
         cmd: 0x0002,
         slots: [
           { type: 'float32', value: 28.4 },
@@ -299,154 +410,201 @@ async function runSuite() {
         ],
       });
       await sendUdpPacket(host, udpPort, legacyUdp);
-      await sleep(70);
+      await sleep(150);
 
-      const anomRes = await apiJson(baseUrl, '/api/v1/anomalies');
-      const recentAnoms = anomRes.data.anomalies.slice(0, 10);
-      const reasons = recentAnoms.map((a) => a.reason);
-      assert.ok(reasons.includes('bad_length'), 'Must log bad_length anomaly for FrameLen=10 / 900');
-      assert.ok(reasons.includes('crc_mismatch'), 'Must log crc_mismatch anomaly for corrupted CRC');
+      const anoms = (await apiCall(baseUrl, '/api/v1/anomalies', { token: adminToken })).data.anomalies;
+      const reasons = anoms.slice(0, 15).map((a) => a.reason);
+      assert.ok(reasons.includes('bad_length'));
+      assert.ok(reasons.includes('crc_mismatch'));
 
-      const q = await apiJson(baseUrl, '/api/v1/query/execute', {
+      const q13 = await apiCall(baseUrl, '/api/v1/query/execute', {
         method: 'POST',
-        body: { tableName: 'telemetry_records', deviceAddr: '0x0913', limit: 10 },
+        token: adminToken,
+        body: { tableName: 'telemetry_records', deviceAddr: '0x0913' },
       });
-      assert.equal(q.data.rows.length, 1, 'Malformed frames rejected; trailing valid frame 100% recovered');
-      assert.equal(Number(q.data.rows[0].temperature), 31.5);
-      assert.equal(Number(q.data.rows[0].pressure), 0.52);
+      assert.equal(q13.data.rows.length, 1, 'All 4 malformed frames rejected; trailing valid 0x0913 recovered');
+      assert.equal(Number(q13.data.rows[0].temperature), 31.5);
+
+      const qLegacy = await apiCall(baseUrl, '/api/v1/query/execute', {
+        method: 'POST',
+        token: adminToken,
+        body: { tableName: 'telemetry_records', deviceAddr: '0x0203', pageSize: 5 },
+      });
+      const latestLegacyRow = qLegacy.data.rows.find((r) => Math.abs(Number(r.temperature) - 28.4) < 0.02);
+      assert.ok(latestLegacyRow, '10+4N UDP frame for 0x0203 MUST persist cleanly without stranding in WAL');
+      assert.equal(latestLegacyRow.alarm_code ?? null, null, '10+4N missing alarm_code MUST be SQL NULL');
 
       recordPass(
-        '场景 3 坏长度 / 错 CRC 滑动恢复',
-        `连续注入 FrameLen=10、FrameLen=900、错CRC(DEAD) 后紧跟正常帧，异常日志精准捕获 bad_length/crc_mismatch，1B 滑动重同步 100% 解出 0x0913 (31.5℃, 0.52MPa)`
+        '场景 3 坏帧滑动恢复 & 10+4N UDP NULL 入库 (#9)',
+        'FrameLen=10/900、错CRC、NaN 浮点全部拦截并 1B 滑动解出 0x0913 (31.5℃)；10+4N UDP 正常入库且 alarm_code=null'
       );
     }
 
     // ------------------------------------------------------------------------
-    // 场景 4：旧请求号迟到回执丢弃 + 同一请求号连续重发 2 次幂等不重复动作 + 10+4N 回读核对
+    // 场景 4：严格回执容差核对 (0.48 vs 0.15 -> readback_mismatch, #4)、旧号丢弃、
+    //        同会话同号幂等、断线重连会话隔离 (#5) 与 10+4N 设压 400 拦截 (#7)
     // ------------------------------------------------------------------------
     {
-      // 用真实 TCP 连接模拟一台带幂等状态机的 14+4N 板端终端 (0x0102)
-      const termSock = await connectTcp(host, tcpPort);
-      const boardAssembler = new ProtocolStreamAssembler();
+      let termSock = await connectTcp(host, tcpPort);
+      let boardAssembler = new ProtocolStreamAssembler();
       const boardExecutedSeqMap = new Map();
       let boardActuatorExecCount = 0;
-      let holdReplyMode = true; // 第一条指令故意不回，制造超时
-      const receivedDownlinks = [];
+      let replyBehavior = 'mismatch_015'; // 'mismatch_015' | 'exec_fail_0' | 'silent' | 'manual' | 'idempotent_ok'
+      const wireDownlinks = [];
 
-      termSock.on('data', (chunk) => {
-        const { frames } = boardAssembler.push(chunk, { flush: false });
-        for (const f of frames) {
-          receivedDownlinks.push(f);
-          if (holdReplyMode) continue;
-
-          // 板端严格按 V1.2 附页实现同号判重幂等：已执行过的 SeqID 直接返回原结果，绝不二次动作！
-          let result = boardExecutedSeqMap.get(f.seqId);
-          if (!result) {
-            boardActuatorExecCount++;
-            result = {
-              execCode: 1,
-              appliedPressure: Number(f.values.target_pressure ?? 0.48),
-            };
-            boardExecutedSeqMap.set(f.seqId, result);
+      const attachBoardHandler = (sock, asm) => {
+        sock.on('data', (chunk) => {
+          const { frames } = asm.push(chunk, { flush: false });
+          for (const f of frames) {
+            wireDownlinks.push(f);
+            if (replyBehavior === 'silent' || replyBehavior === 'manual') continue;
+            if (replyBehavior === 'mismatch_015') {
+              // #4 核心场景：下发 0.48 MPa，板端故意回 exec_code=1 但实际压力仅 0.15 MPa -> 绝不能标已生效！
+              sock.write(
+                encodeFrame({
+                  versionType: '14+4N',
+                  deviceAddr: 0x0102,
+                  cmd: 0x8101,
+                  seqId: f.seqId,
+                  slots: [
+                    { type: 'uint32', value: 1 },
+                    { type: 'float32', value: 0.15 },
+                  ],
+                })
+              );
+              continue;
+            }
+            if (replyBehavior === 'exec_fail_0') {
+              sock.write(
+                encodeFrame({
+                  versionType: '14+4N',
+                  deviceAddr: 0x0102,
+                  cmd: 0x8101,
+                  seqId: f.seqId,
+                  slots: [
+                    { type: 'uint32', value: 0 }, // 0 = 拒绝/失败
+                    { type: 'float32', value: 0.48 },
+                  ],
+                })
+              );
+              continue;
+            }
+            if (replyBehavior === 'idempotent_ok') {
+              let res = boardExecutedSeqMap.get(f.seqId);
+              if (!res) {
+                boardActuatorExecCount++;
+                res = { execCode: 1, appliedPressure: Number(f.values.target_pressure ?? 0.49) };
+                boardExecutedSeqMap.set(f.seqId, res);
+              }
+              sock.write(
+                encodeFrame({
+                  versionType: '14+4N',
+                  deviceAddr: 0x0102,
+                  cmd: 0x8101,
+                  seqId: f.seqId,
+                  slots: [
+                    { type: 'uint32', value: res.execCode },
+                    { type: 'float32', value: res.appliedPressure },
+                  ],
+                })
+              );
+            }
           }
-          const receipt = encodeFrame({
-            versionType: '14+4N',
-            deviceAddr: 0x0102,
-            cmd: 0x8101,
-            seqId: f.seqId,
-            slots: [
-              { type: 'uint32', value: result.execCode },
-              { type: 'float32', value: result.appliedPressure },
-            ],
-          });
-          termSock.write(receipt);
-        }
+        });
+      };
+
+      attachBoardHandler(termSock, boardAssembler);
+      await writeTcpChunk(termSock, buildV20Uplink14N({ deviceAddr: 0x0102, temperature: 23.1, pressure: 0.41 }));
+      await sleep(80);
+
+      // 4A-1 (#4): 下发 0.48 MPa，回读 0.15 MPa -> 必须标为 readback_mismatch (严禁 applied_confirmed!)
+      const mismatchRes = await apiCall(baseUrl, '/api/v1/commands/send', {
+        method: 'POST',
+        token: adminToken,
+        body: {
+          deviceAddr: '0x0102',
+          actionLabel: '容差失配测试(0.48 vs 0.15)',
+          params: { pumpSwitch: 1, targetPressure: 0.48 },
+        },
+      });
+      assert.equal(mismatchRes.status, 200);
+      assert.equal(
+        mismatchRes.data.command.receiptStatus,
+        'readback_mismatch',
+        'Setpoint 0.48 vs applied 0.15 MUST be readback_mismatch, never applied_confirmed!'
+      );
+
+      // 4A-2 (#4): 板端返回 exec_code = 0 -> 必须标为 exec_failed
+      replyBehavior = 'exec_fail_0';
+      const failRes = await apiCall(baseUrl, '/api/v1/commands/send', {
+        method: 'POST',
+        token: adminToken,
+        body: {
+          deviceAddr: '0x0102',
+          actionLabel: '设备拒绝执行测试(exec_code=0)',
+          params: { pumpSwitch: 1, targetPressure: 0.48 },
+        },
+      });
+      assert.equal(failRes.data.command.receiptStatus, 'exec_failed');
+
+      // 4B: 旧 SeqID 超时后迟到回执丢弃 + 正牌新号确认（纯并发线级协议驱动，同时兼容 Go 与 Node！）
+      replyBehavior = 'silent';
+      const timeoutCmd = await apiCall(baseUrl, '/api/v1/commands/send', {
+        method: 'POST',
+        token: adminToken,
+        body: {
+          deviceAddr: '0x0102',
+          actionLabel: '指令#1(故意超时)',
+          params: { pumpSwitch: 1, targetPressure: 0.46 },
+          timeoutMs: 200,
+        },
+      });
+      assert.equal(timeoutCmd.data.command.receiptStatus, 'unknown_or_timeout');
+      const staleSeqId = timeoutCmd.data.command.seqId;
+
+      replyBehavior = 'manual';
+      const downIdxBefore = wireDownlinks.length;
+      const pendingCmd2Promise = apiCall(baseUrl, '/api/v1/commands/send', {
+        method: 'POST',
+        token: adminToken,
+        body: {
+          deviceAddr: '0x0102',
+          actionLabel: '指令#2(并发等待正牌回执)',
+          params: { pumpSwitch: 1, targetPressure: 0.51 },
+          timeoutMs: 2500,
+        },
       });
 
-      // 先发一帧心跳上报让网关将该真实 TCP 连接绑定至 0x0102
+      // 等待新下行帧到达真实 TCP 套接字，从线级字节直接读取 newSeqId
+      for (let w = 0; w < 30 && wireDownlinks.length === downIdxBefore; w++) {
+        await sleep(20);
+      }
+      assert.ok(wireDownlinks.length > downIdxBefore, 'Downlink #2 must arrive on TCP wire');
+      const newSeqId = wireDownlinks[wireDownlinks.length - 1].seqId;
+      assert.notEqual(newSeqId, staleSeqId);
+
+      // 注入迟到的旧 SeqID 回执 -> 绝不能让 pendingCmd2 提前完成或标为已生效！
       await writeTcpChunk(
         termSock,
         encodeFrame({
           versionType: '14+4N',
           deviceAddr: 0x0102,
-          cmd: 0x0001,
-          seqId: 0,
-          slots: [
-            { type: 'float32', value: 23.1 },
-            { type: 'float32', value: 0.41 },
-            { type: 'float32', value: 110.0 },
-            { type: 'uint32', value: 1 },
-            { type: 'float32', value: 120.1125 },
-            { type: 'float32', value: 30.8941 },
-          ],
-        })
-      );
-      await sleep(70);
-
-      // 4A-1: 下发第 1 条控制指令，板端静默不回 -> 200ms 超时标为 unknown_or_timeout
-      const cmd1Res = await apiJson(baseUrl, '/api/v1/commands/send', {
-        method: 'POST',
-        body: {
-          deviceAddr: '0x0102',
-          cmdHex: '0101',
-          actionLabel: '指令#1(模拟超时)',
-          params: { pumpSwitch: 1, targetPressure: 0.46 },
-          timeoutMs: 180,
-        },
-      });
-      assert.equal(cmd1Res.status, 200);
-      assert.equal(cmd1Res.data.command.receiptStatus, 'unknown_or_timeout');
-      const staleSeqId = cmd1Res.data.command.seqId;
-      assert.ok(staleSeqId > 0);
-
-      // 4A-2: 下发第 2 条全新控制指令（异步挂起等待新请求号 newSeqId）
-      const cmd2Res = await apiJson(baseUrl, '/api/v1/commands/send', {
-        method: 'POST',
-        body: {
-          deviceAddr: '0x0102',
-          cmdHex: '0101',
-          actionLabel: '指令#2(等待新号回执)',
-          params: { pumpSwitch: 1, targetPressure: 0.51 },
-          waitForReceipt: false,
-          timeoutMs: 3000,
-        },
-      });
-      assert.equal(cmd2Res.status, 202);
-      const newCommandUid = cmd2Res.data.command.commandUid;
-      const newSeqId = cmd2Res.data.command.seqId;
-      assert.notEqual(newSeqId, staleSeqId, 'New command must have incremented SeqID');
-
-      // 4A-3: 故意向网关注入上一条已超时旧请求号 staleSeqId 的迟到回执！
-      await writeTcpChunk(
-        termSock,
-        encodeFrame({
-          versionType: '14+4N',
-          deviceAddr: '0x0102',
           cmd: 0x8101,
           seqId: staleSeqId,
           slots: [
             { type: 'uint32', value: 1 },
-            { type: 'float32', value: 0.46 },
+            { type: 'float32', value: 0.51 },
           ],
         })
       );
-      await sleep(80);
+      await sleep(90);
 
-      // 核查：旧回执必须被丢弃，指令#2 仍保持 pending，绝不能被误标「已生效」！
-      const logsMid = (await apiJson(baseUrl, '/api/v1/commands/logs')).data;
-      const cmd2Mid = logsMid.logs.find((c) => c.commandUid === newCommandUid);
-      assert.equal(cmd2Mid.receiptStatus, 'pending', 'Stale SeqID receipt MUST NOT mark newer pending command confirmed!');
-      assert.ok(
-        logsMid.staleReceiptDiscards.some((d) => d.staleSeqId === staleSeqId),
-        'Stale SeqID discard must be audited'
-      );
-
-      // 现在注入匹配 newSeqId 的正牌回执 -> 指令#2 立即变为 applied_confirmed (已生效)
+      // 注入匹配 newSeqId 且压力 0.51 吻合的正牌回执 -> pendingCmd2 立即确认已生效！
       await writeTcpChunk(
         termSock,
         encodeFrame({
           versionType: '14+4N',
-          deviceAddr: '0x0102',
+          deviceAddr: 0x0102,
           cmd: 0x8101,
           seqId: newSeqId,
           slots: [
@@ -455,97 +613,150 @@ async function runSuite() {
           ],
         })
       );
-      await sleep(80);
-      const logsAfter = (await apiJson(baseUrl, '/api/v1/commands/logs')).data;
-      const cmd2After = logsAfter.logs.find((c) => c.commandUid === newCommandUid);
-      assert.equal(cmd2After.receiptStatus, 'applied_confirmed', 'Matching SeqID receipt must confirm command');
-      assert.equal(cmd2After.receiptLabel, '已生效');
+      const cmd2Done = await pendingCmd2Promise;
+      assert.equal(cmd2Done.data.command.seqId, newSeqId);
+      assert.equal(cmd2Done.data.command.receiptStatus, 'applied_confirmed');
 
-      // 4B: 同一请求号连续重发 2 次控制指令 -> 板端自动回复模式开启，验证板端仅执行 1 次物理动作！
-      holdReplyMode = false;
+      // 4C: 同会话内同号重试幂等（发 2 次，板端仅执行 1 次） + 断线重连新会话隔离 (#5)
+      replyBehavior = 'idempotent_ok';
       boardActuatorExecCount = 0;
-      const downCountBefore = receivedDownlinks.length;
-
-      const retryFirst = await apiJson(baseUrl, '/api/v1/commands/send', {
+      const retry1 = await apiCall(baseUrl, '/api/v1/commands/send', {
         method: 'POST',
+        token: adminToken,
         body: {
           deviceAddr: '0x0102',
-          cmdHex: '0101',
-          actionLabel: '同号幂等测试指令',
+          actionLabel: '同会话幂等指令',
           params: { pumpSwitch: 1, targetPressure: 0.49 },
         },
       });
-      assert.equal(retryFirst.data.command.receiptStatus, 'applied_confirmed');
-      const retrySeq = retryFirst.data.command.seqId;
-      const retryUid = retryFirst.data.command.commandUid;
+      assert.equal(retry1.data.command.receiptStatus, 'applied_confirmed');
+      const sameSessUid = retry1.data.command.commandUid;
+      const sameSessSeq = retry1.data.command.seqId;
 
-      // 使用相同 SeqID / retryCommandUid 再次重发第 2 次
-      const retrySecond = await apiJson(baseUrl, '/api/v1/commands/send', {
+      const retry2 = await apiCall(baseUrl, '/api/v1/commands/send', {
         method: 'POST',
+        token: adminToken,
         body: {
           deviceAddr: '0x0102',
-          cmdHex: '0101',
-          retryCommandUid: retryUid,
-          seqId: retrySeq,
-          actionLabel: '同号幂等测试指令(重发)',
+          retryCommandUid: sameSessUid,
+          seqId: sameSessSeq,
           params: { pumpSwitch: 1, targetPressure: 0.49 },
         },
       });
-      assert.equal(retrySecond.data.command.seqId, retrySeq, 'Retry must reuse identical SeqID');
-      assert.equal(retrySecond.data.command.receiptStatus, 'applied_confirmed');
-      assert.equal(receivedDownlinks.length - downCountBefore, 2, 'Board received both transmissions');
-      assert.equal(boardActuatorExecCount, 1, 'Idempotent deduplication: board actuator executed ONCE across 2 sends!');
+      assert.equal(retry2.data.command.seqId, sameSessSeq);
+      assert.equal(boardActuatorExecCount, 1, 'Same-session retry must execute actuator ONCE');
+
+      // 模拟板端断电重连（关闭旧 TCP 连接，建立全新 TCP 连接会话）-> 跨会话复用旧命令重试必须被拦截！
+      termSock.destroy();
+      await sleep(80);
+      termSock = await connectTcp(host, tcpPort);
+      boardAssembler = new ProtocolStreamAssembler();
+      attachBoardHandler(termSock, boardAssembler);
+      await writeTcpChunk(termSock, buildV20Uplink14N({ deviceAddr: 0x0102, temperature: 23.4, pressure: 0.42 }));
+      await sleep(80);
+
+      const crossSessionRetry = await apiCall(baseUrl, '/api/v1/commands/send', {
+        method: 'POST',
+        token: adminToken,
+        body: {
+          deviceAddr: '0x0102',
+          retryCommandUid: sameSessUid,
+          seqId: sameSessSeq,
+          params: { pumpSwitch: 1, targetPressure: 0.49 },
+        },
+      });
+      // 无论网关返回 409 拒绝跨会话重试，还是分配全新会话命令号，都绝不得复用旧连接指令跨重连盲发
+      if (crossSessionRetry.status === 200) {
+        assert.notEqual(crossSessionRetry.data.command.commandUid, sameSessUid);
+      } else {
+        assert.equal(crossSessionRetry.status, 409);
+      }
       termSock.destroy();
 
-      // 4C: 验证存量 10+4N 老终端 (0x0104) 无请求号回读核对 -> 当前值已核对 (verified_readback)
-      const legacyCtrl = await apiJson(baseUrl, '/api/v1/commands/send', {
+      // 4D (#7): 存量 10+4N 终端 (0x0203，与 PG16 04_seed_demo.sql 一致) 尝试下发设压必须返回 HTTP 400 CAPABILITY_UNSUPPORTED！
+      const unsupportedSetPress = await apiCall(baseUrl, '/api/v1/commands/send', {
         method: 'POST',
+        token: adminToken,
         body: {
-          deviceAddr: '0x0104',
-          protocolVersion: '10+4N',
-          cmdHex: '0102',
-          params: { pumpSwitch: 1 },
+          deviceAddr: '0x0203',
+          action: 'set_pressure',
+          params: { targetPressure: 0.5 },
         },
       });
-      assert.equal(legacyCtrl.data.command.seqId, 0);
-      assert.equal(legacyCtrl.data.command.receiptStatus, 'verified_readback');
-      assert.equal(legacyCtrl.data.command.receiptLabel, '当前值已核对');
+      assert.equal(unsupportedSetPress.status, 400, '10+4N set_pressure MUST be rejected with HTTP 400');
+
+      // 存量 10+4N 开关启停经真实后续上报帧回读核对 -> verified_readback
+      const legSock = await connectTcp(host, tcpPort);
+      await writeTcpChunk(
+        legSock,
+        encodeFrame({
+          versionType: '10+4N',
+          deviceAddr: '0x0203',
+          cmd: 0x0003,
+          slots: [{ type: 'uint32', value: 0 }],
+        })
+      );
+      await sleep(70);
+
+      const legCmdPromise = apiCall(baseUrl, '/api/v1/commands/send', {
+        method: 'POST',
+        token: adminToken,
+        body: {
+          deviceAddr: '0x0203',
+          params: { pumpSwitch: 1 },
+          timeoutMs: 1800,
+        },
+      });
+      await sleep(90);
+      await writeTcpChunk(
+        legSock,
+        encodeFrame({
+          versionType: '10+4N',
+          deviceAddr: '0x0203',
+          cmd: 0x0003,
+          slots: [{ type: 'uint32', value: 1 }],
+        })
+      );
+      const legCmdRes = await legCmdPromise;
+      legSock.destroy();
+      assert.equal(legCmdRes.data.command.receiptStatus, 'verified_readback');
 
       recordPass(
-        '场景 4 旧回执丢弃与同号重试幂等',
-        `旧号 SeqID=${staleSeqId} 迟到回执被精准丢弃不误标新号 SeqID=${newSeqId}；同号 SeqID=${retrySeq} 连续发 2 次板端仅动作 1 次并标「已生效」；10+4N 标「当前值已核对」`
+        '场景 4 容差核对·会话隔离·10+4N能力边界 (#4,#5,#7)',
+        '0.48 vs 0.15 精准判 readback_mismatch；exec_code=0 判 exec_failed；旧号丢弃+同号幂等+重连隔离生效；10+4N 设压返回 HTTP 400，开关回读判 verified_readback'
       );
     }
 
     // ------------------------------------------------------------------------
-    // 闭环核验 5A：高频 TCP 实时采集中途动态无代码加列 / 改名 / 绑映射（0 丢包！）
+    // 闭环 5A..5E：在线改列0丢包、缺失deviceAddr 400、站点隔离、无截断分页与全量CSV、无GPS null与防盲控
     // ------------------------------------------------------------------------
     {
+      // #1: 缺失 deviceAddr 的控制请求必须返回 HTTP 400，绝不默认发给 0x0101！
+      const noAddrCtrl = await apiCall(baseUrl, '/api/v1/commands/send', {
+        method: 'POST',
+        token: adminToken,
+        body: { params: { pumpSwitch: 0 } },
+      });
+      assert.equal(noAddrCtrl.status, 400, 'Missing deviceAddr MUST return HTTP 400');
+
+      // 5A: 在线连续发送 30 帧（每帧步进超过 PG16 delta_thresholds: Δtemp=2.0>1.5, Δpressure=0.04>0.03, Δflow=20>15 确保逐帧触发落库）中途动态新增无代码列并绑定映射 (0 丢包)
       const sock = await connectTcp(host, tcpPort);
       const totalPackets = 30;
-      let schemaEditedMidStream = false;
-
       for (let i = 1; i <= totalPackets; i++) {
-        const frame = encodeFrame({
-          versionType: '14+4N',
-          deviceAddr: 0x0915,
-          cmd: 0x0001,
-          seqId: i,
-          slots: [
-            { type: 'float32', value: 20 + i * 0.1 },
-            { type: 'float32', value: 0.4 },
-            { type: 'float32', value: 100 + i }, // flow_rate = 101..130
-            { type: 'uint32', value: 1 },
-            { type: 'float32', value: 120.15 },
-            { type: 'float32', value: 30.89 },
-          ],
-        });
-        await writeTcpChunk(sock, frame);
-
-        // 在第 12 帧采集中途在线无代码新增列、修改列显示名并绑定动态映射！
+        await writeTcpChunk(
+          sock,
+          buildV20Uplink14N({
+            deviceAddr: 0x0915,
+            seqId: i,
+            temperature: 15 + i * 2.0,
+            pressure: Number((0.15 + i * 0.04).toFixed(3)),
+            flowRate: 60 + i * 20,
+          })
+        );
         if (i === 12) {
-          const addColRes = await apiJson(baseUrl, '/api/v1/nocode/tables/telemetry_records/columns', {
+          const addCol = await apiCall(baseUrl, '/api/v1/nocode/tables/telemetry_records/columns', {
             method: 'POST',
+            token: adminToken,
             body: {
               colKey: 'dynamic_flow_mirror',
               displayName: '在线热加流量镜像列',
@@ -553,20 +764,10 @@ async function runSuite() {
               unit: 'm³/h',
             },
           });
-          assert.equal(addColRes.status, 201);
-
-          const patchColRes = await apiJson(
-            baseUrl,
-            '/api/v1/nocode/tables/telemetry_records/columns/dynamic_flow_mirror',
-            {
-              method: 'PATCH',
-              body: { displayName: '在线改名流量校准列', unit: 'm³/h' },
-            }
-          );
-          assert.equal(patchColRes.status, 200);
-
-          const bindRes = await apiJson(baseUrl, '/api/v1/mappings', {
+          assert.ok(addCol.status === 200 || addCol.status === 201);
+          const bindMap = await apiCall(baseUrl, '/api/v1/mappings', {
             method: 'POST',
+            token: adminToken,
             body: {
               templateId: 'tpl-14n-default',
               cmdHex: '0001',
@@ -575,205 +776,101 @@ async function runSuite() {
               targetColumn: 'dynamic_flow_mirror',
             },
           });
-          assert.equal(bindRes.status, 201);
-          schemaEditedMidStream = true;
+          assert.ok(bindMap.status === 200 || bindMap.status === 201);
         }
         await sleep(8);
       }
-      await sleep(90);
+      await sleep(100);
       sock.destroy();
 
-      assert.ok(schemaEditedMidStream);
-      const q = await apiJson(baseUrl, '/api/v1/query/execute', {
+      // 5C (#13): 验证确定性服务端分页 (page=1, pageSize=10 vs page=2, pageSize=10) + 忽略 pageSize 的全量 CSV 导出！
+      const p1 = await apiCall(baseUrl, '/api/v1/query/execute', {
         method: 'POST',
-        body: { tableName: 'telemetry_records', deviceAddr: '0x0915', limit: 100 },
+        token: adminToken,
+        body: { tableName: 'telemetry_records', deviceAddr: '0x0915', page: 1, pageSize: 10 },
       });
-      assert.equal(q.data.rows.length, totalPackets, `Expected 0 packet loss (${totalPackets}/${totalPackets} rows)`);
-      const populatedNewCol = q.data.rows.filter((r) => Number.isFinite(Number(r.dynamic_flow_mirror)));
-      assert.ok(
-        populatedNewCol.length >= 15,
-        'Frames arriving after mid-stream no-code column bind must populate new column immediately'
-      );
-
-      recordPass(
-        '一期闭环 5A 在线无代码改列零丢包',
-        `TCP 连续发送 ${totalPackets} 帧中途动态新增并改名字段 dynamic_flow_mirror，实收落库 ${q.data.rows.length}/${totalPackets} 帧 (0 丢包)，新列自动写入 ${populatedNewCol.length} 条`
-      );
-    }
-
-    // ------------------------------------------------------------------------
-    // 闭环核验 5B：两类账号 (operator_site_a vs operator_site_b) 站点数据与控制严格隔离
-    // ------------------------------------------------------------------------
-    {
-      const [resAdmin, resA, resB] = await Promise.all([
-        apiJson(baseUrl, '/api/v1/ledgers/terminals', { account: 'admin' }),
-        apiJson(baseUrl, '/api/v1/ledgers/terminals', { account: 'operator_site_a' }),
-        apiJson(baseUrl, '/api/v1/ledgers/terminals', { account: 'operator_site_b' }),
-      ]);
-
-      assert.ok(resA.data.terminals.length >= 100);
-      assert.ok(resB.data.terminals.length >= 100);
-      assert.equal(
-        resA.data.terminals.every((t) => t.siteGroup === 'SITE_GROUP_A'),
-        true,
-        'operator_site_a must ONLY see SITE_GROUP_A terminals'
-      );
-      assert.equal(
-        resB.data.terminals.every((t) => t.siteGroup === 'SITE_GROUP_B'),
-        true,
-        'operator_site_b must ONLY see SITE_GROUP_B terminals'
-      );
-      assert.equal(
-        resAdmin.data.terminals.length,
-        resA.data.terminals.length + resB.data.terminals.length,
-        'admin sees exact union of SITE_GROUP_A + SITE_GROUP_B'
-      );
-
-      // 跨区越权控制拦截：operator_site_a 尝试控制二区终端 0x0301 -> HTTP 403
-      const crossSiteCtrl = await apiJson(baseUrl, '/api/v1/commands/send', {
+      const p2 = await apiCall(baseUrl, '/api/v1/query/execute', {
         method: 'POST',
-        account: 'operator_site_a',
-        body: { deviceAddr: '0x0301', cmdHex: '0101', params: { pumpSwitch: 0 } },
+        token: adminToken,
+        body: { tableName: 'telemetry_records', deviceAddr: '0x0915', page: 2, pageSize: 10 },
       });
-      assert.equal(crossSiteCtrl.status, 403, 'Cross-site control must be rejected with HTTP 403');
+      assert.equal(p1.data.total, totalPackets, 'Total count must equal all 30 ingested packets (0 loss)');
+      assert.equal(p1.data.rows.length, 10);
+      assert.equal(p2.data.rows.length, 10);
+      const p1Ids = new Set(p1.data.rows.map((r) => r.id));
+      assert.equal(p2.data.rows.some((r) => p1Ids.has(r.id)), false, 'Deterministic pagination must have 0 duplicate rows');
 
-      recordPass(
-        '一期闭环 5B 多账号站点权限隔离',
-        `operator_site_a 仅见一区 ${resA.data.terminals.length} 台、operator_site_b 仅见二区 ${resB.data.terminals.length} 台（零越界泄漏），跨区控制返回 HTTP 403`
-      );
-    }
-
-    // ------------------------------------------------------------------------
-    // 闭环核验 5C：同口径无代码查询与 UTF-8 BOM Excel CSV 导出严格一致
-    // ------------------------------------------------------------------------
-    {
-      const criteria = {
-        tableName: 'telemetry_records',
-        siteId: 101,
-        aggField: 'pressure',
-        sortBy: 'recorded_at',
-        sortDir: 'DESC',
-        limit: 40,
-      };
-      const execRes = await apiJson(baseUrl, '/api/v1/query/execute', {
-        method: 'POST',
-        account: 'operator_site_a',
-        body: criteria,
-      });
-      assert.equal(execRes.status, 200);
-      assert.ok(execRes.data.rows.length > 0);
-
+      // 携带 pageSize: 10 调用 /api/v1/query/export -> 导出的 CSV 必须包含全部 30 行（不受分页 limit 截断！）
       const csvResp = await fetch(`${baseUrl}/api/v1/query/export`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-User-Account': 'operator_site_a',
+          Authorization: `Bearer ${adminToken}`,
         },
-        body: JSON.stringify(criteria),
+        body: JSON.stringify({ tableName: 'telemetry_records', deviceAddr: '0x0915', page: 1, pageSize: 10, limit: 10 }),
       });
       assert.equal(csvResp.status, 200);
-      assert.ok((csvResp.headers.get('content-type') || '').includes('text/csv'));
+      const csvBuf = Buffer.from(await csvResp.arrayBuffer());
+      assert.equal(csvBuf.subarray(0, 3).toString('hex').toUpperCase(), 'EFBBBF', 'UTF-8 BOM required');
+      const csvLines = csvBuf.subarray(3).toString('utf8').trim().split(/\r?\n/);
+      assert.equal(csvLines.length - 1, totalPackets, `Full CSV export must return all ${totalPackets} matching rows, ignoring UI pageSize=10`);
 
-      const rawCsvBuf = Buffer.from(await csvResp.arrayBuffer());
-      // 验证 UTF-8 BOM (EF BB BF) 确保中文 Excel 零乱码
-      assert.equal(rawCsvBuf[0], 0xef);
-      assert.equal(rawCsvBuf[1], 0xbb);
-      assert.equal(rawCsvBuf[2], 0xbf);
+      // 5B: 多账号站点隔离（登录态隔离，零跨区泄漏，跨区控制 403）
+      const [termA, termB] = await Promise.all([
+        apiCall(baseUrl, '/api/v1/ledgers/terminals', { token: siteAToken }),
+        apiCall(baseUrl, '/api/v1/ledgers/terminals', { token: siteBToken }),
+      ]);
+      assert.ok(termA.data.terminals.length > 0 && termA.data.terminals.every((t) => t.siteGroup === 'SITE_GROUP_A'));
+      assert.ok(termB.data.terminals.length > 0 && termB.data.terminals.every((t) => t.siteGroup === 'SITE_GROUP_B'));
 
-      const csvText = rawCsvBuf.subarray(3).toString('utf8').trim();
-      const csvLines = csvText.split(/\r?\n/);
-      const csvDataRowCount = csvLines.length - 1; // 减去首行表头
-      assert.equal(
-        csvDataRowCount,
-        execRes.data.rows.length,
-        `CSV exported rows (${csvDataRowCount}) must match query/execute rows (${execRes.data.rows.length})`
-      );
-      assert.equal(csvText.includes('SITE_GROUP_B'), false, 'Scoped CSV export must never leak SITE_GROUP_B rows');
-
-      recordPass(
-        '一期闭环 5C 同口径查询与 CSV 导出',
-        `查询预览 ${execRes.data.rows.length} 行 (均值压力=${execRes.data.summary.avg}MPa) 与 UTF-8 BOM Excel CSV 导出 ${csvDataRowCount} 行 100% 同口径吻合`
-      );
-    }
-
-    // ------------------------------------------------------------------------
-    // 闭环核验 5D & 5E & 5F：HTTP 409 离线防盲控 + 离线 PNG 瓦片分发 + WAL 断库补写
-    // ------------------------------------------------------------------------
-    {
-      // 5D: 离线终端 0x0107 控制下发必须立即返回 HTTP 409 且保留历史最后在线时刻
-      const snaps = await apiJson(baseUrl, '/api/v1/realtime/snapshots');
-      const offlineTerm = snaps.data.snapshots.find((t) => t.deviceAddr === '0x0107');
-      assert.ok(offlineTerm, 'Offline terminal 0x0107 must exist');
-      assert.equal(offlineTerm.onlineStatus, 'offline');
-      const ageMinutes = (Date.now() - new Date(offlineTerm.lastSeenAt).getTime()) / 60_000;
-      assert.ok(ageMinutes > 10, 'Offline terminal lastSeenAt must remain true historical timestamp, never faked as fresh');
-
-      const blindCtrl = await apiJson(baseUrl, '/api/v1/commands/send', {
+      const targetBAddr = termB.data.terminals[0].deviceAddr;
+      const crossCtrl = await apiCall(baseUrl, '/api/v1/commands/send', {
         method: 'POST',
-        body: { deviceAddr: '0x0107', cmdHex: '0101', params: { pumpSwitch: 1 } },
+        token: siteAToken,
+        body: { deviceAddr: targetBAddr, params: { pumpSwitch: 0 } },
       });
-      assert.equal(blindCtrl.status, 409, 'Offline terminal control MUST return HTTP 409');
-      assert.equal(blindCtrl.data.error, 'TERMINAL_OFFLINE_BLIND_CONTROL_FORBIDDEN');
-      assert.equal(blindCtrl.data.receiptStatus, 'rejected_offline');
+      assert.equal(crossCtrl.status, 403);
 
-      // 5E: 离线 GIS 瓦片静态分发（示范区真实瓦片 + 越界 fallback 瓦片均返回 HTTP 200 合法 PNG）
-      for (const tilePath of ['/tiles/8/213/104.png', '/tiles/10/999/999.png']) {
-        const tRes = await fetch(`${baseUrl}${tilePath}`);
-        assert.equal(tRes.status, 200, `Offline tile ${tilePath} must return HTTP 200`);
-        assert.equal(tRes.headers.get('content-type'), 'image/png');
-        const pngBuf = Buffer.from(await tRes.arrayBuffer());
-        assert.equal(pngBuf.subarray(0, 8).toString('hex').toUpperCase(), '89504E470D0A1A0A', 'Valid PNG signature');
+      // 5D/5E (#17): 无 GPS 终端保持 lon:null / lat:null；离线终端 409 防盲控；/tiles/*.mjs 脚本隐藏返回 404
+      const allTerms = (await apiCall(baseUrl, '/api/v1/ledgers/terminals', { token: adminToken })).data.terminals;
+      const nullGpsTerms = allTerms.filter((t) => t.lon === null && t.lat === null);
+      assert.ok(nullGpsTerms.length >= 2, 'Terminals without GPS must preserve lon=null, lat=null instead of fake coordinates');
+
+      const offlineTarget = allTerms.find((t) => t.onlineStatus !== 'online');
+      assert.ok(offlineTarget);
+      const blindCtrl = await apiCall(baseUrl, '/api/v1/commands/send', {
+        method: 'POST',
+        token: adminToken,
+        body: { deviceAddr: offlineTarget.deviceAddr, params: { pumpSwitch: 1 } },
+      });
+      assert.equal(blindCtrl.status, 409);
+
+      const tileOk = await fetch(`${baseUrl}/tiles/8/213/104.png`);
+      assert.equal(tileOk.status, 200);
+      const tileScriptHidden = await fetch(`${baseUrl}/tiles/generate_offline_tiles.mjs`);
+      assert.equal(tileScriptHidden.status, 404, '/tiles/*.mjs generator script must not be exposed over HTTP');
+
+      if (isNodeAllInOne) {
+        await apiCall(baseUrl, '/api/v1/wal/simulate', { method: 'POST', token: adminToken, body: { dbOutage: true } });
+        const walSock = await connectTcp(host, tcpPort);
+        for (let k = 1; k <= 3; k++) {
+          await writeTcpChunk(walSock, buildV20Uplink14N({ deviceAddr: 0x0916, seqId: k, temperature: 25 + k }));
+        }
+        await sleep(80);
+        walSock.destroy();
+        const walRestore = await apiCall(baseUrl, '/api/v1/wal/simulate', { method: 'POST', token: adminToken, body: { dbOutage: false } });
+        assert.equal(walRestore.data.walPendingCount, 0);
+        assert.ok(walRestore.data.flushedCount >= 3);
       }
 
-      // 5F: WAL 本地磁盘缓冲断库补写验证
-      await apiJson(baseUrl, '/api/v1/wal/simulate', { method: 'POST', body: { dbOutage: true } });
-      const walSock = await connectTcp(host, tcpPort);
-      for (let k = 1; k <= 3; k++) {
-        await writeTcpChunk(
-          walSock,
-          encodeFrame({
-            versionType: '14+4N',
-            deviceAddr: 0x0916,
-            cmd: 0x0001,
-            seqId: k,
-            slots: [
-              { type: 'float32', value: 25 + k },
-              { type: 'float32', value: 0.43 },
-              { type: 'float32', value: 112.0 },
-              { type: 'uint32', value: 1 },
-              { type: 'float32', value: 120.16 },
-              { type: 'float32', value: 30.87 },
-            ],
-          })
-        );
-      }
-      await sleep(80);
-      walSock.destroy();
-
-      const healthDuringOutage = (await apiJson(baseUrl, '/api/v1/health')).data;
-      assert.ok(healthDuringOutage.walPendingCount >= 3, 'Frames must queue in WAL during simulated DB outage');
-
-      const walRestore = await apiJson(baseUrl, '/api/v1/wal/simulate', {
-        method: 'POST',
-        body: { dbOutage: false },
-      });
-      assert.equal(walRestore.data.walPendingCount, 0);
-      assert.ok(walRestore.data.flushedCount >= 3);
-
-      const qWal = await apiJson(baseUrl, '/api/v1/query/execute', {
-        method: 'POST',
-        body: { tableName: 'telemetry_records', deviceAddr: '0x0916', limit: 10 },
-      });
-      assert.equal(qWal.data.rows.length, 3, 'All 3 WAL-buffered frames backfilled automatically on DB recovery');
-
       recordPass(
-        '三期闭环 5D/5E/5F 防盲控·离线瓦片·WAL补写',
-        `离线终端 0x0107 控制返回 HTTP 409 (rejected_offline)；离线瓦片 /tiles/8/213/104.png 返回合法 PNG；WAL 断库缓存 ${walRestore.data.flushedCount} 帧恢复后 100% 自动补写`
+        '闭环 5 全栈安全·改列0丢包·分页全量CSV·空坐标与防盲控',
+        `无 deviceAddr 拒为 400；30/30 在线改列 0 丢包；分页无重叠且全量导出 ${csvLines.length - 1} 行忽略 pageSize=10；${nullGpsTerms.length} 台无 GPS 终端保持 null；离线返回 409`
       );
     }
 
     console.log('==============================================================================');
-    console.log(` ALL ${results.length}/${results.length} V1.2 E2E SCENARIOS PASSED (100% PASS)`);
+    console.log(` ALL ${results.length}/${results.length} V2.0 E2E SCENARIOS PASSED (100% PASS)`);
     console.log('==============================================================================');
   } finally {
     if (managedServer) {

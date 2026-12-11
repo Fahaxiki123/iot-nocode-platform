@@ -11,11 +11,14 @@ const (
 	DefaultTemplate14ID = "tpl-14n-default"
 	DefaultTemplate10ID = "tpl-10n-legacy"
 
-	CmdTelemetryReport uint16 = 0x0101
-	CmdControlDownlink uint16 = 0x0201
-	CmdControlReceipt  uint16 = 0x8201
-	CmdLegacyReport    uint16 = 0x1001
-	CmdLegacyControl   uint16 = 0x1002
+	// Golden V2.0 Command Codes (identical across Go, PG16 seed, Node simulator, Web Portal, and README)
+	CmdTelemetryReport14 uint16 = 0x0001
+	CmdControlDownlink14 uint16 = 0x0101
+	CmdControlReceipt14  uint16 = 0x8101
+
+	CmdLegacyReport4    uint16 = 0x0002
+	CmdLegacyStatusOnly uint16 = 0x0003
+	CmdLegacyControl1   uint16 = 0x0102
 )
 
 // Registry manages active and editable protocol templates in memory.
@@ -25,7 +28,7 @@ type Registry struct {
 	order     []string
 }
 
-// NewDefaultRegistry initializes the dual-protocol registry with V1.2 default 14+4N and 10+4N templates.
+// NewDefaultRegistry initializes the dual-protocol registry with V2.0 Golden 14+4N and 10+4N templates.
 func NewDefaultRegistry() *Registry {
 	r := &Registry{
 		templates: make(map[string]ProtocolTemplate),
@@ -36,102 +39,129 @@ func NewDefaultRegistry() *Registry {
 	return r
 }
 
-// DefaultTemplates returns the built-in V1.2 14+4N and 10+4N protocol templates.
+// DefaultTemplates returns the V2.0 Golden 14+4N and 10+4N protocol templates.
 func DefaultTemplates() []ProtocolTemplate {
 	now := time.Now().UTC()
-	standardTelemetrySlots := []SlotDef{
+
+	// tpl-14n-default:
+	//   0x0001 (uplink, 8 slots = 32B, FrameLen=46B)
+	//   0x0101 (downlink, 2 slots = 8B, FrameLen=22B, capabilities=["pump_switch","set_pressure"], paired=0x8101)
+	//   0x8101 (receipt, 2 slots = 8B, FrameLen=22B, paired=0x0101: exec_code 1=success, applied_pressure)
+	slots14Up := []SlotDef{
 		{SlotIndex: 0, FieldKey: "temperature", Label: "水体温度", DataType: SlotTypeFloat32, Scale: 1.0, Offset: 0, Unit: "°C"},
 		{SlotIndex: 1, FieldKey: "pressure", Label: "管网压力", DataType: SlotTypeFloat32, Scale: 1.0, Offset: 0, Unit: "MPa"},
 		{SlotIndex: 2, FieldKey: "flow_rate", Label: "瞬时流量", DataType: SlotTypeFloat32, Scale: 1.0, Offset: 0, Unit: "m³/h"},
 		{SlotIndex: 3, FieldKey: "voltage", Label: "供电电压", DataType: SlotTypeFloat32, Scale: 1.0, Offset: 0, Unit: "V"},
 		{SlotIndex: 4, FieldKey: "pump_running", Label: "水泵运行状态", DataType: SlotTypeUint32, Scale: 1.0, Offset: 0, Unit: ""},
 		{SlotIndex: 5, FieldKey: "alarm_code", Label: "告警状态码", DataType: SlotTypeUint32, Scale: 1.0, Offset: 0, Unit: ""},
-		{SlotIndex: 6, FieldKey: "lon", Label: "GPS经度", DataType: SlotTypeFloat32, Scale: 1.0, Offset: 0, Unit: "°", GpsRole: "lon", GpsFormat: GPSFormatFloatDeg, CoordSystem: CoordWGS84},
-		{SlotIndex: 7, FieldKey: "lat", Label: "GPS纬度", DataType: SlotTypeFloat32, Scale: 1.0, Offset: 0, Unit: "°", GpsRole: "lat", GpsFormat: GPSFormatFloatDeg, CoordSystem: CoordWGS84},
+		{SlotIndex: 6, FieldKey: "lon", Label: "GPS经度", DataType: SlotTypeFloat32, Scale: 1.0, Offset: 0, Unit: "°E", GpsRole: "lon", GpsFormat: GPSFormatFloatDeg, CoordSystem: CoordWGS84},
+		{SlotIndex: 7, FieldKey: "lat", Label: "GPS纬度", DataType: SlotTypeFloat32, Scale: 1.0, Offset: 0, Unit: "°N", GpsRole: "lat", GpsFormat: GPSFormatFloatDeg, CoordSystem: CoordWGS84},
 	}
 
-	controlSlots := []SlotDef{
-		{SlotIndex: 0, FieldKey: "target_Code", Label: "控制寄存器码", DataType: SlotTypeUint32, Scale: 1.0, Unit: ""},
-		{SlotIndex: 1, FieldKey: "target_value", Label: "设定目标值", DataType: SlotTypeFloat32, Scale: 1.0, Unit: ""},
+	slots14Down := []SlotDef{
+		{SlotIndex: 0, FieldKey: "pump_switch", Label: "水泵启停开关", DataType: SlotTypeUint32, Scale: 1.0, Unit: ""},
+		{SlotIndex: 1, FieldKey: "target_pressure", Label: "目标压力设定", DataType: SlotTypeFloat32, Scale: 1.0, Unit: "MPa", Tolerance: 0.02},
 	}
-	controlSlots[0].FieldKey = "control_target"
 
-	receiptSlots := []SlotDef{
-		{SlotIndex: 0, FieldKey: "exec_code", Label: "执行结果码(0=成功)", DataType: SlotTypeUint32, Scale: 1.0, Unit: ""},
-		{SlotIndex: 1, FieldKey: "applied_value", Label: "生效当前值", DataType: SlotTypeFloat32, Scale: 1.0, Unit: ""},
+	slots14Ack := []SlotDef{
+		{SlotIndex: 0, FieldKey: "exec_code", Label: "执行结果码(1=成功,0=拒绝,>=2=硬件错误)", DataType: SlotTypeUint32, Scale: 1.0, Unit: ""},
+		{SlotIndex: 1, FieldKey: "applied_pressure", Label: "实际生效压力回读", DataType: SlotTypeFloat32, Scale: 1.0, Unit: "MPa", Tolerance: 0.02},
 	}
 
 	tpl14 := NormalizeTemplate(ProtocolTemplate{
-		ID:           DefaultTemplate14ID,
-		Name:         "新版 14+4N 标准双向带序号协议模板",
-		VersionType:  Version14Plus4N,
-		HeaderHex:    "AA55",
-		TailHex:      "55AA",
-		Endianness:   EndianLittle,
-		ChecksumAlgo: ChecksumCRC16Modbus,
-		IsActive:     true,
-		UpdatedAt:    now,
+		ID:              DefaultTemplate14ID,
+		Name:            "新版 14+4N 标准双向带序号协议模板",
+		VersionType:     Version14Plus4N,
+		HeaderHex:       "AA55",
+		TailHex:         "55AA",
+		Endianness:      EndianLittle,
+		ChecksumAlgo:    ChecksumCRC16Modbus,
+		SpecStatus:      SpecStatusPendingBoardLock,
+		SpecStatusLabel: SpecStatusLabelPending,
+		IsActive:        true,
+		UpdatedAt:       now,
 		Commands: []CommandDef{
 			{
-				CmdHex:        FormatCmdHex(CmdTelemetryReport),
-				Name:          "终端周期遥测上报(含经纬度)",
+				CmdHex:        FormatCmdHex(CmdTelemetryReport14),
+				Name:          "综合遥测含经纬度周期上报",
 				Direction:     "uplink",
 				ExpectedSlots: 8,
-				Slots:         standardTelemetrySlots,
+				Slots:         slots14Up,
 			},
 			{
-				CmdHex:        FormatCmdHex(CmdControlDownlink),
-				Name:          "平台远程控制/参数设定下发",
+				CmdHex:        FormatCmdHex(CmdControlDownlink14),
+				Name:          "远程启停与目标压力控制下发",
 				Direction:     "downlink",
 				ExpectedSlots: 2,
 				IsControl:     true,
-				Slots:         controlSlots,
+				PairedCmdHex:  FormatCmdHex(CmdControlReceipt14),
+				Capabilities:  []string{CapabilityPumpSwitch, CapabilitySetPressure},
+				Slots:         slots14Down,
 			},
 			{
-				CmdHex:        FormatCmdHex(CmdControlReceipt),
+				CmdHex:        FormatCmdHex(CmdControlReceipt14),
 				Name:          "终端同号控制执行回执",
 				Direction:     "receipt",
 				ExpectedSlots: 2,
 				IsReceipt:     true,
-				Slots:         receiptSlots,
+				PairedCmdHex:  FormatCmdHex(CmdControlDownlink14),
+				Slots:         slots14Ack,
 			},
 		},
 	})
 
-	legacySlots := []SlotDef{
+	// tpl-10n-legacy:
+	//   0x0002 (uplink, 4 slots = 16B, Total=26B, no alarm_code, no GPS)
+	//   0x0003 (uplink, 1 slot = 4B, Total=14B, status-only pump_running)
+	//   0x0102 (downlink, 1 slot = 4B, Total=14B, capabilities=["pump_switch"] ONLY)
+	slots10Up4 := []SlotDef{
 		{SlotIndex: 0, FieldKey: "temperature", Label: "水体温度", DataType: SlotTypeFloat32, Scale: 1.0, Unit: "°C"},
 		{SlotIndex: 1, FieldKey: "pressure", Label: "管网压力", DataType: SlotTypeFloat32, Scale: 1.0, Unit: "MPa"},
-		{SlotIndex: 2, FieldKey: "flow_rate", Label: "瞬时流量", DataType: SlotTypeFloat32, Scale: 1.0, Unit: "m³/h"},
+		{SlotIndex: 2, FieldKey: "voltage", Label: "供电电压", DataType: SlotTypeFloat32, Scale: 1.0, Unit: "V"},
 		{SlotIndex: 3, FieldKey: "pump_running", Label: "水泵运行状态", DataType: SlotTypeUint32, Scale: 1.0, Unit: ""},
-		{SlotIndex: 4, FieldKey: "lon", Label: "GPS经度", DataType: SlotTypeFloat32, Scale: 1.0, Unit: "°", GpsRole: "lon", GpsFormat: GPSFormatFloatDeg, CoordSystem: CoordWGS84},
-		{SlotIndex: 5, FieldKey: "lat", Label: "GPS纬度", DataType: SlotTypeFloat32, Scale: 1.0, Unit: "°", GpsRole: "lat", GpsFormat: GPSFormatFloatDeg, CoordSystem: CoordWGS84},
+	}
+	slots10Status1 := []SlotDef{
+		{SlotIndex: 0, FieldKey: "pump_running", Label: "水泵运行状态", DataType: SlotTypeUint32, Scale: 1.0, Unit: ""},
+	}
+	slots10Down1 := []SlotDef{
+		{SlotIndex: 0, FieldKey: "pump_switch", Label: "水泵启停开关", DataType: SlotTypeUint32, Scale: 1.0, Unit: ""},
 	}
 
 	tpl10 := NormalizeTemplate(ProtocolTemplate{
-		ID:           DefaultTemplate10ID,
-		Name:         "旧版 10+4N 存量兼容协议模板",
-		VersionType:  Version10Plus4N,
-		HeaderHex:    "AA55",
-		TailHex:      "55AA",
-		Endianness:   EndianLittle,
-		ChecksumAlgo: ChecksumCRC16Modbus,
-		IsActive:     true,
-		UpdatedAt:    now,
+		ID:              DefaultTemplate10ID,
+		Name:            "旧版 10+4N 存量兼容协议模板",
+		VersionType:     Version10Plus4N,
+		HeaderHex:       "AA55",
+		TailHex:         "55AA",
+		Endianness:      EndianLittle,
+		ChecksumAlgo:    ChecksumCRC16Modbus,
+		SpecStatus:      SpecStatusPendingBoardLock,
+		SpecStatusLabel: SpecStatusLabelPending,
+		IsActive:        true,
+		UpdatedAt:       now,
 		Commands: []CommandDef{
 			{
-				CmdHex:        FormatCmdHex(CmdLegacyReport),
-				Name:          "老设备周期遥测/状态读回上报",
+				CmdHex:        FormatCmdHex(CmdLegacyReport4),
+				Name:          "存量设备基础四遥上报(无告警码/无GPS)",
 				Direction:     "uplink",
-				ExpectedSlots: 6,
-				Slots:         legacySlots,
+				ExpectedSlots: 4,
+				Slots:         slots10Up4,
 			},
 			{
-				CmdHex:        FormatCmdHex(CmdLegacyControl),
-				Name:          "老设备无序号控制下发",
+				CmdHex:        FormatCmdHex(CmdLegacyStatusOnly),
+				Name:          "存量设备单槽位状态上报",
+				Direction:     "uplink",
+				ExpectedSlots: 1,
+				Slots:         slots10Status1,
+			},
+			{
+				CmdHex:        FormatCmdHex(CmdLegacyControl1),
+				Name:          "存量设备无序号启停控制(仅支持启停)",
 				Direction:     "downlink",
-				ExpectedSlots: 2,
+				ExpectedSlots: 1,
 				IsControl:     true,
-				Slots:         controlSlots,
+				Capabilities:  []string{CapabilityPumpSwitch},
+				Slots:         slots10Down1,
 			},
 		},
 	})
@@ -155,7 +185,7 @@ func (r *Registry) Upsert(tpl ProtocolTemplate) ProtocolTemplate {
 	return norm
 }
 
-// ReplaceAll replaces registry templates atomically (e.g. on DB sync), keeping built-in defaults if DB is empty.
+// ReplaceAll replaces registry templates atomically on DB sync, keeping built-in defaults if list is empty.
 func (r *Registry) ReplaceAll(list []ProtocolTemplate) {
 	if len(list) == 0 {
 		return
@@ -184,7 +214,7 @@ func (r *Registry) List() []ProtocolTemplate {
 	return out
 }
 
-// ActiveTemplates returns only enabled templates, preferring 14+4N templates first.
+// ActiveTemplates returns only enabled templates.
 func (r *Registry) ActiveTemplates() []ProtocolTemplate {
 	all := r.List()
 	out := make([]ProtocolTemplate, 0, len(all))
@@ -199,16 +229,25 @@ func (r *Registry) ActiveTemplates() []ProtocolTemplate {
 	return out
 }
 
-// Get fetches a template by ID, or returns the default template for a versionType ("14+4N" / "10+4N").
+// GetStrict fetches a template strictly by exact template ID without silent fallback.
+func (r *Registry) GetStrict(templateID string) (ProtocolTemplate, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	t, ok := r.templates[strings.TrimSpace(templateID)]
+	return t, ok
+}
+
+// Get fetches a template by ID, or returns the active template for a versionType ("14+4N" / "10+4N").
 func (r *Registry) Get(idOrVersion string) (ProtocolTemplate, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if t, ok := r.templates[idOrVersion]; ok {
+	key := strings.TrimSpace(idOrVersion)
+	if t, ok := r.templates[key]; ok {
 		return t, true
 	}
 	for _, id := range r.order {
 		t := r.templates[id]
-		if strings.EqualFold(t.VersionType, idOrVersion) {
+		if strings.EqualFold(t.VersionType, key) {
 			return t, true
 		}
 	}
@@ -218,7 +257,7 @@ func (r *Registry) Get(idOrVersion string) (ProtocolTemplate, bool) {
 	return ProtocolTemplate{}, false
 }
 
-// PresetSamples generates the 5 canonical 1-click hex examples for Protocol Studio.
+// PresetSamples generates the 5 canonical 1-click hex examples aligned 1:1 with V2.0 Golden Spec.
 func (r *Registry) PresetSamples() []PresetSample {
 	tpl14, ok14 := r.Get(DefaultTemplate14ID)
 	if !ok14 {
@@ -229,10 +268,10 @@ func (r *Registry) PresetSamples() []PresetSample {
 		tpl10 = DefaultTemplates()[1]
 	}
 
-	report14, _ := EncodeFrame(tpl14, 0x0001, CmdTelemetryReport, 101, []float64{23.6, 0.42, 128.5, 24.1, 1, 0, 120.1551, 30.2741})
-	ctrl14, _ := EncodeFrame(tpl14, 0x0001, CmdControlDownlink, 102, []float64{1, 1})
-	rcpt14, _ := EncodeFrame(tpl14, 0x0001, CmdControlReceipt, 102, []float64{0, 1})
-	report10, _ := EncodeFrame(tpl10, 0x00A1, CmdLegacyReport, 0, []float64{21.8, 0.36, 95.2, 1, 118.3725, 29.7142})
+	report14, _ := EncodeFrame(tpl14, 0x0101, CmdTelemetryReport14, 0, []float64{24.6, 0.42, 128.5, 24.1, 1, 0, 120.1551, 30.2741})
+	ctrl14, _ := EncodeFrame(tpl14, 0x0101, CmdControlDownlink14, 42, []float64{1, 0.48})
+	rcpt14, _ := EncodeFrame(tpl14, 0x0101, CmdControlReceipt14, 42, []float64{1, 0.48})
+	report10, _ := EncodeFrame(tpl10, 0x0203, CmdLegacyReport4, 0, []float64{27.8, 0.36, 24.2, 1})
 
 	badCRC := make([]byte, len(report14))
 	copy(badCRC, report14)
@@ -248,7 +287,7 @@ func (r *Registry) PresetSamples() []PresetSample {
 			TemplateID:  tpl14.ID,
 			VersionType: Version14Plus4N,
 			RawHex:      FormatHexSpaced(report14),
-			Description: "新版 14+4N 终端 0001 上报温度/压力/流量/电压/泵状态/告警码及 WGS-84 经纬度 (SeqID=101)",
+			Description: "新版 14+4N 终端 0101 上报 8 槽位遥测与 WGS-84 经纬度 (Cmd=0x0001, FrameLen=46B)",
 		},
 		{
 			Key:         "14n_control_downlink",
@@ -256,7 +295,7 @@ func (r *Registry) PresetSamples() []PresetSample {
 			TemplateID:  tpl14.ID,
 			VersionType: Version14Plus4N,
 			RawHex:      FormatHexSpaced(ctrl14),
-			Description: "新版 14+4N 平台下发启泵指令 (SeqID=102, Cmd=0x0201)",
+			Description: "新版 14+4N 平台下发启泵与目标稳压 0.48 MPa 指令 (Cmd=0x0101, SeqID=42, FrameLen=22B)",
 		},
 		{
 			Key:         "14n_control_receipt",
@@ -264,7 +303,7 @@ func (r *Registry) PresetSamples() []PresetSample {
 			TemplateID:  tpl14.ID,
 			VersionType: Version14Plus4N,
 			RawHex:      FormatHexSpaced(rcpt14),
-			Description: "新版 14+4N 终端同号回执确认已生效 (SeqID=102, Cmd=0x8201, exec_code=0)",
+			Description: "新版 14+4N 终端同号回执确认已生效 (Cmd=0x8101, SeqID=42, exec_code=1, applied_pressure=0.48 MPa)",
 		},
 		{
 			Key:         "10n_legacy_report",
@@ -272,7 +311,7 @@ func (r *Registry) PresetSamples() []PresetSample {
 			TemplateID:  tpl10.ID,
 			VersionType: Version10Plus4N,
 			RawHex:      FormatHexSpaced(report10),
-			Description: "旧版 10+4N 存量终端 00A1 遥测与经纬度上报 (Cmd=0x1001, N=6)",
+			Description: "旧版 10+4N 存量终端 0203 四遥上报 (Cmd=0x0002, N=4, 总长 26B)",
 		},
 		{
 			Key:         "14n_bad_crc",

@@ -1,6 +1,6 @@
 <template>
   <div class="overview-page">
-    <!-- ==================== 标准简洁总览视图 (默认无任何编辑器杂乱控件) ==================== -->
+    <!-- ==================== 标准简洁总览视图 ==================== -->
     <template v-if="!customLayoutMode">
       <!-- Row 1: 3-Second Focus — 4 Clickable KPI Summary Cards -->
       <section class="kpi-row" aria-label="核心运行指标">
@@ -12,10 +12,10 @@
         >
           <div class="kpi-top">
             <span class="kpi-label">设备总数</span>
-            <span class="kpi-tag neutral">全部站点范围</span>
+            <span class="kpi-tag neutral">{{ store.authUser?.scopeLabel || '当前视角' }}</span>
           </div>
           <div class="kpi-number num-tabular">{{ stats.total }} <small>台</small></div>
-          <div class="kpi-foot">点击查看所有接入设备</div>
+          <div class="kpi-foot">点击查看当前权限内所有设备</div>
         </button>
 
         <button
@@ -65,14 +65,13 @@
         </button>
       </section>
 
-      <!-- Row 2: Visual Analytics (Live Trend Chart + Attention/Alerts Feed) -->
+      <!-- Row 2: Visual Analytics (Dynamic No-Code Metric Trend Chart + Alerts Feed) -->
       <section class="analytics-row">
-        <!-- Left: Clean Live Trend Card -->
         <div class="card trend-overview-card">
           <div class="card-header">
             <div>
               <h2 class="card-title">重点设备运行趋势</h2>
-              <div class="card-subtitle">实时跟踪单台设备近期关键监测曲线变化</div>
+              <div class="card-subtitle">动态联动无代码数据表数值字段，实时跟踪单机曲线变化</div>
             </div>
 
             <div class="trend-controls">
@@ -88,15 +87,25 @@
 
               <div class="metric-pill-group">
                 <button
-                  v-for="mk in ['pressure', 'flow_rate', 'temperature']"
-                  :key="mk"
+                  v-for="m in dynamicNumericMetrics.slice(0, 5)"
+                  :key="m.key"
                   type="button"
                   class="pill-tab"
-                  :class="{ active: overviewMetric === mk }"
-                  @click="overviewMetric = mk"
+                  :class="{ active: overviewMetric === m.key }"
+                  @click="overviewMetric = m.key"
                 >
-                  {{ metricMeta(mk).label }}
+                  {{ m.label }}
                 </button>
+                <select
+                  v-if="dynamicNumericMetrics.length > 5"
+                  class="select btn-xs"
+                  style="width: auto; min-width: 120px"
+                  v-model="overviewMetric"
+                >
+                  <option v-for="m in dynamicNumericMetrics" :key="m.key" :value="m.key">
+                    {{ m.label }}
+                  </option>
+                </select>
               </div>
             </div>
           </div>
@@ -104,15 +113,15 @@
           <div class="trend-summary-strip num-tabular">
             <div class="t-stat">
               <span>当前读数</span>
-              <strong>{{ trendStats(overviewMetric).last }} {{ metricMeta(overviewMetric).unit }}</strong>
+              <strong>{{ trendStats(overviewMetric, focusTerm).last }} {{ metricMeta(overviewMetric).unit }}</strong>
             </div>
             <div class="t-stat">
               <span>近期平均</span>
-              <strong>{{ trendStats(overviewMetric).avg }} {{ metricMeta(overviewMetric).unit }}</strong>
+              <strong>{{ trendStats(overviewMetric, focusTerm).avg }} {{ metricMeta(overviewMetric).unit }}</strong>
             </div>
             <div class="t-stat">
               <span>最高峰值</span>
-              <strong>{{ trendStats(overviewMetric).max }} {{ metricMeta(overviewMetric).unit }}</strong>
+              <strong>{{ trendStats(overviewMetric, focusTerm).max }} {{ metricMeta(overviewMetric).unit }}</strong>
             </div>
             <div class="t-stat">
               <span>设备状态</span>
@@ -140,9 +149,9 @@
                 stroke="#E2E8F0"
                 stroke-dasharray="4 4"
               />
-              <path :d="buildTrendAreaPath(overviewMetric, 612, 140)" fill="url(#overviewBlueArea)" />
+              <path :d="buildTrendAreaPath(overviewMetric, focusTerm, 612, 140)" fill="url(#overviewBlueArea)" />
               <polyline
-                :points="buildTrendPolyline(overviewMetric, 612, 140)"
+                :points="buildTrendPolyline(overviewMetric, focusTerm, 612, 140)"
                 fill="none"
                 stroke="#2563EB"
                 stroke-width="2.5"
@@ -150,12 +159,12 @@
                 stroke-linecap="round"
               />
               <circle
-                v-for="(pt, pIdx) in getTrendPointsCoords(overviewMetric, 612, 140)"
+                v-for="(pt, pIdx) in getTrendPointsCoords(overviewMetric, focusTerm, 612, 140)"
                 :key="pIdx"
                 :cx="pt.x"
                 :cy="pt.y"
-                :r="pIdx === getTrendPointsCoords(overviewMetric, 612, 140).length - 1 ? 4.5 : 2.2"
-                :fill="pIdx === getTrendPointsCoords(overviewMetric, 612, 140).length - 1 ? '#1D4ED8' : '#60A5FA'"
+                :r="pIdx === getTrendPointsCoords(overviewMetric, focusTerm, 612, 140).length - 1 ? 4.5 : 2.2"
+                :fill="pIdx === getTrendPointsCoords(overviewMetric, focusTerm, 612, 140).length - 1 ? '#1D4ED8' : '#60A5FA'"
               />
             </svg>
           </div>
@@ -185,12 +194,12 @@
                   :class="item.onlineStatus !== 'online' ? 'offline' : 'alarm'"
                 ></span>
                 <div>
-                  <div class="att-name">{{ item.name }}</div>
+                  <div class="att-name">{{ item.name }}（{{ item.deviceAddr }}）</div>
                   <div class="att-reason">
                     {{
                       item.onlineStatus !== 'online'
                         ? `通讯中断 · 最后在线 ${formatShortTime(item.lastSeenAt)}`
-                        : item.alarmMessage || `出水压力偏高 (${item.latestMetrics?.pressure} MPa)`
+                        : item.alarmMessage || `出水压力偏高 (${formatMetricNumber(item.latestMetrics?.pressure, '-')} MPa)`
                     }}
                   </div>
                 </div>
@@ -215,7 +224,7 @@
           <div>
             <h2 class="card-title">设备实时状态列表</h2>
             <div class="card-subtitle">
-              共筛选出 <strong>{{ filteredTableTerminals.length }}</strong> 台设备，点击「远程操作 / 详情」可执行启停控制或登记检修
+              共筛选出 <strong>{{ filteredTableTerminals.length }}</strong> 台设备，点击「远程操作 / 详情」可执行受控启停或登记检修
             </div>
           </div>
 
@@ -247,7 +256,6 @@
               </button>
             </div>
 
-            <!-- Progressive Disclosure Toggle for Mode A Grid Customization -->
             <button
               type="button"
               class="btn btn-sm"
@@ -263,8 +271,9 @@
           <table class="data-table">
             <thead>
               <tr>
-                <th>设备名称</th>
+                <th>设备名称与编号</th>
                 <th>所属站点</th>
+                <th>协议</th>
                 <th>运行状态</th>
                 <th>出水压力</th>
                 <th>瞬时流量</th>
@@ -281,26 +290,35 @@
                   <div class="dev-sub-code code-text">编号 {{ t.deviceAddr }}</div>
                 </td>
                 <td>{{ findSiteName(t.siteId) }}</td>
+                <td><span class="badge badge-offline">{{ t.protocolVersion }}</span></td>
                 <td>
                   <span class="badge" :class="termStatusBadgeClass(t)">
                     {{ termStatusText(t) }}
                   </span>
                 </td>
                 <td class="num-tabular">
-                  <strong>{{ t.latestMetrics?.pressure ?? '-' }}</strong>
-                  <span class="unit-muted"> MPa</span>
+                  <strong>{{ formatMetricNumber(t.latestMetrics?.pressure) }}</strong>
+                  <span v-if="t.latestMetrics?.pressure !== undefined && t.latestMetrics?.pressure !== null" class="unit-muted"> MPa</span>
                 </td>
                 <td class="num-tabular">
-                  {{ t.latestMetrics?.flow_rate ?? '-' }}
-                  <span class="unit-muted"> m³/h</span>
+                  {{ formatMetricNumber(t.latestMetrics?.flow_rate) }}
+                  <span v-if="t.latestMetrics?.flow_rate !== undefined && t.latestMetrics?.flow_rate !== null" class="unit-muted"> m³/h</span>
                 </td>
                 <td class="num-tabular">
-                  {{ t.latestMetrics?.temperature ?? '-' }}
-                  <span class="unit-muted"> ℃</span>
+                  {{ formatMetricNumber(t.latestMetrics?.temperature) }}
+                  <span v-if="t.latestMetrics?.temperature !== undefined && t.latestMetrics?.temperature !== null" class="unit-muted"> °C</span>
                 </td>
                 <td>
                   <span class="pump-text" :class="{ running: t.onlineStatus === 'online' && t.latestMetrics?.pump_running }">
-                    {{ t.onlineStatus !== 'online' ? '未知（离线）' : t.latestMetrics?.pump_running ? '运行中' : '已停机' }}
+                    {{
+                      t.onlineStatus !== 'online'
+                        ? '未知（离线）'
+                        : t.latestMetrics?.pump_running === undefined
+                          ? '—'
+                          : t.latestMetrics.pump_running
+                            ? '运行中'
+                            : '已停机'
+                    }}
                   </span>
                 </td>
                 <td class="num-tabular text-muted">{{ formatDateTime(t.lastSeenAt) }}</td>
@@ -311,13 +329,12 @@
                 </td>
               </tr>
               <tr v-if="pagedTerminals.length === 0">
-                <td colspan="9" class="empty-table-msg">没有符合当前筛选条件的设备</td>
+                <td colspan="10" class="empty-table-msg">没有符合当前筛选条件的设备</td>
               </tr>
             </tbody>
           </table>
         </div>
 
-        <!-- Clean Pagination Bar -->
         <div v-if="totalPages > 1" class="pagination-bar">
           <span class="page-info">
             第 {{ currentPage }} / {{ totalPages }} 页（共 {{ filteredTableTerminals.length }} 台设备）
@@ -334,12 +351,12 @@
       </section>
     </template>
 
-    <!-- ==================== 自定义积木排版视图 (仅点击「自定义排版」后展开) ==================== -->
+    <!-- ==================== 自定义积木排版视图 (严格 honoring w.deviceAddr 绑定 — #1) ==================== -->
     <template v-else>
       <section class="card custom-editor-bar">
         <div class="editor-bar-left">
           <span class="badge badge-info">自定义积木排版</span>
-          <span class="editor-tip">按住卡片标题可拖拽调整顺序，可自由设置每张卡片在电脑端的列宽（1~4列，手机端自动单列显示）</span>
+          <span class="editor-tip">每张卡片支持绑定独立设备与动态字段，电脑端 1~4 列可调，手机端自动单列流式排布</span>
         </div>
 
         <div class="editor-bar-right">
@@ -377,21 +394,42 @@
           <div class="widget-head">
             <div class="widget-title-wrap">
               <span class="drag-handle" title="拖拽排序">⋮⋮</span>
-              <input class="input input-compact" v-model="w.title" style="width: 165px" />
+              <input class="input input-compact" v-model="w.title" style="width: 145px" />
             </div>
 
             <div class="widget-edit-bar">
+              <!-- Explicit Device Binding Selector per Widget (#1) -->
+              <select
+                v-if="w.type !== 'detail_table'"
+                class="select input-compact"
+                style="min-width: 140px"
+                v-model="w.deviceAddr"
+                title="指定绑定设备"
+              >
+                <option value="">跟随当前设备</option>
+                <option
+                  v-if="w.deviceAddr && !visibleTerminals.some((t) => t.deviceAddr === w.deviceAddr)"
+                  :value="w.deviceAddr"
+                >
+                  无权限/未知 ({{ w.deviceAddr }})
+                </option>
+                <option v-for="t in visibleTerminals" :key="t.deviceAddr" :value="t.deviceAddr">
+                  {{ t.deviceAddr }} · {{ t.name }}
+                </option>
+              </select>
+
+              <!-- Dynamic Metric Selector from store.nocodeTables (#14) -->
               <select
                 v-if="['stat_card', 'radial_gauge', 'trend_chart'].includes(w.type)"
                 class="select input-compact"
                 style="min-width: 120px"
                 v-model="w.metricKey"
               >
-                <option value="pressure">出水压力</option>
-                <option value="temperature">设备温度</option>
-                <option value="flow_rate">瞬时流量</option>
-                <option value="voltage">供电电压</option>
+                <option v-for="m in dynamicNumericMetrics" :key="m.key" :value="m.key">
+                  {{ m.label }}
+                </option>
               </select>
+
               <div class="span-pills">
                 <button
                   v-for="sp in [1, 2, 3, 4]"
@@ -410,15 +448,15 @@
             </div>
           </div>
 
-          <!-- Widget Bodies -->
+          <!-- Widget Bodies strictly using resolveWidgetBinding(w) -->
           <div v-if="w.type === 'stat_card'" class="stat-widget-body">
             <div class="stat-main-row">
-              <span class="stat-big-num num-tabular">{{ getMetricValue(w.metricKey) }}</span>
-              <span class="stat-unit">{{ metricMeta(w.metricKey).unit }}</span>
+              <span class="stat-big-num num-tabular">{{ getWidgetMetricValue(w) }}</span>
+              <span v-if="widgetTerm(w)" class="stat-unit">{{ metricMeta(w.metricKey).unit }}</span>
             </div>
             <div class="stat-footer">
-              <span>{{ focusTerm?.name }}</span>
-              <span>更新于 {{ formatShortTime(focusTerm?.lastSeenAt) }}</span>
+              <span>{{ widgetTerm(w) ? `${widgetTerm(w).name} (${widgetTerm(w).deviceAddr})` : resolveWidgetBinding(w).reason }}</span>
+              <span v-if="widgetTerm(w)">更新于 {{ formatShortTime(widgetTerm(w).lastSeenAt) }}</span>
             </div>
           </div>
 
@@ -432,14 +470,14 @@
                 stroke-linecap="round"
               />
               <path
-                :d="describeArc(90, 86, 60, -120, gaugeEndAngle(w.metricKey))"
+                :d="describeArc(90, 86, 60, -120, gaugeEndAngle(w.metricKey, widgetTerm(w)))"
                 fill="none"
                 stroke="#2563EB"
                 stroke-width="12"
                 stroke-linecap="round"
               />
               <text x="90" y="84" text-anchor="middle" fill="#0F172A" font-size="22" font-weight="700">
-                {{ getMetricValue(w.metricKey) }}
+                {{ getWidgetMetricValue(w) }}
               </text>
               <text x="90" y="104" text-anchor="middle" fill="#64748B" font-size="11">
                 {{ metricMeta(w.metricKey).label }} ({{ metricMeta(w.metricKey).unit }})
@@ -450,7 +488,7 @@
           <div v-else-if="w.type === 'trend_chart'" class="trend-widget-body">
             <svg viewBox="0 0 560 145" class="clean-trend-svg" preserveAspectRatio="none">
               <polyline
-                :points="buildTrendPolyline(w.metricKey, 536, 115)"
+                :points="buildTrendPolyline(w.metricKey, widgetTerm(w), 536, 115)"
                 fill="none"
                 stroke="#2563EB"
                 stroke-width="2.4"
@@ -458,27 +496,71 @@
             </svg>
           </div>
 
+          <!-- Remote Control Widget: Visibly shows bound deviceAddr + protocol badge & honors w.deviceAddr (#1, #7) -->
           <div v-else-if="w.type === 'remote_control'" class="ctrl-widget-body">
             <div class="ctrl-preview-note">
-              当前绑定设备：<strong>{{ focusTerm?.name }}</strong> · 状态：{{ currentReceiptText }}
+              <span>绑定设备：</span>
+              <strong class="code-text">{{ widgetTerm(w)?.deviceAddr || w.deviceAddr || '未绑定' }}</strong>
+              <span v-if="widgetTerm(w)" class="badge badge-info" style="margin-left: 6px">
+                {{ widgetTerm(w).protocolVersion }}
+              </span>
+              <span class="badge" :class="widgetReceiptBadgeClass(w)" style="margin-left: 6px">
+                {{ widgetReceiptText(w) }}
+              </span>
             </div>
+
+            <div v-if="resolveWidgetBinding(w).locked" class="blind-control-lock-banner" style="margin-bottom: 10px">
+              <span>⚠</span>
+              <span>{{ resolveWidgetBinding(w).reason }}</span>
+            </div>
+
             <div class="ctrl-actions-row">
-              <button type="button" class="btn btn-sm btn-success" :disabled="controlLock.locked" @click="sendGridCommand(1)">
+              <button
+                type="button"
+                class="btn btn-sm btn-success"
+                :disabled="resolveWidgetBinding(w).locked || sendingCmd"
+                @click="sendGridCommand(w, 1, false)"
+              >
                 启动水泵
               </button>
-              <button type="button" class="btn btn-sm btn-danger" :disabled="controlLock.locked" @click="sendGridCommand(0)">
+              <button
+                type="button"
+                class="btn btn-sm btn-danger"
+                :disabled="resolveWidgetBinding(w).locked || sendingCmd"
+                @click="sendGridCommand(w, 0, false)"
+              >
                 停止水泵
               </button>
+              <template v-if="widgetSupportsSetPressure(w)">
+                <input
+                  type="number"
+                  step="0.02"
+                  min="0.1"
+                  max="1.2"
+                  class="input num-tabular input-compact"
+                  style="width: 82px"
+                  v-model.number="targetPressureInput"
+                  :disabled="resolveWidgetBinding(w).locked"
+                />
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  :disabled="resolveWidgetBinding(w).locked || sendingCmd"
+                  @click="sendGridCommand(w, 1, true)"
+                >
+                  设压(MPa)
+                </button>
+              </template>
             </div>
           </div>
 
           <div v-else-if="w.type === 'quick_ledger_form'" class="quick-ledger-body">
             <input class="input" v-model="quickLedger.summary" placeholder="输入现场巡检或维修记录..." />
-            <button type="button" class="btn btn-sm btn-primary" @click="submitQuickLedger">保存检修记录</button>
+            <button type="button" class="btn btn-sm btn-primary" @click="submitQuickLedger(widgetTerm(w))">保存检修记录</button>
           </div>
 
           <div v-else-if="w.type === 'detail_table'" class="detail-table-preview">
-            已嵌入设备实时状态表格（共 {{ visibleTerminals.length }} 台设备）
+            已嵌入设备实时状态表格（当前可见 {{ visibleTerminals.length }} 台设备）
           </div>
         </article>
       </div>
@@ -496,35 +578,27 @@
               </span>
             </div>
             <div class="drawer-sub">
-              设备编号 {{ drawerTerminal.deviceAddr }} · {{ findSiteName(drawerTerminal.siteId) }}
+              设备编号 <span class="code-text">{{ drawerTerminal.deviceAddr }}</span>
+              · 协议 <span class="code-text">{{ drawerTerminal.protocolVersion }}</span>
+              · {{ findSiteName(drawerTerminal.siteId) }}
             </div>
           </div>
           <button type="button" class="btn btn-sm" @click="drawerAddr = ''">关闭</button>
         </div>
 
-        <!-- Offline Stale Data Notice -->
         <div v-if="drawerTerminal.onlineStatus !== 'online'" class="stale-notice">
           该设备当前处于离线状态，下方展示的是断线前最后一次上报记录（{{ formatDateTime(drawerTerminal.lastSeenAt) }}），并非实时数值。
         </div>
 
-        <!-- Live Readings + Radial Pressure Gauge -->
+        <!-- Dynamic Readings Grid -->
         <div class="drawer-metrics-section">
           <div class="drawer-metrics-grid num-tabular">
-            <div class="d-metric">
-              <span>出水压力</span>
-              <strong>{{ drawerTerminal.latestMetrics?.pressure ?? '-' }} <small>MPa</small></strong>
-            </div>
-            <div class="d-metric">
-              <span>瞬时流量</span>
-              <strong>{{ drawerTerminal.latestMetrics?.flow_rate ?? '-' }} <small>m³/h</small></strong>
-            </div>
-            <div class="d-metric">
-              <span>设备温度</span>
-              <strong>{{ drawerTerminal.latestMetrics?.temperature ?? '-' }} <small>℃</small></strong>
-            </div>
-            <div class="d-metric">
-              <span>供电电压</span>
-              <strong>{{ drawerTerminal.latestMetrics?.voltage ?? '-' }} <small>V</small></strong>
+            <div v-for="m in dynamicNumericMetrics" :key="m.key" class="d-metric">
+              <span>{{ m.label }}</span>
+              <strong>
+                {{ formatMetricNumber(drawerTerminal.latestMetrics?.[m.key]) }}
+                <small v-if="drawerTerminal.latestMetrics?.[m.key] !== undefined && drawerTerminal.latestMetrics?.[m.key] !== null">{{ m.unit }}</small>
+              </strong>
             </div>
           </div>
 
@@ -533,10 +607,14 @@
           </div>
         </div>
 
-        <!-- Remote Control Card -->
+        <!-- Remote Control Card: Visibly displays bound deviceAddr + protocol badge + capability-aware setpoint -->
         <div class="drawer-section-box">
           <div class="drawer-sec-head">
-            <strong>远程启停与压力设定</strong>
+            <div class="ctrl-header-tags">
+              <strong>远程操作控制</strong>
+              <span class="badge badge-offline code-text">{{ drawerTerminal.deviceAddr }}</span>
+              <span class="badge badge-info">{{ drawerTerminal.protocolVersion }}</span>
+            </div>
             <span class="badge" :class="drawerReceiptBadgeClass">{{ drawerReceiptText }}</span>
           </div>
 
@@ -564,7 +642,7 @@
             </button>
           </div>
 
-          <div class="drawer-setpoint-row">
+          <div v-if="drawerSupportsSetPressure" class="drawer-setpoint-row">
             <label>目标压力 (MPa)</label>
             <input
               type="number"
@@ -584,6 +662,9 @@
             >
               发送设定
             </button>
+          </div>
+          <div v-else class="legacy-only-switch-note">
+            该设备采用老设备兼容协议（10+4N），仅支持水泵启停开关控制，不支持远程设定目标压力。
           </div>
         </div>
 
@@ -610,25 +691,16 @@
             <label>处理情况说明</label>
             <input class="input" v-model="quickLedger.summary" placeholder="填写现场检查或维修处理结果..." />
           </div>
-          <button type="button" class="btn btn-sm btn-primary" @click="submitQuickLedger">
+          <button type="button" class="btn btn-sm btn-primary" @click="submitQuickLedger(drawerTerminal)">
             保存至检修台账
           </button>
         </div>
 
-        <!-- Quick Jump Links -->
         <div class="drawer-jump-footer">
-          <button
-            type="button"
-            class="btn btn-sm"
-            @click="jumpFromDrawer('canvas')"
-          >
+          <button type="button" class="btn btn-sm" @click="jumpFromDrawer('canvas')">
             前往工艺画面
           </button>
-          <button
-            type="button"
-            class="btn btn-sm"
-            @click="jumpFromDrawer('gis')"
-          >
+          <button type="button" class="btn btn-sm" @click="jumpFromDrawer('gis')">
             在地图中查看位置
           </button>
         </div>
@@ -642,16 +714,22 @@ import { ref, reactive, computed, watch } from 'vue';
 import {
   store,
   RECEIPT_META,
+  normalizeAddr,
   visibleSites,
   visibleTerminals,
   globalStats,
   selectedTerminal,
+  dynamicNumericMetrics,
+  getMetricMetaByKey,
+  getTerminalCapabilities,
   getControlLockState,
+  formatReceiptBadgeText,
   dispatchTerminalCommand,
   drillDownToTerminal,
   apiRequest,
   loadMaintenanceRecords,
   pushToast,
+  formatMetricNumber,
   formatDateTime
 } from '../store/platformStore.js';
 
@@ -672,7 +750,7 @@ const currentPage = ref(1);
 const PAGE_SIZE = 10;
 
 const drawerAddr = ref('');
-const targetPressureInput = ref(0.46);
+const targetPressureInput = ref(0.48);
 const sendingCmd = ref(false);
 
 const quickLedger = reactive({
@@ -688,9 +766,7 @@ const statusPills = [
   { key: 'offline', label: '离线' }
 ];
 
-const normalRunningCount = computed(() => {
-  return Math.max(0, stats.value.online - stats.value.alarm);
-});
+const normalRunningCount = computed(() => Math.max(0, stats.value.online - stats.value.alarm));
 
 const attentionTerminals = computed(() => {
   const alarms = visibleTerminals.value.filter((t) => t.onlineStatus === 'online' && t.alarmActive);
@@ -712,16 +788,13 @@ const filteredTableTerminals = computed(() => {
   });
 });
 
-const totalPages = computed(() => {
-  return Math.max(1, Math.ceil(filteredTableTerminals.value.length / PAGE_SIZE));
-});
-
+const totalPages = computed(() => Math.max(1, Math.ceil(filteredTableTerminals.value.length / PAGE_SIZE)));
 const pagedTerminals = computed(() => {
   const start = (currentPage.value - 1) * PAGE_SIZE;
   return filteredTableTerminals.value.slice(start, start + PAGE_SIZE);
 });
 
-watch([statusFilter, siteFilter, tableKeyword, () => store.currentAccount], () => {
+watch([statusFilter, siteFilter, tableKeyword, () => store.authUser?.account], () => {
   currentPage.value = 1;
 });
 
@@ -752,18 +825,7 @@ function formatShortTime(iso) {
 }
 
 function metricMeta(key) {
-  const map = {
-    pressure: { label: '出水压力', unit: 'MPa', min: 0, max: 1.0 },
-    temperature: { label: '设备温度', unit: '℃', min: 0, max: 80 },
-    flow_rate: { label: '瞬时流量', unit: 'm³/h', min: 0, max: 450 },
-    voltage: { label: '供电电压', unit: 'V', min: 18, max: 400 }
-  };
-  return map[key] || map.pressure;
-}
-
-function getMetricValue(key) {
-  const val = focusTerm.value?.latestMetrics?.[key];
-  return val !== undefined && val !== null ? val : '-';
+  return getMetricMetaByKey(key);
 }
 
 /* ---------- Slide-Over Drawer State ---------- */
@@ -773,12 +835,12 @@ const drawerTerminal = computed(() => {
 });
 
 const drawerLock = computed(() => getControlLockState(drawerTerminal.value));
+const drawerSupportsSetPressure = computed(() => getTerminalCapabilities(drawerTerminal.value).supportsSetPressure);
 
 const drawerReceiptText = computed(() => {
   if (drawerLock.value.locked) return '设备离线·已禁控';
   const r = store.latestReceiptsByDevice[drawerTerminal.value?.deviceAddr];
-  if (!r) return '就绪';
-  return RECEIPT_META[r.receiptStatus]?.label || r.receiptLabel;
+  return formatReceiptBadgeText(r, '就绪');
 });
 
 const drawerReceiptBadgeClass = computed(() => {
@@ -799,38 +861,95 @@ function jumpFromDrawer(targetTab) {
   if (addr) drillDownToTerminal(addr, targetTab);
 }
 
-async function sendDrawerCommand(pumpSwitch, withSetpoint = false) {
+async function sendDrawerCommand(pumpSwitch, isSetpoint = false) {
   if (!drawerTerminal.value) return;
   sendingCmd.value = true;
   try {
     await dispatchTerminalCommand({
       terminal: drawerTerminal.value,
-      actionLabel: withSetpoint
+      actionLabel: isSetpoint
         ? `调整目标压力至 ${targetPressureInput.value} MPa`
         : pumpSwitch
           ? '远程启动水泵'
           : '远程停止水泵',
       pumpSwitch,
-      targetPressure: targetPressureInput.value
+      targetPressure: targetPressureInput.value,
+      isSetpoint
     });
   } finally {
     sendingCmd.value = false;
   }
 }
 
-/* ---------- Trend & SVG Radial Helpers ---------- */
-function getHistorySeries(metricKey) {
-  const addr = focusTerm.value?.deviceAddr;
-  const hist = (addr && store.historyByDevice[addr]) || [];
-  if (hist.length >= 2) {
-    return hist.slice(-30).map((h) => Number(h[metricKey] ?? 0));
+/* ---------- Strict Widget-Level Device Binding Resolution (#1) ---------- */
+function resolveWidgetBinding(w) {
+  if (w?.deviceAddr) {
+    const bound = normalizeAddr(w.deviceAddr);
+    const found = visibleTerminals.value.find((t) => t.deviceAddr === bound) || null;
+    if (!found) {
+      // NEVER fall back to focusTerm when an explicit w.deviceAddr is out-of-scope or missing!
+      return {
+        terminal: null,
+        locked: true,
+        reason: `绑定设备 (${bound}) 不在当前权限范围或不存在 · 已禁止控制`
+      };
+    }
+    const lock = getControlLockState(found);
+    return { terminal: found, locked: lock.locked, reason: lock.reason };
   }
-  const cur = Number(focusTerm.value?.latestMetrics?.[metricKey] ?? 0.42);
-  return [cur * 0.98, cur * 0.99, cur * 1.01, cur];
+  const term = focusTerm.value;
+  const lock = getControlLockState(term);
+  return { terminal: term, locked: lock.locked, reason: lock.reason };
 }
 
-function getTrendPointsCoords(metricKey, width = 612, height = 140) {
-  const series = getHistorySeries(metricKey);
+function widgetTerm(w) {
+  return resolveWidgetBinding(w).terminal;
+}
+
+function widgetSupportsSetPressure(w) {
+  return getTerminalCapabilities(widgetTerm(w)).supportsSetPressure;
+}
+
+function getWidgetMetricValue(w) {
+  const t = widgetTerm(w);
+  if (!t) return '—';
+  const val = t.latestMetrics?.[w.metricKey];
+  return formatMetricNumber(val, '—');
+}
+
+function widgetReceiptText(w) {
+  const bind = resolveWidgetBinding(w);
+  if (!bind.terminal) return '无权限·已禁控';
+  if (bind.locked) return '设备离线·已禁控';
+  const r = store.latestReceiptsByDevice[bind.terminal.deviceAddr];
+  return formatReceiptBadgeText(r, '就绪');
+}
+
+function widgetReceiptBadgeClass(w) {
+  const bind = resolveWidgetBinding(w);
+  if (bind.locked) return 'badge-offline';
+  const r = store.latestReceiptsByDevice[bind.terminal?.deviceAddr];
+  if (!r) return 'badge-info';
+  return RECEIPT_META[r.receiptStatus]?.badgeClass || 'badge-info';
+}
+
+/* ---------- Trend & SVG Radial Helpers (Zero fabricated sine-wave history!) ---------- */
+function getHistorySeries(metricKey, term) {
+  const addr = term?.deviceAddr;
+  const hist = (addr && store.historyByDevice[addr]) || [];
+  const validPts = hist
+    .map((h) => Number(h[metricKey]))
+    .filter((n) => Number.isFinite(n));
+  if (validPts.length >= 2) {
+    return validPts.slice(-30);
+  }
+  const cur = Number(term?.latestMetrics?.[metricKey]);
+  if (Number.isFinite(cur)) return [cur, cur];
+  return [0, 0];
+}
+
+function getTrendPointsCoords(metricKey, term, width = 612, height = 140) {
+  const series = getHistorySeries(metricKey, term);
   const minVal = Math.min(...series);
   const maxVal = Math.max(...series);
   const span = Math.max(0.02, (maxVal - minVal) * 1.3);
@@ -842,22 +961,26 @@ function getTrendPointsCoords(metricKey, width = 612, height = 140) {
   });
 }
 
-function buildTrendPolyline(metricKey, width = 612, height = 140) {
-  return getTrendPointsCoords(metricKey, width, height)
+function buildTrendPolyline(metricKey, term, width = 612, height = 140) {
+  return getTrendPointsCoords(metricKey, term, width, height)
     .map((p) => `${p.x},${p.y}`)
     .join(' ');
 }
 
-function buildTrendAreaPath(metricKey, width = 612, height = 140) {
-  const pts = getTrendPointsCoords(metricKey, width, height);
+function buildTrendAreaPath(metricKey, term, width = 612, height = 140) {
+  const pts = getTrendPointsCoords(metricKey, term, width, height);
   if (pts.length === 0) return '';
   const baseY = 20 + height + 8;
   const line = pts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x} ${p.y}`).join(' ');
   return `${line} L ${pts[pts.length - 1].x} ${baseY} L ${pts[0].x} ${baseY} Z`;
 }
 
-function trendStats(metricKey) {
-  const s = getHistorySeries(metricKey);
+function trendStats(metricKey, term) {
+  const curRaw = term?.latestMetrics?.[metricKey];
+  if (curRaw === undefined || curRaw === null) {
+    return { last: '—', avg: '—', max: '—' };
+  }
+  const s = getHistorySeries(metricKey, term);
   const last = s[s.length - 1] ?? 0;
   const avg = s.reduce((a, b) => a + b, 0) / (s.length || 1);
   const max = Math.max(...s);
@@ -881,22 +1004,23 @@ function describeArc(cx, cy, r, startAngle, endAngle) {
   return `M ${start.x.toFixed(2)} ${start.y.toFixed(2)} A ${r} ${r} 0 ${largeArcFlag} 0 ${end.x.toFixed(2)} ${end.y.toFixed(2)}`;
 }
 
-function gaugeEndAngle(metricKey) {
+function gaugeEndAngle(metricKey, term) {
   const meta = metricMeta(metricKey);
-  const raw = Number(focusTerm.value?.latestMetrics?.[metricKey] ?? 0);
+  const raw = Number(term?.latestMetrics?.[metricKey] ?? 0);
   const ratio = Math.max(0, Math.min(1, (raw - meta.min) / (meta.max - meta.min || 1)));
   return -120 + ratio * 240;
 }
 
 /* ---------- Custom Grid Mode State & Persistence ---------- */
 function createDefaultWidgets() {
+  const addr = visibleTerminals.value[0]?.deviceAddr || '';
   return [
-    { id: 'w-stat-p', type: 'stat_card', title: '出水压力', metricKey: 'pressure', colSpan: 1 },
-    { id: 'w-stat-f', type: 'stat_card', title: '瞬时流量', metricKey: 'flow_rate', colSpan: 1 },
-    { id: 'w-stat-t', type: 'stat_card', title: '设备温度', metricKey: 'temperature', colSpan: 1 },
-    { id: 'w-gauge-p', type: 'radial_gauge', title: '压力负载表', metricKey: 'pressure', colSpan: 1 },
-    { id: 'w-trend-1', type: 'trend_chart', title: '实时运行趋势', metricKey: 'pressure', colSpan: 2 },
-    { id: 'w-ctrl-1', type: 'remote_control', title: '水泵快捷启停', metricKey: 'pressure', colSpan: 2 }
+    { id: 'w-stat-p', type: 'stat_card', title: '出水压力', metricKey: 'pressure', colSpan: 1, deviceAddr: addr },
+    { id: 'w-stat-f', type: 'stat_card', title: '瞬时流量', metricKey: 'flow_rate', colSpan: 1, deviceAddr: addr },
+    { id: 'w-stat-t', type: 'stat_card', title: '出水温度', metricKey: 'temperature', colSpan: 1, deviceAddr: addr },
+    { id: 'w-gauge-p', type: 'radial_gauge', title: '压力负载表', metricKey: 'pressure', colSpan: 1, deviceAddr: addr },
+    { id: 'w-trend-1', type: 'trend_chart', title: '实时运行趋势', metricKey: 'pressure', colSpan: 2, deviceAddr: addr },
+    { id: 'w-ctrl-1', type: 'remote_control', title: '水泵受控启停', metricKey: 'pressure', colSpan: 2, deviceAddr: addr }
   ];
 }
 
@@ -914,13 +1038,6 @@ watch(
     }
   }
 );
-
-const controlLock = computed(() => getControlLockState(focusTerm.value));
-const currentReceiptText = computed(() => {
-  if (controlLock.value.locked) return '设备离线·已禁控';
-  const r = store.latestReceiptsByDevice[focusTerm.value?.deviceAddr];
-  return r ? RECEIPT_META[r.receiptStatus]?.label || r.receiptLabel : '就绪';
-});
 
 function onDragStart(idx) {
   dragFromIdx.value = idx;
@@ -957,7 +1074,8 @@ function addWidget() {
     id: `w-${Date.now().toString().slice(-5)}`,
     type: newWidgetType.value,
     title: titleMap[newWidgetType.value] || '监控卡片',
-    metricKey: 'pressure',
+    metricKey: dynamicNumericMetrics.value[0]?.key || 'pressure',
+    deviceAddr: focusTerm.value?.deviceAddr || '',
     colSpan: ['trend_chart', 'remote_control'].includes(newWidgetType.value) ? 2 : newWidgetType.value === 'detail_table' ? 4 : 1
   });
 }
@@ -976,17 +1094,16 @@ async function saveGridLayout() {
   try {
     const configJson = { widgets: widgets.value };
     store.layouts.grid = JSON.parse(JSON.stringify(configJson));
-    if (store.apiConnected) {
-      await apiRequest('/api/v1/layouts', {
-        method: 'POST',
-        body: {
-          layoutKey: 'default_grid',
-          mode: 'grid',
-          title: '运行总览自定义卡片布局',
-          configJson
-        }
-      });
-    }
+    await apiRequest('/api/v1/layouts', {
+      method: 'POST',
+      body: {
+        layoutKey: 'default_grid_overview',
+        layout_key: 'default_grid_overview',
+        mode: 'grid',
+        title: '运行总览自定义卡片布局',
+        configJson
+      }
+    });
     pushToast('自定义卡片排版已保存', 'success');
   } catch (err) {
     pushToast(`保存失败：${err.message}`, 'error');
@@ -995,43 +1112,60 @@ async function saveGridLayout() {
   }
 }
 
-async function sendGridCommand(pumpSwitch) {
-  if (!focusTerm.value) return;
-  await dispatchTerminalCommand({
-    terminal: focusTerm.value,
-    actionLabel: pumpSwitch ? '远程启动水泵' : '远程停止水泵',
-    pumpSwitch,
-    targetPressure: targetPressureInput.value
-  });
+async function sendGridCommand(widget, pumpSwitch, isSetpoint = false) {
+  const bind = resolveWidgetBinding(widget);
+  if (!bind.terminal || bind.locked) {
+    pushToast(`已拦截：${bind.reason}`, 'error');
+    return;
+  }
+  sendingCmd.value = true;
+  try {
+    await dispatchTerminalCommand({
+      terminal: bind.terminal,
+      actionLabel: isSetpoint
+        ? `设定目标压力 ${targetPressureInput.value} MPa`
+        : pumpSwitch
+          ? '远程启动水泵'
+          : '远程停止水泵',
+      cmdHex: widget?.cmdHex,
+      pumpSwitch,
+      targetPressure: targetPressureInput.value,
+      isSetpoint
+    });
+  } finally {
+    sendingCmd.value = false;
+  }
 }
 
-async function submitQuickLedger() {
+async function submitQuickLedger(targetTerm) {
   if (!quickLedger.summary.trim()) {
     pushToast('请填写处理情况说明', 'error');
     return;
   }
-  const term = drawerTerminal.value || focusTerm.value;
-  const payload = {
-    terminalId: term?.id,
-    deviceAddr: term?.deviceAddr,
-    siteId: term?.siteId,
-    recordType: quickLedger.recordType,
-    maintainer: quickLedger.maintainer || store.currentAccount,
-    summary: quickLedger.summary.trim(),
-    handledAt: new Date().toISOString()
-  };
-  if (store.apiConnected) {
-    await apiRequest('/api/v1/ledgers/maintenance_records', { method: 'POST', body: payload });
-    await loadMaintenanceRecords();
-  } else {
-    store.maintenanceRecords.unshift({
-      id: Date.now() % 100000,
-      ...payload,
-      siteGroup: term?.siteGroup || 'SITE_GROUP_A'
-    });
+  const term = targetTerm || drawerTerminal.value || focusTerm.value;
+  if (!term) {
+    pushToast('未关联有效设备，无法保存记录', 'error');
+    return;
   }
-  quickLedger.summary = '';
-  pushToast('检修记录已保存至台账', 'success');
+  try {
+    await apiRequest('/api/v1/ledgers/maintenance_records', {
+      method: 'POST',
+      body: {
+        terminalId: term.id,
+        deviceAddr: term.deviceAddr,
+        siteId: term.siteId,
+        recordType: quickLedger.recordType,
+        maintainer: quickLedger.maintainer || store.authUser?.displayName || '值班员',
+        summary: quickLedger.summary.trim(),
+        handledAt: new Date().toISOString()
+      }
+    });
+    await loadMaintenanceRecords();
+    quickLedger.summary = '';
+    pushToast('检修记录已保存至台账', 'success');
+  } catch (err) {
+    pushToast(`保存检修记录失败：${err.message}`, 'error');
+  }
 }
 </script>
 
@@ -1042,7 +1176,6 @@ async function submitQuickLedger() {
   gap: 20px;
 }
 
-/* Row 1: 4 Large KPI Cards */
 .kpi-row {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1099,22 +1232,10 @@ async function submitQuickLedger() {
   border-radius: 999px;
   white-space: nowrap;
 }
-.kpi-tag.neutral {
-  background: var(--primary-soft);
-  color: var(--primary);
-}
-.kpi-tag.green {
-  background: var(--green-bg);
-  color: var(--green-text);
-}
-.kpi-tag.red {
-  background: var(--red-bg);
-  color: var(--red-text);
-}
-.kpi-tag.slate {
-  background: var(--slate-bg);
-  color: var(--slate-text);
-}
+.kpi-tag.neutral { background: var(--primary-soft); color: var(--primary); }
+.kpi-tag.green { background: var(--green-bg); color: var(--green-text); }
+.kpi-tag.red { background: var(--red-bg); color: var(--red-text); }
+.kpi-tag.slate { background: var(--slate-bg); color: var(--slate-text); }
 
 .kpi-number {
   font-size: 31px;
@@ -1129,25 +1250,16 @@ async function submitQuickLedger() {
   color: var(--text-muted);
 }
 
-.text-green {
-  color: #059669;
-}
-.text-red {
-  color: #dc2626;
-}
-.text-slate {
-  color: #475569;
-}
-.text-muted {
-  color: var(--text-muted);
-}
+.text-green { color: #059669; }
+.text-red { color: #dc2626; }
+.text-slate { color: #475569; }
+.text-muted { color: var(--text-muted); }
 
 .kpi-foot {
   font-size: 12.5px;
   color: var(--text-muted);
 }
 
-/* Row 2: Visual Analytics */
 .analytics-row {
   display: grid;
   grid-template-columns: 1.55fr 1fr;
@@ -1176,6 +1288,7 @@ async function submitQuickLedger() {
   padding: 3px;
   border-radius: 8px;
   gap: 2px;
+  flex-wrap: wrap;
 }
 
 .pill-tab {
@@ -1238,7 +1351,6 @@ async function submitQuickLedger() {
   display: block;
 }
 
-/* Attention & Alerts Card */
 .attention-list {
   display: flex;
   flex-direction: column;
@@ -1312,7 +1424,6 @@ async function submitQuickLedger() {
   color: var(--text-muted);
 }
 
-/* Row 3: Device List */
 .list-filter-bar {
   display: flex;
   align-items: center;
@@ -1379,7 +1490,7 @@ async function submitQuickLedger() {
   gap: 8px;
 }
 
-/* Drawer Content */
+/* Drawer */
 .drawer-head {
   display: flex;
   align-items: flex-start;
@@ -1446,7 +1557,7 @@ async function submitQuickLedger() {
 }
 
 .d-metric strong {
-  font-size: 19px;
+  font-size: 18px;
   color: var(--text-primary);
 }
 
@@ -1472,8 +1583,17 @@ async function submitQuickLedger() {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
   margin-bottom: 12px;
   font-size: 14px;
+}
+
+.ctrl-header-tags {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 .drawer-ctrl-buttons {
@@ -1492,6 +1612,14 @@ async function submitQuickLedger() {
   color: var(--text-secondary);
 }
 
+.legacy-only-switch-note {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
 .drawer-jump-footer {
   display: flex;
   gap: 10px;
@@ -1504,7 +1632,7 @@ async function submitQuickLedger() {
   flex: 1;
 }
 
-/* Custom Layout Mode Styles */
+/* Custom Layout Mode */
 .custom-editor-bar {
   display: flex;
   align-items: center;
@@ -1623,6 +1751,8 @@ async function submitQuickLedger() {
   justify-content: space-between;
   font-size: 12.5px;
   color: var(--text-muted);
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .radial-svg {
@@ -1636,11 +1766,17 @@ async function submitQuickLedger() {
   font-size: 13px;
   color: var(--text-secondary);
   margin-bottom: 10px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 
 .ctrl-actions-row {
   display: flex;
-  gap: 10px;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .quick-ledger-body {
@@ -1659,53 +1795,20 @@ async function submitQuickLedger() {
 }
 
 @media (max-width: 1150px) {
-  .kpi-row {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .analytics-row {
-    grid-template-columns: 1fr;
-  }
-  .widgets-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .span-3,
-  .span-4 {
-    grid-column: span 2;
-  }
+  .kpi-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .analytics-row { grid-template-columns: 1fr; }
+  .widgets-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .span-3, .span-4 { grid-column: span 2; }
 }
 
 @media (max-width: 768px) {
-  .kpi-row {
-    grid-template-columns: 1fr 1fr;
-    gap: 12px;
-  }
-  .kpi-card {
-    padding: 14px;
-    min-width: 0;
-  }
-  .kpi-top {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 6px;
-  }
-  .kpi-number {
-    font-size: 24px;
-  }
-  .trend-summary-strip {
-    grid-template-columns: repeat(2, 1fr);
-  }
-  .search-input,
-  .site-filter-select {
-    width: 100%;
-  }
-  .widgets-grid {
-    grid-template-columns: 1fr;
-  }
-  .span-1,
-  .span-2,
-  .span-3,
-  .span-4 {
-    grid-column: span 1 !important;
-  }
+  .kpi-row { grid-template-columns: 1fr 1fr; gap: 12px; }
+  .kpi-card { padding: 14px; min-width: 0; }
+  .kpi-top { flex-direction: column; align-items: flex-start; gap: 6px; }
+  .kpi-number { font-size: 24px; }
+  .trend-summary-strip { grid-template-columns: repeat(2, 1fr); }
+  .search-input, .site-filter-select { width: 100%; }
+  .widgets-grid { grid-template-columns: 1fr; }
+  .span-1, .span-2, .span-3, .span-4 { grid-column: span 1 !important; }
 }
 </style>

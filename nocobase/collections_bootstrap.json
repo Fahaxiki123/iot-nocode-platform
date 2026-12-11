@@ -1,15 +1,18 @@
 {
   "$schema": "https://docs.nocobase.com/schemas/collections-bootstrap-v1.6.json",
   "meta": {
-    "platform": "分散终端远程监控与无代码配置平台 V1.2",
+    "platform": "分散终端远程监控与无代码配置平台 V2.0",
     "nocobaseVersion": "1.6.15",
-    "edition": "Apache-2.0 Community Edition",
+    "edition": "Community Edition (AGPL-3.0)",
+    "license": "AGPL-3.0",
+    "licenseNotice": "NocoBase 1.6.15 社区版采用 AGPL-3.0 开源许可协议；IoT 平台网关与前端通过独立 REST/数据库表契约解耦，平台独立认证使用 public.iot_users 与 public.iot_site_permissions，绝不触碰或覆盖 NocoBase 自有 public.users 系统表。",
     "dataSourceKey": "main",
+    "dbRole": "nocobase_user",
     "database": "iot_platform",
     "dialect": "postgres",
     "schema": "public",
     "commercialExternalDbPluginRequired": false,
-    "description": "NocoBase 社区版直接以统一 PostgreSQL 16 (iot_platform) 作为主数据源 (main)，零商业外部数据源插件直接纳管四级关系台账、分区遥测历史与无代码字段元数据。"
+    "description": "NocoBase 社区版以最小权限角色 nocobase_user 连接统一 PostgreSQL 16 (iot_platform) 主数据源 (main)，零商业外部数据源插件直接纳管四级关系台账、分区遥测历史与无代码字段元数据。"
   },
   "collections": [
     {
@@ -242,7 +245,7 @@
           "unique": true,
           "allowNull": false,
           "interface": "input",
-          "uiSchema": { "title": "设备地址(Hex)", "x-component": "Input", "required": true }
+          "uiSchema": { "title": "设备地址(如 0x0101)", "x-component": "Input", "required": true }
         },
         {
           "name": "name",
@@ -299,7 +302,7 @@
             "x-component": "Select",
             "enum": [
               { "value": "14+4N", "label": "新版 14+4N (含帧长+SeqID+CRC16)", "color": "cyan" },
-              { "value": "10+4N", "label": "旧版 10+4N (存量兼容+回读核对)", "color": "orange" }
+              { "value": "10+4N", "label": "旧版 10+4N (存量兼容·仅启停)", "color": "orange" }
             ]
           }
         },
@@ -312,9 +315,10 @@
         {
           "name": "lon",
           "type": "double",
+          "allowNull": true,
           "interface": "number",
           "uiSchema": {
-            "title": "经度 (WGS-84)",
+            "title": "经度 (WGS-84，可空=位置未知)",
             "x-component": "InputNumber",
             "x-component-props": { "step": 0.000001, "precision": 6 }
           }
@@ -322,9 +326,10 @@
         {
           "name": "lat",
           "type": "double",
+          "allowNull": true,
           "interface": "number",
           "uiSchema": {
-            "title": "纬度 (WGS-84)",
+            "title": "纬度 (WGS-84，可空=位置未知)",
             "x-component": "InputNumber",
             "x-component-props": { "step": 0.000001, "precision": 6 }
           }
@@ -349,11 +354,12 @@
           "type": "boolean",
           "defaultValue": false,
           "interface": "checkbox",
-          "uiSchema": { "title": "锁定人工校准坐标(防上报覆盖)", "x-component": "Checkbox" }
+          "uiSchema": { "title": "人工锁定坐标(防GPS上报覆盖)", "x-component": "Checkbox" }
         },
         {
           "name": "location_updated_at",
           "type": "date",
+          "allowNull": true,
           "interface": "datetime",
           "uiSchema": { "title": "位置最后更新时间", "x-component": "DatePicker", "x-read-pretty": true }
         },
@@ -538,6 +544,13 @@
           "uiSchema": { "title": "流水ID", "x-component": "InputNumber", "x-read-pretty": true }
         },
         {
+          "name": "record_uid",
+          "type": "string",
+          "allowNull": true,
+          "interface": "input",
+          "uiSchema": { "title": "幂等记录UID", "x-component": "Input", "x-read-pretty": true }
+        },
+        {
           "name": "recorded_at",
           "type": "date",
           "primaryKey": true,
@@ -605,48 +618,56 @@
         {
           "name": "temperature",
           "type": "double",
+          "allowNull": true,
           "interface": "number",
           "uiSchema": { "title": "温度 (°C)", "x-component": "InputNumber" }
         },
         {
           "name": "pressure",
           "type": "double",
+          "allowNull": true,
           "interface": "number",
           "uiSchema": { "title": "压力 (MPa)", "x-component": "InputNumber" }
         },
         {
           "name": "flow_rate",
           "type": "double",
+          "allowNull": true,
           "interface": "number",
           "uiSchema": { "title": "瞬时流量 (m³/h)", "x-component": "InputNumber" }
         },
         {
           "name": "voltage",
           "type": "double",
+          "allowNull": true,
           "interface": "number",
           "uiSchema": { "title": "供电电压 (V)", "x-component": "InputNumber" }
         },
         {
           "name": "pump_running",
           "type": "boolean",
+          "allowNull": true,
           "interface": "checkbox",
           "uiSchema": { "title": "水泵运行中", "x-component": "Checkbox" }
         },
         {
           "name": "alarm_code",
           "type": "integer",
+          "allowNull": true,
           "interface": "integer",
-          "uiSchema": { "title": "告警码", "x-component": "InputNumber" }
+          "uiSchema": { "title": "告警码(可空)", "x-component": "InputNumber" }
         },
         {
           "name": "lon",
           "type": "double",
+          "allowNull": true,
           "interface": "number",
           "uiSchema": { "title": "经度 (WGS-84)", "x-component": "InputNumber" }
         },
         {
           "name": "lat",
           "type": "double",
+          "allowNull": true,
           "interface": "number",
           "uiSchema": { "title": "纬度 (WGS-84)", "x-component": "InputNumber" }
         },
@@ -664,10 +685,11 @@
             "title": "入库触发策略",
             "x-component": "Select",
             "enum": [
-              { "value": "periodic",     "label": "15s定时周期落盘" },
-              { "value": "on_change",    "label": "变化超阈值落盘" },
-              { "value": "on_alarm",     "label": "告警触发即时落盘" },
-              { "value": "wal_backfill", "label": "断网本地WAL补传" }
+              { "value": "periodic",       "label": "15s定时周期落盘" },
+              { "value": "on_change",      "label": "变化超阈值补存" },
+              { "value": "on_alarm",       "label": "告警触发即时落盘" },
+              { "value": "alarm_recovery", "label": "告警恢复即时落盘" },
+              { "value": "wal_backfill",   "label": "断网本地WAL幂等补传" }
             ]
           }
         }

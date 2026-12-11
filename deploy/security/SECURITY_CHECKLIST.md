@@ -23,7 +23,10 @@
 - [ ] **7. 数据库与内部微服务不对外暴露**：
   - `postgres-db` (`5432`) 仅绑定 `127.0.0.1` 或仅在 `iot_internal` 容器内网可达；
   - `iot-gateway` (`8090`) 与 `nocobase-app` (`13000`) 均经 `web-proxy` 统一反向代理，不向公网直通。
-- [ ] **8. 替换默认生产密钥**：上线前修改 `.env` 中的 `POSTGRES_PASSWORD` 与 `NOCOBASE_APP_KEY`（≥ 32 位高熵随机字符串）。
+- [ ] **8. 替换默认生产密钥与初始账号口令**：
+  - 上线前修改 `.env` 中的 `POSTGRES_SUPERUSER_PASSWORD`、`IOT_MIGRATOR_PASSWORD`、`IOT_INGESTOR_PASSWORD`、`IOT_APP_PASSWORD`、`NOCOBASE_DB_PASSWORD`、`SESSION_SECRET` 与 `NOCOBASE_APP_KEY`（≥ 32 位高熵随机字符串）；
+  - 登录系统修改 `admin` / `operator_site_a` / `operator_site_b` 预置演示密码（密码以 `PBKDF2-SHA256` 120,000 次迭代哈希存储于 `public.iot_users`）；
+  - 注意 NocoBase `1.6.15` 社区版采用 `AGPL-3.0` 开源许可，且以独立非超级用户 `nocobase_user` 连接主库，业务查询池以 `iot_app` (`NOSUPERUSER NOBYPASSRLS`) 强制执行 `FORCE ROW LEVEL SECURITY`。
 - [ ] **9. 站点级数据权限隔离复核**：
   - 使用 `operator_site_a` 登录核实仅可见 `SITE_GROUP_A` 的站点、终端、实时 WebSocket 快照、查询记录与导出 CSV；
   - 使用 `operator_site_b` 登录核实仅可见 `SITE_GROUP_B`，跨区操作与控制下发均被服务端拒绝。

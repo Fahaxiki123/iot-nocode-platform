@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"math"
 	"testing"
+	"time"
 )
 
 // TestScenario1_HalfFrameFragmentation verifies Appendix Scenario 1:
@@ -15,7 +16,7 @@ func TestScenario1_HalfFrameFragmentation(t *testing.T) {
 		t.Fatal("missing default 14+4N template")
 	}
 
-	raw, err := EncodeFrame(tpl14, 0x0001, CmdTelemetryReport, 42, []float64{24.5, 0.45, 132.0, 24.0, 1, 0, 120.1551, 30.8672})
+	raw, err := EncodeFrame(tpl14, 0x0101, CmdTelemetryReport14, 42, []float64{24.5, 0.45, 132.0, 24.0, 1, 0, 120.1551, 30.8672})
 	if err != nil {
 		t.Fatalf("EncodeFrame failed: %v", err)
 	}
@@ -44,7 +45,7 @@ func TestScenario1_HalfFrameFragmentation(t *testing.T) {
 	}
 
 	got := frames2[0]
-	if got.DeviceAddr != "0001" || got.SeqID != 42 || got.SlotCount != 8 {
+	if got.DeviceAddr != "0x0101" || got.SeqID != 42 || got.SlotCount != 8 {
 		t.Fatalf("unexpected header fields: addr=%s seq=%d slots=%d", got.DeviceAddr, got.SeqID, got.SlotCount)
 	}
 	if math.Abs(got.Values["temperature"]-24.5) > 1e-3 || !got.GPS.HasGPS || math.Abs(got.GPS.WGS84Lon-120.1551) > 1e-4 {
@@ -72,15 +73,13 @@ func TestScenario2_StickyPacketWithTailBytesInPayload(t *testing.T) {
 	reg := NewDefaultRegistry()
 	tpl14, _ := reg.Get(DefaultTemplate14ID)
 
-	// Construct a float32 whose IEEE-754 little-endian representation contains 0x55, 0xAA, 0x55, 0xAA!
-	// Wait: non-NaN IEEE-754 float32 with bytes 55 AA 15 42 -> 0x4215AA55 (~37.41634) has low bytes 0x55, 0xAA!
+	// IEEE-754 float32 0x4215AA55 (~37.41634) has little-endian low bytes 0x55, 0xAA!
 	collidingFloat := float64(math.Float32frombits(0x4215AA55))
 
-	frameA, err := EncodeFrame(tpl14, 0x0001, CmdTelemetryReport, 201, []float64{collidingFloat, collidingFloat, 100.0, 24.0, 1, 0, 120.1551, 30.8672})
+	frameA, err := EncodeFrame(tpl14, 0x0101, CmdTelemetryReport14, 201, []float64{collidingFloat, collidingFloat, 100.0, 24.0, 1, 0, 120.1551, 30.8672})
 	if err != nil {
 		t.Fatalf("encode frameA: %v", err)
 	}
-	// Confirm payload genuinely contains 0x55 0xAA inside Data segment!
 	foundTailInPayload := false
 	for i := 10; i+1 < len(frameA)-4; i++ {
 		if frameA[i] == 0x55 && frameA[i+1] == 0xAA {
@@ -92,7 +91,7 @@ func TestScenario2_StickyPacketWithTailBytesInPayload(t *testing.T) {
 		t.Fatalf("expected frameA payload to contain 0x55 0xAA collision bytes: %s", FormatHexSpaced(frameA))
 	}
 
-	frameB, err := EncodeFrame(tpl14, 0x0002, CmdTelemetryReport, 202, []float64{19.25, 0.38, 88.5, 24.2, 0, 0, 118.4352, 29.8674})
+	frameB, err := EncodeFrame(tpl14, 0x0102, CmdTelemetryReport14, 202, []float64{19.25, 0.38, 88.5, 24.2, 0, 0, 118.4352, 29.8674})
 	if err != nil {
 		t.Fatalf("encode frameB: %v", err)
 	}
@@ -107,10 +106,10 @@ func TestScenario2_StickyPacketWithTailBytesInPayload(t *testing.T) {
 	if len(frames) != 2 {
 		t.Fatalf("expected both concatenated frames decoded (2), got %d", len(frames))
 	}
-	if frames[0].DeviceAddr != "0001" || frames[0].SeqID != 201 {
+	if frames[0].DeviceAddr != "0x0101" || frames[0].SeqID != 201 {
 		t.Fatalf("frame[0] mismatch: %+v", frames[0])
 	}
-	if frames[1].DeviceAddr != "0002" || frames[1].SeqID != 202 {
+	if frames[1].DeviceAddr != "0x0102" || frames[1].SeqID != 202 {
 		t.Fatalf("frame[1] mismatch: %+v", frames[1])
 	}
 }
@@ -122,34 +121,27 @@ func TestScenario3_BadLengthAndCRCOneByteSlidingRecovery(t *testing.T) {
 	reg := NewDefaultRegistry()
 	tpl14, _ := reg.Get(DefaultTemplate14ID)
 
-	// 1) FrameLen = 10 (< 14)
-	badLen10 := []byte{0xAA, 0x55, 0x0A, 0x00, 0x01, 0x00, 0x01, 0x01, 0x55, 0xAA}
+	badLen10 := []byte{0xAA, 0x55, 0x0A, 0x00, 0x01, 0x01, 0x01, 0x00, 0x55, 0xAA}
 
-	// 2) FrameLen = 900 (> 512)
 	var badLen900 [14]byte
 	badLen900[0], badLen900[1] = 0xAA, 0x55
 	binary.LittleEndian.PutUint16(badLen900[2:4], 900)
 	badLen900[12], badLen900[13] = 0x55, 0xAA
 
-	// 3) FrameLen = 19 (not 14+4N aligned)
 	var badLen19 [14]byte
 	badLen19[0], badLen19[1] = 0xAA, 0x55
 	binary.LittleEndian.PutUint16(badLen19[2:4], 19)
 
-	// 4) Corrupted CRC frame (valid length & tail, flipped CRC byte)
-	validBase, err := EncodeFrame(tpl14, 0x0001, CmdControlDownlink, 301, []float64{1, 1})
+	validBase, err := EncodeFrame(tpl14, 0x0101, CmdControlDownlink14, 301, []float64{1, 0.48})
 	if err != nil {
 		t.Fatalf("encode base: %v", err)
 	}
 	badCRC := append([]byte{}, validBase...)
 	badCRC[len(badCRC)-4] ^= 0xFF
 
-	// 5) Truncated fake 22-byte header (6 bytes) immediately preceding the real valid frame!
-	// Only 1-byte sliding (NOT 22-byte skipping!) can avoid swallowing the valid frame that follows at byte 6!
 	truncatedFake := []byte{0xAA, 0x55, 0x16, 0x00, 0xDE, 0xAD}
 
-	// 6) Trailing valid 14+4N telemetry frame
-	validTrailing, err := EncodeFrame(tpl14, 0x00B1, CmdTelemetryReport, 305, []float64{18.4, 0.49, 110.3, 24.3, 1, 0, 118.4352, 29.8674})
+	validTrailing, err := EncodeFrame(tpl14, 0x0301, CmdTelemetryReport14, 305, []float64{18.4, 0.49, 110.3, 24.3, 1, 0, 118.4352, 29.8674})
 	if err != nil {
 		t.Fatalf("encode trailing valid frame: %v", err)
 	}
@@ -168,7 +160,7 @@ func TestScenario3_BadLengthAndCRCOneByteSlidingRecovery(t *testing.T) {
 	if len(frames) != 1 {
 		t.Fatalf("expected trailing valid frame to be recovered (1), got %d (anomalies=%+v)", len(frames), anomalies)
 	}
-	if frames[0].DeviceAddr != "00B1" || frames[0].SeqID != 305 {
+	if frames[0].DeviceAddr != "0x0301" || frames[0].SeqID != 305 {
 		t.Fatalf("recovered wrong frame: %+v", frames[0])
 	}
 
@@ -184,6 +176,135 @@ func TestScenario3_BadLengthAndCRCOneByteSlidingRecovery(t *testing.T) {
 	}
 	if reasonCounts[AnomalyTailMismatch] < 1 {
 		t.Fatalf("expected at least 1 tail_mismatch anomaly from truncated fake frame, got %+v", reasonCounts)
+	}
+}
+
+// TestTruncatedLegalFrameLen502BAssemblyTimeoutAndRecovery verifies Review Finding #10:
+// a truncated frame declaring a legal 14+4N FrameLen=502 (14 + 4*122 <= 512) followed by a valid 46B frame
+// does NOT stall subsequent frames forever: after 500ms assemblyTimeout, ExpireStale logs incomplete_frame_timeout
+// and slides 1 byte to recover the trailing 46B valid frame!
+func TestTruncatedLegalFrameLen502BAssemblyTimeoutAndRecovery(t *testing.T) {
+	reg := NewDefaultRegistry()
+	tpl14, _ := reg.Get(DefaultTemplate14ID)
+
+	// 20-byte truncated packet declaring legal FrameLen = 502 (0x01F6)
+	truncated502 := make([]byte, 20)
+	truncated502[0], truncated502[1] = 0xAA, 0x55
+	binary.LittleEndian.PutUint16(truncated502[2:4], 502) // legal 14 + 4*122!
+	binary.LittleEndian.PutUint16(truncated502[4:6], 0x0101)
+	binary.LittleEndian.PutUint16(truncated502[6:8], CmdTelemetryReport14)
+
+	valid46, err := EncodeFrame(tpl14, 0x0101, CmdTelemetryReport14, 555, []float64{22.4, 0.42, 385.6, 381.2, 1, 0, 120.1086, 30.8924})
+	if err != nil {
+		t.Fatalf("EncodeFrame: %v", err)
+	}
+
+	combined := append(append([]byte{}, truncated502...), valid46...)
+	t0 := time.Now().UTC()
+
+	dec := NewStreamDecoderWithTimeout(reg, "127.0.0.1:50010", "tcp", nil, 500*time.Millisecond)
+
+	// At t0: total buffer is 66B (< 502B), so decoder waits inside assembly window without mis-cutting.
+	f0, a0 := dec.PushAt(combined, t0)
+	if len(f0) != 0 || len(a0) != 0 {
+		t.Fatalf("at t0 expected wait (0 frames, 0 anomalies), got frames=%d anomalies=%+v", len(f0), a0)
+	}
+
+	// At t0 + 200ms (< 500ms): still within assembly window.
+	f200, a200 := dec.ExpireStale(t0.Add(200 * time.Millisecond))
+	if len(f200) != 0 || len(a200) != 0 {
+		t.Fatalf("at t0+200ms expected wait, got frames=%d anomalies=%+v", len(f200), a200)
+	}
+
+	// At t0 + 550ms (> 500ms): deadline expires! Must emit incomplete_frame_timeout, slide 1 byte, and recover valid46!
+	f550, a550 := dec.ExpireStale(t0.Add(550 * time.Millisecond))
+	if len(a550) != 1 || a550[0].Reason != AnomalyIncompleteFrameTimeout {
+		t.Fatalf("expected 1 incomplete_frame_timeout anomaly at t0+550ms, got %+v", a550)
+	}
+	if len(f550) != 1 || f550[0].SeqID != 555 || f550[0].DeviceAddr != "0x0101" {
+		t.Fatalf("expected valid 46B frame SeqID=555 to be recovered after timeout slide, got %+v", f550)
+	}
+}
+
+// TestDeviceBoundTemplateLookupNoFallbackSlotsNaNAndUDPBounds verifies Review Findings #10, #11 & #32:
+// 1) Device-bound 10+4N vs 14+4N template lookup (including fragmented 10+4N TCP wait)
+// 2) Unknown Cmd rejection (no fallbackSlots!)
+// 3) IEEE-754 NaN / ±Inf float32 payload rejection with invalid_float_nan_inf
+// 4) UDP datagram oversize & truncated anomaly detection.
+func TestDeviceBoundTemplateLookupNoFallbackSlotsNaNAndUDPBounds(t *testing.T) {
+	reg := NewDefaultRegistry()
+	tpl14, _ := reg.Get(DefaultTemplate14ID)
+	tpl10, _ := reg.Get(DefaultTemplate10ID)
+
+	lookup := func(deviceAddr string) DeviceBinding {
+		if NormalizeDeviceAddr(deviceAddr) == "0x0203" {
+			return DeviceBinding{Bound: true, ProtocolVersion: Version10Plus4N, TemplateID: DefaultTemplate10ID}
+		}
+		if NormalizeDeviceAddr(deviceAddr) == "0x0101" {
+			return DeviceBinding{Bound: true, ProtocolVersion: Version14Plus4N, TemplateID: DefaultTemplate14ID}
+		}
+		return DeviceBinding{Bound: false}
+	}
+
+	// 1) Fragmented 10+4N frame on bound terminal 0x0203 followed by 14+4N frame on 0x0101
+	raw10, err := EncodeFrame(tpl10, 0x0203, CmdLegacyReport4, 0, []float64{23.1, 0.28, 380.0, 1})
+	if err != nil || len(raw10) != 26 {
+		t.Fatalf("expected 26B 10+4N frame, got len=%d err=%v", len(raw10), err)
+	}
+	raw14, _ := EncodeFrame(tpl14, 0x0101, CmdTelemetryReport14, 77, []float64{22.4, 0.42, 385.6, 381.2, 1, 0, 120.1086, 30.8924})
+
+	dec := NewStreamDecoder(reg, "127.0.0.1:50011", "tcp", lookup)
+	if fs, as := dec.Push(raw10[:9]); len(fs) != 0 || len(as) != 0 {
+		t.Fatalf("expected fragmented 10+4N half-frame to wait cleanly, got fs=%d as=%+v", len(fs), as)
+	}
+	fs, as := dec.Push(append(append([]byte{}, raw10[9:]...), raw14...))
+	if len(as) != 0 || len(fs) != 2 {
+		t.Fatalf("expected 2 clean frames (10+4N + 14+4N) and 0 anomalies, got fs=%d as=%+v", len(fs), as)
+	}
+	if fs[0].VersionType != Version10Plus4N || fs[0].DeviceAddr != "0x0203" || fs[0].GPS.HasGPS {
+		t.Fatalf("unexpected 10+4N frame: %+v", fs[0])
+	}
+	if fs[1].VersionType != Version14Plus4N || fs[1].DeviceAddr != "0x0101" || fs[1].SeqID != 77 {
+		t.Fatalf("unexpected 14+4N frame: %+v", fs[1])
+	}
+
+	// 2) Unknown command 0x9999 MUST be rejected (no fallbackSlots!)
+	unknownCmdFrame := make([]byte, 18)
+	unknownCmdFrame[0], unknownCmdFrame[1] = 0xAA, 0x55
+	binary.LittleEndian.PutUint16(unknownCmdFrame[2:4], 18)
+	binary.LittleEndian.PutUint16(unknownCmdFrame[4:6], 0x0101)
+	binary.LittleEndian.PutUint16(unknownCmdFrame[6:8], 0x9999)
+	binary.LittleEndian.PutUint16(unknownCmdFrame[8:10], 1)
+	crcU := ComputeChecksum(ChecksumCRC16Modbus, EndianLittle, unknownCmdFrame[:14])
+	chkU := EncodeChecksum(ChecksumCRC16Modbus, EndianLittle, crcU)
+	copy(unknownCmdFrame[14:16], chkU[:])
+	unknownCmdFrame[16], unknownCmdFrame[17] = 0x55, 0xAA
+
+	_, reasonU, errU := DecodeExactFrame(tpl14, unknownCmdFrame)
+	if errU == nil || reasonU != AnomalyUnknownCmd {
+		t.Fatalf("expected unknown_cmd rejection without fallbackSlots, got reason=%q err=%v", reasonU, errU)
+	}
+
+	// 3) NaN float32 in slot 0 MUST be rejected as invalid_float_nan_inf
+	nanFrame := append([]byte{}, raw14...)
+	binary.LittleEndian.PutUint32(nanFrame[10:14], 0x7FC00001) // quiet NaN
+	crcNaN := ComputeChecksum(ChecksumCRC16Modbus, EndianLittle, nanFrame[:42])
+	chkNaN := EncodeChecksum(ChecksumCRC16Modbus, EndianLittle, crcNaN)
+	copy(nanFrame[42:44], chkNaN[:])
+
+	_, reasonNaN, errNaN := DecodeExactFrame(tpl14, nanFrame)
+	if errNaN == nil || reasonNaN != AnomalyInvalidFloat {
+		t.Fatalf("expected invalid_float_nan_inf for IEEE-754 NaN payload, got reason=%q err=%v", reasonNaN, errNaN)
+	}
+
+	// 4) UDP oversize (>512B) & UDP truncated datagrams
+	_, anomOver := DecodeDatagram(reg, "127.0.0.1:60001", make([]byte, 600), lookup)
+	if len(anomOver) != 1 || anomOver[0].Reason != AnomalyUDPOversize {
+		t.Fatalf("expected udp_oversize anomaly, got %+v", anomOver)
+	}
+	_, anomTrunc := DecodeDatagram(reg, "127.0.0.1:60002", raw14[:20], lookup)
+	if len(anomTrunc) != 1 || anomTrunc[0].Reason != AnomalyUDPTruncated {
+		t.Fatalf("expected udp_truncated anomaly, got %+v", anomTrunc)
 	}
 }
 
@@ -217,7 +338,6 @@ func TestDualProtocol10NAndChecksumsAndGPS(t *testing.T) {
 				},
 			})
 
-			// 120 deg 09.306 min = 12009.306 -> 120.1551 deg; 30 deg 52.032 min = 3052.032 -> 30.8672 deg
 			raw, err := EncodeFrame(tpl, 0x00A1, 0x1001, 0, []float64{23.5, 12009.306, 3052.032})
 			if err != nil {
 				t.Fatalf("[%s/%s] EncodeFrame 10+4N failed: %v", algo, endian, err)
@@ -230,13 +350,12 @@ func TestDualProtocol10NAndChecksumsAndGPS(t *testing.T) {
 			if err != nil || reason != "" {
 				t.Fatalf("[%s/%s] DecodeExactFrame failed: reason=%s err=%v", algo, endian, reason, err)
 			}
-			if df.DeviceAddr != "00A1" || math.Abs(df.Values["temperature"]-23.5) > 1e-3 {
-				t.Fatalf("[%s/%s] unexpected 10+4N values: %+v", algo, endian, df.Values)
+			if df.DeviceAddr != "0x00A1" || math.Abs(df.Values["temperature"]-23.5) > 1e-3 {
+				t.Fatalf("[%s/%s] unexpected 10+4N values: addr=%s vals=%+v", algo, endian, df.DeviceAddr, df.Values)
 			}
 			if !df.GPS.HasGPS {
 				t.Fatalf("[%s/%s] expected GPS extracted", algo, endian)
 			}
-			// Raw decimal degrees should be ~120.1551, 30.8672 and GCJ02->WGS84 shifted slightly (~0.002..0.006 deg)
 			if math.Abs(df.GPS.RawLon-120.1551) > 1e-3 || math.Abs(df.GPS.RawLat-30.8672) > 1e-3 {
 				t.Fatalf("[%s/%s] DDMM conversion mismatch: %+v", algo, endian, df.GPS)
 			}

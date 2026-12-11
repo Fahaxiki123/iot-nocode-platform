@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"iot-gateway/internal/api"
+	"iot-gateway/internal/auth"
 	"iot-gateway/internal/protocol"
 	"iot-gateway/internal/receipt"
 	"iot-gateway/internal/snapshot"
@@ -26,7 +27,19 @@ func main() {
 	ingressAddr := envOrDefault("INGRESS_ADDR", envOrDefault("TCP_UDP_ADDR", ":9100"))
 	allowedCIDRs := envOrDefault("ALLOWED_CIDRS", transport.DefaultAllowedCIDRs)
 	regToken := strings.TrimSpace(os.Getenv("GATEWAY_REG_TOKEN"))
-	publicDir := envOrDefault("PUBLIC_DIR", "/app/public")
+	publicDir := resolveExistingDir(os.Getenv("PUBLIC_DIR"), "/app/public", "../web-portal/dist", "web-portal/dist", "../web-portal/public", "web-portal/public")
+	tilesDir := resolveExistingDir(
+		os.Getenv("TILES_DIR"),
+		filepath.Join(publicDir, "tiles"),
+		"../deploy/tiles",
+		"deploy/tiles",
+		"../web-portal/dist/tiles",
+		"web-portal/dist/tiles",
+		"../web-portal/public/tiles",
+		"web-portal/public/tiles",
+		"../deploy/offline-tiles/tiles",
+		"deploy/offline-tiles/tiles",
+	)
 
 	walPath := strings.TrimSpace(os.Getenv("WAL_FILE_PATH"))
 	if walPath == "" {
@@ -37,32 +50,41 @@ func main() {
 		}
 	}
 
+	sessionTTLHours := envIntOrDefault("SESSION_TTL_HOURS", 12)
 	offlineSec := envIntOrDefault("TERMINAL_OFFLINE_TIMEOUT_SEC", 30)
 	cmdTimeoutMs := envIntOrDefault("COMMAND_TIMEOUT_MS", 5000)
+	assemblyTimeoutMs := envIntOrDefault("FRAME_ASSEMBLY_TIMEOUT_MS", 500)
+	idleReadSec := envIntOrDefault("TCP_IDLE_READ_TIMEOUT_SEC", 120)
+	partIntervalMin := envIntOrDefault("PARTITION_MAINT_INTERVAL_MIN", 360)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// 1. Dual-Protocol Template Registry (10+4N & 14+4N)
+	// 1. V2.0 Golden Dual-Protocol Template Registry (10+4N & 14+4N)
 	registry := protocol.NewDefaultRegistry()
 
-	// 2. 1-Second Realtime Snapshot Hub (200+ terminals + RBAC site-group broadcaster)
+	// 2. PBKDF2-SHA256 Authentication & Server-Side Session Manager
+	authMgr := auth.NewManager(time.Duration(sessionTTLHours) * time.Hour)
+
+	// 3. 1-Second Realtime Snapshot Hub (200+ terminals + RBAC site-group broadcaster + nullable GPS)
 	hub := snapshot.NewHub(time.Duration(offlineSec) * time.Second)
 
-	// 3. Decoupled PostgreSQL 16 + Dynamic No-Code DDL + Local WAL Storage Manager
-	pgCfg := storage.ResolvePGConfigFromEnv()
+	// 4. Role-Separated PostgreSQL 16 (iot_app / iot_ingestor / iot_migrator) + Controlled No-Code DDL + Durable WAL Manager
+	pgConfigs := storage.ResolveMultiRolePGConfigsFromEnv()
 	store, err := storage.NewManager(storage.ManagerConfig{
-		PGConfig: pgCfg,
-		WALPath:  walPath,
-		Registry: registry,
-		Hub:      hub,
+		PGConfigs:         pgConfigs,
+		WALPath:           walPath,
+		Registry:          registry,
+		Hub:               hub,
+		Auth:              authMgr,
+		PartitionInterval: time.Duration(partIntervalMin) * time.Minute,
 	})
 	if err != nil {
 		log.Fatalf("[iot-gateway] failed to initialize WAL/storage manager: %v", err)
 	}
 	defer store.Close()
 
-	// 4. Controlled Network Security Guard (ALLOWED_CIDRS + optional registration token)
+	// 5. Controlled Network Security Guard (ALLOWED_CIDRS + optional registration token)
 	guard, err := transport.NewSecurityGuard(allowedCIDRs, regToken)
 	if err != nil {
 		log.Fatalf("[iot-gateway] invalid ALLOWED_CIDRS configuration: %v", err)
@@ -70,26 +92,34 @@ func main() {
 
 	var transportSrv *transport.Server
 
-	// 5. Rigorous Command Receipt Engine & Anti-Blind-Control State Machine
+	// 6. V2.0 Rigorous Command Receipt Engine (Live Session Verification + Capabilities + Paired ACK + Tolerance + Anti-Blind-Control)
 	receipts := receipt.NewEngine(receipt.Config{
 		Registry:       registry,
 		DefaultTimeout: time.Duration(cmdTimeoutMs) * time.Millisecond,
 		LookupTerminal: func(deviceAddr string) receipt.TerminalInfo {
-			if snap, ok := hub.GetTerminal(deviceAddr); ok {
-				return receipt.TerminalInfo{
-					Exists:          true,
-					Online:          snap.Online,
-					ProtocolVersion: snap.ProtocolVersion,
-					TemplateID:      snap.TemplateID,
-				}
+			snap, ok := hub.GetTerminal(deviceAddr)
+			if !ok {
+				return receipt.TerminalInfo{Exists: false, Online: false, ProtocolVersion: protocol.Version14Plus4N}
 			}
-			return receipt.TerminalInfo{Exists: false, Online: false, ProtocolVersion: protocol.Version14Plus4N}
+			var activeSessionID string
+			hasLiveSession := false
+			if transportSrv != nil {
+				activeSessionID, hasLiveSession = transportSrv.CurrentSessionID(snap.DeviceAddr)
+			}
+			return receipt.TerminalInfo{
+				Exists:          true,
+				Online:          snap.Online && hasLiveSession && activeSessionID != "",
+				ActiveSessionID: activeSessionID,
+				SiteID:          snap.SiteID,
+				ProtocolVersion: snap.ProtocolVersion,
+				TemplateID:      snap.TemplateID,
+			}
 		},
-		SendFrame: func(deviceAddr string, raw []byte) error {
+		SendFrameSession: func(deviceAddr string, sessionID string, raw []byte) error {
 			if transportSrv == nil {
-				return nil
+				return transport.ErrSessionMismatch
 			}
-			return transportSrv.SendToDevice(deviceAddr, raw)
+			return transportSrv.SendToDeviceSession(deviceAddr, sessionID, raw)
 		},
 		OnCommandUpdated: func(cmdLog receipt.CommandLog) {
 			store.RecordCommandLog(cmdLog)
@@ -102,21 +132,26 @@ func main() {
 	})
 	store.AttachReceiptEngine(receipts)
 
-	// 6. Dual TCP + UDP Binary Ingress Server (:9100)
+	// 7. Dual TCP + UDP Binary Ingress Server (:9100) with Session Epochs & 500ms Half-Frame Watchdog
 	transportSrv = transport.NewServer(transport.Config{
-		ListenAddr: ingressAddr,
-		Registry:   registry,
-		Guard:      guard,
-		IsKnown10N: hub.IsKnown10NTerminal,
+		ListenAddr:           ingressAddr,
+		Registry:             registry,
+		Guard:                guard,
+		LookupDeviceBinding:  hub.LookupDeviceBinding,
+		FrameAssemblyTimeout: time.Duration(assemblyTimeoutMs) * time.Millisecond,
+		IdleReadTimeout:      time.Duration(idleReadSec) * time.Second,
+		OnSessionBroken: func(deviceAddr string, brokenSessionID string) {
+			receipts.OnSessionBroken(deviceAddr, brokenSessionID)
+			hub.ClearTerminalSession(deviceAddr, brokenSessionID)
+		},
 		OnAnomaly: func(anomaly protocol.FrameAnomalyLog) {
 			saved := store.RecordAnomaly(anomaly)
 			hub.BroadcastAnomaly(saved)
 		},
 		OnFrame: func(frame *protocol.DecodedFrame, meta transport.FrameIngressMeta) {
-			// Route receipts & 10+4N readback verification first
-			wasDedicatedReceipt := receipts.OnIncomingFrame(frame)
+			// Route dedicated receipts (0x8101) & 10+4N post-issuance readback verification first
+			wasDedicatedReceipt := receipts.OnIncomingFrame(frame, meta.SessionID)
 			if wasDedicatedReceipt {
-				// Refresh terminal online liveness on receipt without polluting telemetry columns
 				var uStats *snapshot.UDPStats
 				if meta.Transport == "udp" {
 					uStats = &snapshot.UDPStats{
@@ -128,12 +163,11 @@ func main() {
 				}
 				hub.ApplyTelemetryIngest(
 					frame.DeviceAddr, frame.VersionType, frame.TemplateID,
-					frame.SeqID, meta.Transport, nil, false, 0, 0, uStats, frame.ReceivedAt,
+					frame.SeqID, meta.Transport, meta.SessionID, nil, false, 0, 0, uStats, frame.ReceivedAt,
 				)
 				return
 			}
 
-			// Skip duplicate UDP telemetry packets from double-persisting
 			var uStats *snapshot.UDPStats
 			if meta.Transport == "udp" {
 				uStats = &snapshot.UDPStats{
@@ -153,6 +187,7 @@ func main() {
 				frame.TemplateID,
 				frame.SeqID,
 				meta.Transport,
+				meta.SessionID,
 				frame.Values,
 				frame.GPS.HasGPS,
 				frame.GPS.WGS84Lon,
@@ -175,6 +210,8 @@ func main() {
 		ListenAddr:  httpAddr,
 		IngressAddr: ingressAddr,
 		PublicDir:   publicDir,
+		TilesDir:    tilesDir,
+		Auth:        authMgr,
 		Registry:    registry,
 		Hub:         hub,
 		Storage:     store,
@@ -185,8 +222,8 @@ func main() {
 		log.Fatalf("[iot-gateway] failed to start HTTP/WS API %s: %v", httpAddr, err)
 	}
 
-	log.Printf("[iot-gateway] V1.2 running | HTTP/WS=%s | TCP+UDP=%s | PGConfigured=%v | WAL=%s | AllowedCIDRs=%v",
-		httpAddr, ingressAddr, pgCfg.Enabled, walPath, guard.AllowedCIDRs())
+	log.Printf("[iot-gateway] V2.0 running | HTTP/WS=%s | TCP+UDP=%s | PGConfigured=%v (app=%s,ingest=%s,ddl=%s) | WAL=%s | PublicDir=%s | AllowedCIDRs=%v",
+		httpAddr, ingressAddr, store.PGEnabled(), pgConfigs.App.User, pgConfigs.Ingest.User, pgConfigs.Migrator.User, walPath, publicDir, guard.AllowedCIDRs())
 
 	<-ctx.Done()
 	log.Printf("[iot-gateway] shutting down cleanly...")
@@ -207,4 +244,22 @@ func envIntOrDefault(key string, def int) int {
 		}
 	}
 	return def
+}
+
+func resolveExistingDir(explicit string, candidates ...string) string {
+	if clean := strings.TrimSpace(explicit); clean != "" {
+		return clean
+	}
+	for _, c := range candidates {
+		if c == "" {
+			continue
+		}
+		if fi, err := os.Stat(c); err == nil && fi.IsDir() {
+			return c
+		}
+	}
+	if len(candidates) > 0 {
+		return candidates[0]
+	}
+	return ""
 }

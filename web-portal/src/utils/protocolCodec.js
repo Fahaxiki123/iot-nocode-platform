@@ -1,9 +1,14 @@
 /**
- * V1.2 双协议字节级编解码与校验引擎 (旧版 10+4N & 新版 14+4N)
- * 用于：
- * 1. 生成字节级精确、CRC16-MODBUS 真实的预设联调报文样例
- * 2. 在独立演示模式或网关离线时提供 100% 一致的本地报文分段解析与 1 字节滑动恢复模拟
- * 3. GCJ-02 / BD-09 / DDMM 度分格式 -> WGS-84 标准坐标对齐
+ * V2.0 黄金协议字节级编解码与校验引擎 (旧版 10+4N & 新版 14+4N)
+ * 严格对齐 Go registry.go / db/init/04_seed_demo.sql / simulator/protocol_codec.mjs / README.md:
+ * - tpl-14n-default (14+4N):
+ *   - 0x0001 (uplink,   8 slots = 32B, FrameLen=46B): temperature, pressure, flow_rate, voltage, pump_running, alarm_code, lon, lat
+ *   - 0x0101 (downlink, 2 slots =  8B, FrameLen=22B): pump_switch, target_pressure (capabilities: ['pump_switch','set_pressure'], tolerance=0.02)
+ *   - 0x8101 (receipt,  2 slots =  8B, FrameLen=22B): exec_code (1=成功,0=拒绝,>=2=硬件错误), applied_pressure
+ * - tpl-10n-legacy (10+4N):
+ *   - 0x0002 (uplink,   4 slots = 16B, Total=26B): temperature, pressure, voltage, pump_running (无 alarm_code, 无 GPS)
+ *   - 0x0003 (uplink,   1 slot  =  4B, Total=14B): pump_running (仅状态帧)
+ *   - 0x0102 (downlink, 1 slot  =  4B, Total=14B): pump_switch (capabilities: ['pump_switch'] ONLY, 不支持 set_pressure)
  */
 
 export function cleanHex(hexStr) {
@@ -25,13 +30,6 @@ export function bytesToHex(bytes, spaced = true) {
   return spaced ? arr.join(' ') : arr.join('');
 }
 
-/**
- * Checksum Algorithms over bytes[start..endExclusive]
- * - CRC16-MODBUS (poly 0xA001, init 0xFFFF)
- * - CRC16-CCITT  (poly 0x1021, init 0xFFFF)
- * - SUM16        (uint16 sum & 0xFFFF)
- * - XOR16        (alternating high/low byte XOR)
- */
 export function computeChecksum16(bytes, algo = 'CRC16-MODBUS') {
   const upper = String(algo || 'CRC16-MODBUS').toUpperCase();
   if (upper.includes('CCITT')) {
@@ -39,20 +37,15 @@ export function computeChecksum16(bytes, algo = 'CRC16-MODBUS') {
     for (let i = 0; i < bytes.length; i++) {
       crc ^= (bytes[i] << 8) & 0xffff;
       for (let b = 0; b < 8; b++) {
-        if (crc & 0x8000) {
-          crc = ((crc << 1) ^ 0x1021) & 0xffff;
-        } else {
-          crc = (crc << 1) & 0xffff;
-        }
+        if (crc & 0x8000) crc = ((crc << 1) ^ 0x1021) & 0xffff;
+        else crc = (crc << 1) & 0xffff;
       }
     }
     return crc & 0xffff;
   }
   if (upper.includes('SUM')) {
     let sum = 0;
-    for (let i = 0; i < bytes.length; i++) {
-      sum = (sum + bytes[i]) & 0xffff;
-    }
+    for (let i = 0; i < bytes.length; i++) sum = (sum + bytes[i]) & 0xffff;
     return sum;
   }
   if (upper.includes('XOR')) {
@@ -64,25 +57,18 @@ export function computeChecksum16(bytes, algo = 'CRC16-MODBUS') {
     }
     return ((hi << 8) | lo) & 0xffff;
   }
-  // Default: CRC16-MODBUS (poly 0xA001, init 0xFFFF)
+  // CRC16-MODBUS (poly 0xA001, init 0xFFFF, little-endian)
   let crc = 0xffff;
   for (let i = 0; i < bytes.length; i++) {
     crc ^= bytes[i];
     for (let b = 0; b < 8; b++) {
-      if (crc & 0x0001) {
-        crc = ((crc >>> 1) ^ 0xa001) & 0xffff;
-      } else {
-        crc = (crc >>> 1) & 0xffff;
-      }
+      if (crc & 0x0001) crc = ((crc >>> 1) ^ 0xa001) & 0xffff;
+      else crc = (crc >>> 1) & 0xffff;
     }
   }
   return crc & 0xffff;
 }
 
-/**
- * DDMM.MMMM 度分格式转十进制度
- * 例: 12009.3060 -> 120 + 9.3060/60 = 120.1551
- */
 export function ddmmToDecimal(val) {
   if (!Number.isFinite(val)) return 0;
   const sign = val < 0 ? -1 : 1;
@@ -92,9 +78,6 @@ export function ddmmToDecimal(val) {
   return sign * (deg + min / 60);
 }
 
-/**
- * 坐标系对齐到标准 WGS-84 (支持 WGS84 / GCJ02 / BD09)
- */
 const PI = Math.PI;
 const X_PI = (PI * 3000.0) / 180.0;
 const AXIS = 6378245.0;
@@ -125,7 +108,7 @@ export function alignToWgs84(lon, lat, coordSystem = 'WGS84') {
   let gLon = Number(lon);
   let gLat = Number(lat);
   if (!Number.isFinite(gLon) || !Number.isFinite(gLat)) {
-    return { lon: 0, lat: 0, coordSystem: 'WGS84', sourceSystem: sys };
+    return null;
   }
   if (sys === 'WGS84' || sys === 'WGS-84' || outOfChina(gLon, gLat)) {
     return {
@@ -143,7 +126,6 @@ export function alignToWgs84(lon, lat, coordSystem = 'WGS84') {
     gLon = z * Math.cos(theta);
     gLat = z * Math.sin(theta);
   }
-  // GCJ-02 -> WGS-84 exact delta subtraction
   let dLat = transformLat(gLon - 105.0, gLat - 35.0);
   let dLon = transformLon(gLon - 105.0, gLat - 35.0);
   const radLat = (gLat / 180.0) * PI;
@@ -160,9 +142,6 @@ export function alignToWgs84(lon, lat, coordSystem = 'WGS84') {
   };
 }
 
-/**
- * Build a byte-exact 14+4N or 10+4N frame
- */
 export function buildFrameHex({
   versionType = '14+4N',
   headerHex = 'AA55',
@@ -172,7 +151,7 @@ export function buildFrameHex({
   deviceAddr = 0x0101,
   cmd = 0x0001,
   seqId = 1,
-  slots = [] // [{ type: 'float32'|'uint32'|'int32', value: number }]
+  slots = []
 }) {
   const is14 = versionType === '14+4N';
   const little = endianness !== 'big';
@@ -210,8 +189,7 @@ export function buildFrameHex({
     offset += 4;
   }
 
-  const crcInput = u8.subarray(0, offset);
-  const crc = computeChecksum16(crcInput, checksumAlgo);
+  const crc = computeChecksum16(u8.subarray(0, offset), checksumAlgo);
   view.setUint16(offset, crc, little);
   offset += 2;
 
@@ -222,14 +200,15 @@ export function buildFrameHex({
 }
 
 /**
- * Default V1.2 Protocol Templates (14+4N & 10+4N)
+ * Golden V2.0 Protocol Templates (1:1 identical across Go, PG16, Node, Portal, README)
  */
 export function createDefaultProtocolTemplates() {
   return [
     {
       id: 'tpl-14n-default',
-      name: '新版 14+4N 工业带帧长/请求号标准协议',
+      name: '标准双向确认协议',
       versionType: '14+4N',
+      specStatus: 'pending_board_lock',
       headerHex: 'AA55',
       tailHex: '55AA',
       endianness: 'little',
@@ -238,44 +217,50 @@ export function createDefaultProtocolTemplates() {
       commands: [
         {
           cmdHex: '0001',
-          name: '周期遥测与GPS上报 (6槽位)',
+          name: '周期遥测与定位上报 (8项)',
           direction: 'uplink',
-          expectedSlots: 6,
+          expectedSlots: 8,
           slots: [
-            { slotIndex: 0, fieldKey: 'temperature', label: '出水温度', dataType: 'float32', scale: 1, offset: 0, unit: '℃', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-            { slotIndex: 1, fieldKey: 'pressure', label: '管网压力', dataType: 'float32', scale: 1, offset: 0, unit: 'MPa', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
+            { slotIndex: 0, fieldKey: 'temperature', label: '出水温度', dataType: 'float32', scale: 1, offset: 0, unit: '°C', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
+            { slotIndex: 1, fieldKey: 'pressure', label: '出水压力', dataType: 'float32', scale: 1, offset: 0, unit: 'MPa', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
             { slotIndex: 2, fieldKey: 'flow_rate', label: '瞬时流量', dataType: 'float32', scale: 1, offset: 0, unit: 'm³/h', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-            { slotIndex: 3, fieldKey: 'pump_running', label: '主泵运行状态', dataType: 'uint32', scale: 1, offset: 0, unit: '状态', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-            { slotIndex: 4, fieldKey: 'lon', label: '终端经度', dataType: 'float32', scale: 1, offset: 0, unit: '°E', gpsRole: 'lon', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-            { slotIndex: 5, fieldKey: 'lat', label: '终端纬度', dataType: 'float32', scale: 1, offset: 0, unit: '°N', gpsRole: 'lat', gpsFormat: 'float_deg', coordSystem: 'WGS84' }
+            { slotIndex: 3, fieldKey: 'voltage', label: '供电电压', dataType: 'float32', scale: 1, offset: 0, unit: 'V', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
+            { slotIndex: 4, fieldKey: 'pump_running', label: '水泵运行状态', dataType: 'uint32', scale: 1, offset: 0, unit: '', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
+            { slotIndex: 5, fieldKey: 'alarm_code', label: '告警状态码', dataType: 'uint32', scale: 1, offset: 0, unit: '', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
+            { slotIndex: 6, fieldKey: 'lon', label: '设备经度', dataType: 'float32', scale: 1, offset: 0, unit: '°E', gpsRole: 'lon', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
+            { slotIndex: 7, fieldKey: 'lat', label: '设备纬度', dataType: 'float32', scale: 1, offset: 0, unit: '°N', gpsRole: 'lat', gpsFormat: 'float_deg', coordSystem: 'WGS84' }
           ]
         },
         {
           cmdHex: '0101',
-          name: '远程启停与目标压力控制下发',
+          name: '远程启停与目标压力下发',
           direction: 'downlink',
           expectedSlots: 2,
+          capabilities: ['pump_switch', 'set_pressure'],
+          pairedAckCmd: '8101',
           slots: [
-            { slotIndex: 0, fieldKey: 'pump_switch', label: '主泵启停指令', dataType: 'uint32', scale: 1, offset: 0, unit: '0停/1启', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-            { slotIndex: 1, fieldKey: 'target_pressure', label: '目标稳压设定', dataType: 'float32', scale: 1, offset: 0, unit: 'MPa', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' }
+            { slotIndex: 0, fieldKey: 'pump_switch', label: '水泵启停控制', dataType: 'uint32', scale: 1, offset: 0, unit: '', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
+            { slotIndex: 1, fieldKey: 'target_pressure', label: '目标压力设定', dataType: 'float32', scale: 1, offset: 0, unit: 'MPa', tolerance: 0.02, gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' }
           ]
         },
         {
           cmdHex: '8101',
-          name: '控制执行同号回执 (SeqID 匹配生效)',
+          name: '设备同序号执行回执',
           direction: 'receipt',
           expectedSlots: 2,
+          pairedDownCmd: '0101',
           slots: [
-            { slotIndex: 0, fieldKey: 'exec_code', label: '执行结果码', dataType: 'uint32', scale: 1, offset: 0, unit: '1=已生效', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-            { slotIndex: 1, fieldKey: 'applied_pressure', label: '当前生效设定值', dataType: 'float32', scale: 1, offset: 0, unit: 'MPa', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' }
+            { slotIndex: 0, fieldKey: 'exec_code', label: '执行结果码 (1=成功)', dataType: 'uint32', scale: 1, offset: 0, unit: '', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
+            { slotIndex: 1, fieldKey: 'applied_pressure', label: '实际生效压力', dataType: 'float32', scale: 1, offset: 0, unit: 'MPa', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' }
           ]
         }
       ]
     },
     {
       id: 'tpl-10n-legacy',
-      name: '旧版 10+4N 存量终端兼容协议',
+      name: '存量老设备兼容协议',
       versionType: '10+4N',
+      specStatus: 'pending_board_lock',
       headerHex: 'AA55',
       tailHex: '55AA',
       endianness: 'little',
@@ -284,23 +269,33 @@ export function createDefaultProtocolTemplates() {
       commands: [
         {
           cmdHex: '0002',
-          name: '老设备基础四遥上报 (4槽位)',
+          name: '老设备常规四项上报',
           direction: 'uplink',
           expectedSlots: 4,
           slots: [
-            { slotIndex: 0, fieldKey: 'temperature', label: '腔体温度', dataType: 'float32', scale: 1, offset: 0, unit: '℃', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-            { slotIndex: 1, fieldKey: 'pressure', label: '出口压力', dataType: 'float32', scale: 1, offset: 0, unit: 'MPa', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
+            { slotIndex: 0, fieldKey: 'temperature', label: '设备温度', dataType: 'float32', scale: 1, offset: 0, unit: '°C', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
+            { slotIndex: 1, fieldKey: 'pressure', label: '出水压力', dataType: 'float32', scale: 1, offset: 0, unit: 'MPa', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
             { slotIndex: 2, fieldKey: 'voltage', label: '供电电压', dataType: 'float32', scale: 1, offset: 0, unit: 'V', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-            { slotIndex: 3, fieldKey: 'pump_running', label: '水泵状态回读', dataType: 'uint32', scale: 1, offset: 0, unit: '状态', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' }
+            { slotIndex: 3, fieldKey: 'pump_running', label: '水泵状态', dataType: 'uint32', scale: 1, offset: 0, unit: '', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' }
+          ]
+        },
+        {
+          cmdHex: '0003',
+          name: '老设备仅开关状态上报',
+          direction: 'uplink',
+          expectedSlots: 1,
+          slots: [
+            { slotIndex: 0, fieldKey: 'pump_running', label: '水泵状态', dataType: 'uint32', scale: 1, offset: 0, unit: '', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' }
           ]
         },
         {
           cmdHex: '0102',
-          name: '老设备无序号开关控制 (回读核对)',
+          name: '老设备水泵启停开关 (不支持设压)',
           direction: 'downlink',
           expectedSlots: 1,
+          capabilities: ['pump_switch'],
           slots: [
-            { slotIndex: 0, fieldKey: 'pump_switch', label: '水泵启停开关', dataType: 'uint32', scale: 1, offset: 0, unit: '0停/1启', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' }
+            { slotIndex: 0, fieldKey: 'pump_switch', label: '水泵启停开关', dataType: 'uint32', scale: 1, offset: 0, unit: '', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' }
           ]
         }
       ]
@@ -308,10 +303,6 @@ export function createDefaultProtocolTemplates() {
   ];
 }
 
-/**
- * 5 Built-in 1-click Hex Frame Presets required by V1.2 Section 2.2
- * Dynamically adapts command codes & slot counts to active server templates (both Go iot-gateway & Node simulator)
- */
 export function getBuiltInHexPresets(templates) {
   const list = Array.isArray(templates) && templates.length > 0 ? templates : createDefaultProtocolTemplates();
   const tpl14 = list.find((t) => (t.versionType || t.version_type) === '14+4N') || createDefaultProtocolTemplates()[0];
@@ -319,8 +310,8 @@ export function getBuiltInHexPresets(templates) {
 
   const cmd14Up = (tpl14.commands || []).find((c) => c.direction === 'uplink') || tpl14.commands?.[0];
   const cmd14Down = (tpl14.commands || []).find((c) => c.direction === 'downlink' || c.isControl) || tpl14.commands?.[1] || cmd14Up;
-  const cmd14Rcpt = (tpl14.commands || []).find((c) => c.direction === 'receipt' || c.isReceipt) || tpl14.commands?.[2] || cmd14Down;
-  const cmd10Up = (tpl10.commands || []).find((c) => c.direction === 'uplink') || tpl10.commands?.[0];
+  const cmd14Rcpt = (tpl14.commands || []).find((c) => c.direction === 'receipt' || c.direction === 'ack' || c.isReceipt) || tpl14.commands?.[2] || cmd14Down;
+  const cmd10Up = (tpl10.commands || []).find((c) => cleanHex(c.cmdHex) === '0002' || c.direction === 'uplink') || tpl10.commands?.[0];
 
   const sampleValuesByKey = {
     temperature: 24.6,
@@ -332,12 +323,9 @@ export function getBuiltInHexPresets(templates) {
     lon: 120.1551,
     lat: 30.2741,
     pump_switch: 1,
-    control_target: 1,
     target_pressure: 0.48,
-    target_value: 0.48,
     exec_code: 1,
-    applied_pressure: 0.48,
-    applied_value: 0.48
+    applied_pressure: 0.48
   };
 
   const buildSlotsForCmd = (cmd, fallbackSlots) => {
@@ -367,7 +355,9 @@ export function getBuiltInHexPresets(templates) {
     { type: 'float32', value: 24.6 },
     { type: 'float32', value: 0.42 },
     { type: 'float32', value: 128.5 },
+    { type: 'float32', value: 24.1 },
     { type: 'uint32', value: 1 },
+    { type: 'uint32', value: 0 },
     { type: 'float32', value: 120.1551 },
     { type: 'float32', value: 30.2741 }
   ]);
@@ -428,12 +418,11 @@ export function getBuiltInHexPresets(templates) {
     tailHex: tpl10.tailHex || '55AA',
     endianness: tpl10.endianness || 'little',
     checksumAlgo: tpl10.checksumAlgo || 'CRC16-MODBUS',
-    deviceAddr: 0x0201,
+    deviceAddr: 0x0203,
     cmd: parseCmdNum(cmd10Up, 0x0002),
     slots: slots10Up
   });
 
-  // Corrupted CRC frame (flip CRC bytes to DE AD) + trailing valid 14+4N frame to prove 1-byte sliding recovery
   const validBytes = hexToBytes(sample14Receipt);
   const badBytes = new Uint8Array(validBytes);
   badBytes[badBytes.length - 4] = 0xde;
@@ -443,51 +432,47 @@ export function getBuiltInHexPresets(templates) {
   return [
     {
       key: '14n_gps_uplink',
-      label: '14+4N 含经纬度上报样例',
+      label: '标准上报样例（含经纬度）',
       versionType: '14+4N',
       templateId: tpl14.id || 'tpl-14n-default',
-      description: `帧长 ${14 + slots14Up.length * 4}B (14+4×${slots14Up.length})，终端 0x0101，SeqID=108，含遥测物理量及东经 120.1551° 北纬 30.2741°`,
+      description: `总帧长 ${14 + slots14Up.length * 4}B，命令 0x0001 (8项)，含温度/压力/流量/电压/状态/告警码及经纬度`,
       hex: sample14UplinkGps
     },
     {
       key: '14n_ctrl_down',
-      label: '14+4N 控制下发样例',
+      label: '远程控制下发样例',
       versionType: '14+4N',
       templateId: tpl14.id || 'tpl-14n-default',
-      description: `帧长 ${14 + slots14Down.length * 4}B (14+4×${slots14Down.length})，非零请求号 SeqID=42 (0x002A)，启泵=1 + 目标稳压 0.48 MPa`,
+      description: `总帧长 ${14 + slots14Down.length * 4}B，命令 0x0101，请求序号 #42，启泵=1 + 目标压力 0.48 MPa`,
       hex: sample14Control
     },
     {
       key: '14n_seq_receipt',
-      label: '14+4N 同号执行回执样例',
+      label: '设备执行回执样例',
       versionType: '14+4N',
       templateId: tpl14.id || 'tpl-14n-default',
-      description: `帧长 ${14 + slots14Rcpt.length * 4}B (14+4×${slots14Rcpt.length})，原样回显 SeqID=42 (0x002A) -> 严格判定「已生效」`,
+      description: `总帧长 ${14 + slots14Rcpt.length * 4}B，回执命令 0x8101，同序号 #42，执行结果码=1 且生效压力=0.48 MPa`,
       hex: sample14Receipt
     },
     {
       key: '10n_legacy_uplink',
-      label: '10+4N 老设备上报样例',
+      label: '老设备上报样例',
       versionType: '10+4N',
       templateId: tpl10.id || 'tpl-10n-legacy',
-      description: `帧长 ${10 + slots10Up.length * 4}B (10+4×${slots10Up.length})，存量终端 0x0201，无帧长/无请求号，按期望槽位 N=${slots10Up.length} + CRC16-MODBUS 定界`,
+      description: `总帧长 ${10 + slots10Up.length * 4}B，老设备命令 0x0002 (4项常规遥测，无定位坐标)`,
       hex: sample10Legacy
     },
     {
       key: 'bad_crc_sliding',
-      label: '坏CRC异常帧样例',
+      label: '损坏报文自动恢复样例',
       versionType: '14+4N',
       templateId: tpl14.id || 'tpl-14n-default',
-      description: '首帧 CRC 篡改为 DE AD 触发 crc_mismatch 告警，网关按 1 字节滑动重同步立即捕获后方正常回执帧',
+      description: '首帧校验码损坏被拦截记录，系统向后逐字节滑动重同步并完整恢复后方正常帧',
       hex: sampleBadCrcWithTrailingValid
     }
   ];
 }
 
-/**
- * Local Byte-Exact Frame Stream Previewer (with 1-byte sliding bad-frame recovery!)
- * Used both as rich segment breakdown enhancer and offline fallback for POST /api/v1/protocols/preview
- */
 export function decodeHexPreviewLocal(rawHexInput, template) {
   const tpl = template || createDefaultProtocolTemplates()[0];
   const versionType = tpl.versionType || tpl.version_type || '14+4N';
@@ -503,7 +488,6 @@ export function decodeHexPreviewLocal(rawHexInput, template) {
   let cursor = 0;
 
   while (cursor < bytes.length) {
-    // Search header
     if (cursor + 1 >= bytes.length) break;
     if (bytes[cursor] !== hdrBytes[0] || bytes[cursor + 1] !== hdrBytes[1]) {
       cursor += 1;
@@ -515,7 +499,7 @@ export function decodeHexPreviewLocal(rawHexInput, template) {
         anomalies.push({
           offset: cursor,
           reason: 'incomplete_half_frame',
-          message: `偏移 ${cursor}B 处剩余 ${bytes.length - cursor}B < 最小帧长 14B（半帧等待拼包）`,
+          message: `偏移 ${cursor}B 处剩余 ${bytes.length - cursor}B < 最小帧长 14B`,
           rawHex: bytesToHex(bytes.subarray(cursor))
         });
         break;
@@ -526,7 +510,7 @@ export function decodeHexPreviewLocal(rawHexInput, template) {
         anomalies.push({
           offset: cursor,
           reason: 'bad_length',
-          message: `偏移 ${cursor}B 帧长字段 FrameLen=${frameLen} 非法（须满足 14≤L≤512 且 (L-14)%4==0），向右滑动 1 字节重同步`,
+          message: `偏移 ${cursor}B 帧长 ${frameLen} 非法，向右滑动 1 字节重同步`,
           rawHex: bytesToHex(bytes.subarray(cursor, Math.min(bytes.length, cursor + 14)))
         });
         cursor += 1;
@@ -536,19 +520,35 @@ export function decodeHexPreviewLocal(rawHexInput, template) {
         anomalies.push({
           offset: cursor,
           reason: 'incomplete_half_frame',
-          message: `偏移 ${cursor}B 声明帧长 ${frameLen}B，当前仅收到 ${bytes.length - cursor}B（TCP 半帧等待后续分片）`,
+          message: `偏移 ${cursor}B 声明帧长 ${frameLen}B，当前仅收到 ${bytes.length - cursor}B（超时 500ms 后将触发 incomplete_frame_timeout 滑动恢复）`,
           rawHex: bytesToHex(bytes.subarray(cursor))
         });
         break;
       }
       const frameBytes = bytes.subarray(cursor, cursor + frameLen);
+      const cmdNum = new DataView(frameBytes.buffer, frameBytes.byteOffset, frameLen).getUint16(6, little);
+      const cmdHex = cmdNum.toString(16).padStart(4, '0').toUpperCase();
+      const cmdDef = (tpl.commands || []).find((c) => cleanHex(c.cmdHex || c.cmd_hex) === cmdHex);
+      const actualSlots = (frameLen - 14) / 4;
+
+      if (cmdDef && Number(cmdDef.expectedSlots ?? cmdDef.slots?.length ?? actualSlots) !== actualSlots) {
+        anomalies.push({
+          offset: cursor,
+          reason: 'slot_count_mismatch',
+          message: `偏移 ${cursor}B 命令 0x${cmdHex} 期望 ${cmdDef.expectedSlots ?? cmdDef.slots?.length} 项但收到 ${actualSlots} 项，向右滑动 1 字节`,
+          rawHex: bytesToHex(frameBytes)
+        });
+        cursor += 1;
+        continue;
+      }
+
       const t0 = frameBytes[frameLen - 2];
       const t1 = frameBytes[frameLen - 1];
       if (t0 !== tailBytes[0] || t1 !== tailBytes[1]) {
         anomalies.push({
           offset: cursor,
           reason: 'tail_mismatch',
-          message: `偏移 ${cursor}B 帧尾 ${bytesToHex([t0, t1], false)} ≠ ${bytesToHex(tailBytes, false)}，向右滑动 1 字节重同步`,
+          message: `偏移 ${cursor}B 帧尾不匹配，向右滑动 1 字节重同步`,
           rawHex: bytesToHex(frameBytes)
         });
         cursor += 1;
@@ -561,24 +561,20 @@ export function decodeHexPreviewLocal(rawHexInput, template) {
         anomalies.push({
           offset: cursor,
           reason: 'crc_mismatch',
-          message: `偏移 ${cursor}B 校验失败：收到 0x${actualCrc.toString(16).padStart(4, '0').toUpperCase()} ≠ 期望 0x${expectedCrc.toString(16).padStart(4, '0').toUpperCase()} (${checksumAlgo})，滑动 1 字节继续捕获后续帧`,
-          rawHex: bytesToHex(frameBytes),
-          actualCrcHex: actualCrc.toString(16).padStart(4, '0').toUpperCase(),
-          expectedCrcHex: expectedCrc.toString(16).padStart(4, '0').toUpperCase()
+          message: `偏移 ${cursor}B 校验失败：收到 0x${actualCrc.toString(16).padStart(4, '0').toUpperCase()} ≠ 期望 0x${expectedCrc.toString(16).padStart(4, '0').toUpperCase()}，滑动 1 字节继续捕获后续帧`,
+          rawHex: bytesToHex(frameBytes)
         });
         cursor += 1;
         continue;
       }
-      // Valid 14+4N frame!
       frames.push(parseSingleValidFrame(frameBytes, cursor, tpl, true, little, checksumAlgo, expectedCrc, actualCrc));
       cursor += frameLen;
     } else {
-      // Old 10+4N: Header(2) + Addr(2) + Cmd(2) + Data(N*4) + Checksum(2) + Tail(2)
       if (cursor + 10 > bytes.length) {
         anomalies.push({
           offset: cursor,
           reason: 'incomplete_half_frame',
-          message: `偏移 ${cursor}B 剩余不足 10+4N 最小 10B`,
+          message: `偏移 ${cursor}B 剩余不足 10B`,
           rawHex: bytesToHex(bytes.subarray(cursor))
         });
         break;
@@ -587,7 +583,17 @@ export function decodeHexPreviewLocal(rawHexInput, template) {
       const cmdVal = view.getUint16(4, little);
       const cmdHex = cmdVal.toString(16).padStart(4, '0').toUpperCase();
       const cmdDef = (tpl.commands || []).find((c) => cleanHex(c.cmdHex || c.cmd_hex) === cmdHex);
-      const expectedN = cmdDef ? Number(cmdDef.expectedSlots ?? cmdDef.slots?.length ?? 0) : Math.floor((bytes.length - cursor - 10) / 4);
+      if (!cmdDef) {
+        anomalies.push({
+          offset: cursor,
+          reason: 'unknown_cmd_10n',
+          message: `偏移 ${cursor}B 未知的 10+4N 命令码 0x${cmdHex}，滑动 1 字节`,
+          rawHex: bytesToHex(bytes.subarray(cursor, Math.min(bytes.length, cursor + 10)))
+        });
+        cursor += 1;
+        continue;
+      }
+      const expectedN = Number(cmdDef.expectedSlots ?? cmdDef.slots?.length ?? 0);
       const frameLen = 10 + Math.max(0, Math.min(124, expectedN)) * 4;
       if (cursor + frameLen > bytes.length) {
         anomalies.push({
@@ -605,7 +611,7 @@ export function decodeHexPreviewLocal(rawHexInput, template) {
         anomalies.push({
           offset: cursor,
           reason: 'tail_mismatch',
-          message: `偏移 ${cursor}B 10+4N 帧尾不匹配，滑动 1 字节重同步`,
+          message: `偏移 ${cursor}B 帧尾不匹配，滑动 1 字节重同步`,
           rawHex: bytesToHex(frameBytes)
         });
         cursor += 1;
@@ -618,10 +624,8 @@ export function decodeHexPreviewLocal(rawHexInput, template) {
         anomalies.push({
           offset: cursor,
           reason: 'crc_mismatch',
-          message: `偏移 ${cursor}B 10+4N 校验失败：收到 0x${actualCrc.toString(16).padStart(4, '0').toUpperCase()} ≠ 期望 0x${expectedCrc.toString(16).padStart(4, '0').toUpperCase()}，滑动 1 字节重同步`,
-          rawHex: bytesToHex(frameBytes),
-          actualCrcHex: actualCrc.toString(16).padStart(4, '0').toUpperCase(),
-          expectedCrcHex: expectedCrc.toString(16).padStart(4, '0').toUpperCase()
+          message: `偏移 ${cursor}B 校验失败，滑动 1 字节重同步`,
+          rawHex: bytesToHex(frameBytes)
         });
         cursor += 1;
         continue;
@@ -631,7 +635,6 @@ export function decodeHexPreviewLocal(rawHexInput, template) {
     }
   }
 
-  const primary = frames[0] || null;
   return {
     valid: frames.length > 0 && anomalies.length === 0,
     hasValidFrame: frames.length > 0,
@@ -641,7 +644,7 @@ export function decodeHexPreviewLocal(rawHexInput, template) {
     totalBytes: bytes.length,
     frames,
     anomalies,
-    primary
+    primary: frames[0] || null
   };
 }
 
@@ -662,7 +665,7 @@ function parseSingleValidFrame(frameBytes, streamOffset, tpl, is14, little, chec
   const cmdDef = (tpl.commands || []).find((c) => cleanHex(c.cmdHex || c.cmd_hex) === cmdHex);
   const segments = [
     {
-      name: '帧头 Header',
+      name: '起始帧头',
       range: '0..1 (2B)',
       hex: bytesToHex(frameBytes.subarray(0, 2)),
       meaning: `固定同步头 (${bytesToHex(frameBytes.subarray(0, 2), false)})`,
@@ -671,7 +674,7 @@ function parseSingleValidFrame(frameBytes, streamOffset, tpl, is14, little, chec
   ];
   if (is14) {
     segments.push({
-      name: '总帧长 FrameLen',
+      name: '报文总长',
       range: '2..3 (2B)',
       hex: bytesToHex(frameBytes.subarray(2, 4)),
       meaning: `${frameLen} 字节 (14 + 4×${nSlots})`,
@@ -679,14 +682,14 @@ function parseSingleValidFrame(frameBytes, streamOffset, tpl, is14, little, chec
     });
   }
   segments.push({
-    name: '终端地址 Addr',
+    name: '设备地址',
     range: `${addrOffset}..${addrOffset + 1} (2B)`,
     hex: bytesToHex(frameBytes.subarray(addrOffset, addrOffset + 2)),
-    meaning: `${deviceAddrHex} (#${deviceAddrNum})`,
+    meaning: `${deviceAddrHex}`,
     kind: 'addr'
   });
   segments.push({
-    name: '命令码 Cmd',
+    name: '指令编号',
     range: `${cmdOffset}..${cmdOffset + 1} (2B)`,
     hex: bytesToHex(frameBytes.subarray(cmdOffset, cmdOffset + 2)),
     meaning: `0x${cmdHex} ${cmdDef ? '· ' + cmdDef.name : ''}`,
@@ -694,10 +697,10 @@ function parseSingleValidFrame(frameBytes, streamOffset, tpl, is14, little, chec
   });
   if (is14) {
     segments.push({
-      name: '请求号 SeqID',
+      name: '请求序号',
       range: '8..9 (2B)',
       hex: bytesToHex(frameBytes.subarray(8, 10)),
-      meaning: `SeqID = ${seqId} (0x${seqId.toString(16).padStart(4, '0').toUpperCase()})`,
+      meaning: `序号 #${seqId}`,
       kind: 'seq'
     });
   }
@@ -710,18 +713,9 @@ function parseSingleValidFrame(frameBytes, streamOffset, tpl, is14, little, chec
   for (let i = 0; i < nSlots; i++) {
     const pos = dataOffset + i * 4;
     const slotBytes = frameBytes.subarray(pos, pos + 4);
-    const slotDef = cmdDef?.slots?.[i] || {
-      slotIndex: i,
-      fieldKey: `slot_${i}`,
-      label: `数据槽位 #${i}`,
-      dataType: 'float32',
-      scale: 1,
-      offset: 0,
-      unit: '',
-      gpsRole: 'none',
-      gpsFormat: 'float_deg',
-      coordSystem: 'WGS84'
-    };
+    const slotDef = cmdDef?.slots?.[i];
+    if (!slotDef) continue;
+
     const dt = slotDef.dataType || slotDef.data_type || 'float32';
     let rawVal = 0;
     if (dt === 'uint32') rawVal = view.getUint32(pos, little);
@@ -750,7 +744,7 @@ function parseSingleValidFrame(frameBytes, streamOffset, tpl, is14, little, chec
     decodedFields.push({
       slotIndex: i,
       fieldKey: slotDef.fieldKey || slotDef.field_key || `slot_${i}`,
-      label: slotDef.label || slotDef.fieldKey || `槽位 ${i}`,
+      label: slotDef.label || slotDef.fieldKey || `第 ${i + 1} 项`,
       dataType: dt,
       rawHex: bytesToHex(slotBytes),
       value: displayVal,
@@ -760,26 +754,26 @@ function parseSingleValidFrame(frameBytes, streamOffset, tpl, is14, little, chec
     });
 
     segments.push({
-      name: `槽位[${i}] ${slotDef.label || slotDef.fieldKey}`,
+      name: `第${i + 1}项 · ${slotDef.label || slotDef.fieldKey}`,
       range: `${pos}..${pos + 3} (4B)`,
       hex: bytesToHex(slotBytes),
-      meaning: `${displayVal} ${slotDef.unit || ''} (${dt})`,
+      meaning: `${displayVal} ${slotDef.unit || ''}`,
       kind: 'data'
     });
   }
 
   segments.push({
-    name: `校验码 ${checksumAlgo}`,
+    name: `校验码 (${checksumAlgo})`,
     range: `${frameLen - 4}..${frameLen - 3} (2B)`,
     hex: bytesToHex(frameBytes.subarray(frameLen - 4, frameLen - 2)),
-    meaning: `0x${actualCrc.toString(16).padStart(4, '0').toUpperCase()} ✓ 校验通过`,
+    meaning: `0x${actualCrc.toString(16).padStart(4, '0').toUpperCase()} ✓`,
     kind: 'crc'
   });
   segments.push({
-    name: '帧尾 Tail',
+    name: '结束帧尾',
     range: `${frameLen - 2}..${frameLen - 1} (2B)`,
     hex: bytesToHex(frameBytes.subarray(frameLen - 2, frameLen)),
-    meaning: `结束定界符 (${bytesToHex(frameBytes.subarray(frameLen - 2, frameLen), false)})`,
+    meaning: `结束标识 (${bytesToHex(frameBytes.subarray(frameLen - 2, frameLen), false)})`,
     kind: 'tail'
   });
 
@@ -790,7 +784,7 @@ function parseSingleValidFrame(frameBytes, streamOffset, tpl, is14, little, chec
     frameLen,
     deviceAddr: deviceAddrHex,
     cmdHex: '0x' + cmdHex,
-    cmdName: cmdDef?.name || '自定义/未命名命令',
+    cmdName: cmdDef?.name || `指令 0x${cmdHex}`,
     direction: cmdDef?.direction || 'uplink',
     seqId,
     slotCount: nSlots,

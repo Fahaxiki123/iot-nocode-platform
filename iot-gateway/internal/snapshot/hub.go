@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"iot-gateway/internal/protocol"
 )
 
 const (
@@ -23,7 +25,8 @@ type UDPStats struct {
 	LastSeqID    uint16 `json:"lastSeqId"`
 }
 
-// TerminalSnapshot holds the live in-memory telemetry, GPS, and online state of one terminal.
+// TerminalSnapshot holds the live in-memory telemetry, nullable GPS, and online state of one terminal.
+// Lon and Lat are nullable (*float64 -> JSON null when unknown) so missing GPS is NEVER disguised as fake coordinates (#17).
 type TerminalSnapshot struct {
 	ID                  int64          `json:"id"`
 	DeviceAddr          string         `json:"deviceAddr"`
@@ -36,13 +39,16 @@ type TerminalSnapshot struct {
 	SiteGroup           string         `json:"siteGroup"`
 	ProtocolVersion     string         `json:"protocolVersion"` // "14+4N" | "10+4N"
 	TemplateID          string         `json:"templateId"`
-	Lon                 float64        `json:"lon"`
-	Lat                 float64        `json:"lat"`
+	Lon                 *float64       `json:"lon"`
+	Lat                 *float64       `json:"lat"`
+	HasGPS              bool           `json:"hasGps"`
+	LocationSource      string         `json:"locationSource"` // "manual_locked" | "gps_auto" | "unknown"
 	CoordSystem         string         `json:"coordSystem"`
 	ManualCoordOverride bool           `json:"manualCoordOverride"`
 	LocationUpdatedAt   *time.Time     `json:"locationUpdatedAt,omitempty"`
 	OnlineStatus        string         `json:"onlineStatus"` // "online" | "offline"
 	Online              bool           `json:"online"`
+	ActiveSessionID     string         `json:"activeSessionId,omitempty"`
 	AlarmActive         bool           `json:"alarmActive"`
 	AlarmCode           int            `json:"alarmCode"`
 	StatusBadge         string         `json:"statusBadge"` // "online" | "alarm" | "offline"
@@ -55,15 +61,16 @@ type TerminalSnapshot struct {
 	UDPStats            UDPStats       `json:"udpStats"`
 }
 
-// SummaryMetrics provides global HUD counters for the Web Portal & Offline GIS Big Screen.
+// SummaryMetrics provides global HUD counters for the Web Portal & Offline GIS Screen.
 type SummaryMetrics struct {
-	Total        int   `json:"total"`
-	Online       int   `json:"online"`
-	Offline      int   `json:"offline"`
-	Alarm        int   `json:"alarm"`
-	FramesPerSec int64 `json:"framesPerSec"`
-	WALBuffered  int   `json:"walBuffered"`
-	DBConnected  bool  `json:"dbConnected"`
+	Total           int   `json:"total"`
+	Online          int   `json:"online"`
+	Offline         int   `json:"offline"`
+	Alarm           int   `json:"alarm"`
+	UnknownLocation int   `json:"unknownLocation"`
+	FramesPerSec    int64 `json:"framesPerSec"`
+	WALBuffered     int   `json:"walBuffered"`
+	DBConnected     bool  `json:"dbConnected"`
 }
 
 // RealtimeEvent represents a WebSocket push payload on /ws/realtime.
@@ -82,15 +89,16 @@ type RealtimeEvent struct {
 }
 
 type subscriber struct {
-	id      uint64
-	account string
-	ch      chan RealtimeEvent
+	id               uint64
+	account          string
+	allowedSiteGroup string
+	ch               chan RealtimeEvent
 }
 
 // Hub maintains live states for 200+ terminals and drives the 1-second WebSocket snapshot broadcaster.
 type Hub struct {
 	mu             sync.RWMutex
-	terminals      map[string]*TerminalSnapshot // key: normalized DeviceAddr
+	terminals      map[string]*TerminalSnapshot // key: normalized DeviceAddr ("0101")
 	accountGroups  map[string]string            // account -> "ALL" | "SITE_GROUP_A" | "SITE_GROUP_B"
 	offlineTimeout time.Duration
 
@@ -127,7 +135,14 @@ func (h *Hub) SetStorageStatusProvider(fn func() (dbConnected bool, walBuffered 
 	h.mu.Unlock()
 }
 
-// SetAccountPermissions merges custom account -> allowed_site_group bindings from PostgreSQL.
+// PurgeAll clears all in-memory terminals (called before syncing authoritative rows from PostgreSQL so boot demo rows never leak!).
+func (h *Hub) PurgeAll() {
+	h.mu.Lock()
+	h.terminals = make(map[string]*TerminalSnapshot, 256)
+	h.mu.Unlock()
+}
+
+// SetAccountPermissions merges account -> allowed_site_group bindings from PostgreSQL.
 func (h *Hub) SetAccountPermissions(perms map[string]string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -138,11 +153,11 @@ func (h *Hub) SetAccountPermissions(perms map[string]string) {
 	}
 }
 
-// AllowedSiteGroup resolves the RBAC site-group boundary for an X-User-Account / ?account= identifier.
+// AllowedSiteGroup resolves the RBAC site-group boundary for an authenticated account.
 func (h *Hub) AllowedSiteGroup(account string) string {
 	norm := strings.ToLower(strings.TrimSpace(account))
-	if norm == "" || norm == "admin" {
-		return SiteGroupAll
+	if norm == "" {
+		return ""
 	}
 	h.mu.RLock()
 	grp, ok := h.accountGroups[norm]
@@ -150,27 +165,23 @@ func (h *Hub) AllowedSiteGroup(account string) string {
 	if ok {
 		return grp
 	}
-	if strings.Contains(norm, "site_a") {
-		return SiteGroupA
-	}
-	if strings.Contains(norm, "site_b") {
-		return SiteGroupB
-	}
-	return SiteGroupAll
+	return ""
 }
 
-// IsSiteGroupAllowed checks if targetSiteGroup is visible/editable under account.
-func (h *Hub) IsSiteGroupAllowed(account string, targetSiteGroup string) bool {
-	allowed := h.AllowedSiteGroup(account)
-	if allowed == SiteGroupAll {
+// IsSiteGroupAllowed checks if targetSiteGroup is accessible under allowedGroup.
+func IsSiteGroupAllowed(allowedGroup string, targetSiteGroup string) bool {
+	if strings.EqualFold(allowedGroup, SiteGroupAll) || allowedGroup == "*" {
 		return true
 	}
-	return strings.EqualFold(allowed, strings.TrimSpace(targetSiteGroup))
+	if allowedGroup == "" {
+		return false
+	}
+	return strings.EqualFold(allowedGroup, strings.TrimSpace(targetSiteGroup))
 }
 
 // UpsertTerminal seeds or updates terminal ledger metadata in the live snapshot hub.
 func (h *Hub) UpsertTerminal(t TerminalSnapshot) {
-	addr := strings.ToUpper(strings.TrimSpace(t.DeviceAddr))
+	addr := protocol.NormalizeDeviceAddr(t.DeviceAddr)
 	if addr == "" {
 		return
 	}
@@ -179,7 +190,14 @@ func (h *Hub) UpsertTerminal(t TerminalSnapshot) {
 		t.CoordSystem = "WGS84"
 	}
 	if t.ProtocolVersion == "" {
-		t.ProtocolVersion = "14+4N"
+		t.ProtocolVersion = protocol.Version14Plus4N
+	}
+	if t.TemplateID == "" {
+		if t.ProtocolVersion == protocol.Version10Plus4N {
+			t.TemplateID = protocol.DefaultTemplate10ID
+		} else {
+			t.TemplateID = protocol.DefaultTemplate14ID
+		}
 	}
 	if t.LatestMetrics == nil {
 		t.LatestMetrics = make(map[string]any)
@@ -188,7 +206,9 @@ func (h *Hub) UpsertTerminal(t TerminalSnapshot) {
 
 	h.mu.Lock()
 	if existing, ok := h.terminals[addr]; ok {
-		// Preserve live runtime telemetry/timestamps when ledger metadata is edited unless explicitly provided.
+		if t.ID == 0 && existing.ID > 0 {
+			t.ID = existing.ID
+		}
 		if t.LastSeenAt == nil && existing.LastSeenAt != nil {
 			t.LastSeenAt = existing.LastSeenAt
 			t.OnlineStatus = existing.OnlineStatus
@@ -196,13 +216,20 @@ func (h *Hub) UpsertTerminal(t TerminalSnapshot) {
 		if len(t.LatestMetrics) == 0 && len(existing.LatestMetrics) > 0 {
 			t.LatestMetrics = cloneMetrics(existing.LatestMetrics)
 		}
-		if !t.ManualCoordOverride && t.Lon == 0 && t.Lat == 0 {
-			t.Lon = existing.Lon
-			t.Lat = existing.Lat
+		if !t.ManualCoordOverride && (t.Lon == nil || t.Lat == nil) && existing.Lon != nil && existing.Lat != nil {
+			t.Lon = cloneFloatPtr(existing.Lon)
+			t.Lat = cloneFloatPtr(existing.Lat)
 			t.LocationUpdatedAt = existing.LocationUpdatedAt
 		}
-		t.Transport = existing.Transport
-		t.LastSeqID = existing.LastSeqID
+		if t.ActiveSessionID == "" {
+			t.ActiveSessionID = existing.ActiveSessionID
+		}
+		if t.Transport == "" {
+			t.Transport = existing.Transport
+		}
+		if t.LastSeqID == 0 {
+			t.LastSeqID = existing.LastSeqID
+		}
 		t.UDPStats = existing.UDPStats
 		recomputeDerivedStatus(&t)
 	}
@@ -211,22 +238,57 @@ func (h *Hub) UpsertTerminal(t TerminalSnapshot) {
 	h.mu.Unlock()
 }
 
+// BindTerminalDatabaseID updates the database ID of an auto-discovered terminal after PostgreSQL RETURNING id completes.
+func (h *Hub) BindTerminalDatabaseID(deviceAddr string, dbID int64, siteID int64, projectID int64, siteGroup string) {
+	addr := protocol.NormalizeDeviceAddr(deviceAddr)
+	h.mu.Lock()
+	if t, ok := h.terminals[addr]; ok {
+		if dbID > 0 {
+			t.ID = dbID
+		}
+		if siteID > 0 {
+			t.SiteID = siteID
+		}
+		if projectID > 0 {
+			t.ProjectID = projectID
+		}
+		if siteGroup != "" {
+			t.SiteGroup = siteGroup
+		}
+	}
+	h.mu.Unlock()
+}
+
+// ClearTerminalSession clears ActiveSessionID when a TCP connection drops (marking offline if disconnected).
+func (h *Hub) ClearTerminalSession(deviceAddr string, brokenSessionID string) {
+	addr := protocol.NormalizeDeviceAddr(deviceAddr)
+	h.mu.Lock()
+	if t, ok := h.terminals[addr]; ok && (brokenSessionID == "" || t.ActiveSessionID == brokenSessionID) {
+		t.ActiveSessionID = ""
+		t.Online = false
+		t.OnlineStatus = "offline"
+		recomputeDerivedStatus(t)
+	}
+	h.mu.Unlock()
+}
+
 // RemoveTerminal deletes a terminal from the live snapshot map when removed from ledger.
 func (h *Hub) RemoveTerminal(deviceAddr string) {
-	addr := strings.ToUpper(strings.TrimSpace(deviceAddr))
+	addr := protocol.NormalizeDeviceAddr(deviceAddr)
 	h.mu.Lock()
 	delete(h.terminals, addr)
 	h.mu.Unlock()
 }
 
 // ApplyTelemetryIngest updates a terminal's live snapshot upon receiving a valid uplink frame.
-// Auto-registers unknown terminals into SITE_GROUP_A default discovery pool so live bench/sim nodes appear immediately.
+// Never assigns a fake positive database ID (uses ID=0 until PG upsert returns real ID) and never assigns fake default coordinates!
 func (h *Hub) ApplyTelemetryIngest(
 	deviceAddr string,
 	protoVersion string,
 	templateID string,
 	seqID uint16,
 	transportName string,
+	sessionID string,
 	values map[string]float64,
 	hasGPS bool,
 	wgsLon float64,
@@ -235,7 +297,7 @@ func (h *Hub) ApplyTelemetryIngest(
 	receivedAt time.Time,
 ) TerminalSnapshot {
 	h.framesInWindow.Add(1)
-	addr := strings.ToUpper(strings.TrimSpace(deviceAddr))
+	addr := protocol.NormalizeDeviceAddr(deviceAddr)
 	if receivedAt.IsZero() {
 		receivedAt = time.Now().UTC()
 	}
@@ -245,15 +307,12 @@ func (h *Hub) ApplyTelemetryIngest(
 
 	t, exists := h.terminals[addr]
 	if !exists {
+		// ID is 0 (unknown to DB yet -> SQL NULL for terminal_id FK until PG upsert completes!).
+		// Lon and Lat remain nil (unknown location) unless frame genuinely carries GPS!
 		t = &TerminalSnapshot{
-			ID:              int64(len(h.terminals) + 1000),
+			ID:              0,
 			DeviceAddr:      addr,
 			Name:            "自动发现终端-" + addr,
-			ProjectID:       1,
-			ProjectName:     "浙北智慧水务一期",
-			SiteID:          1,
-			SiteCode:        "SITE-A01",
-			SiteName:        "太湖南岸1号加压泵站",
 			SiteGroup:       SiteGroupA,
 			ProtocolVersion: protoVersion,
 			TemplateID:      templateID,
@@ -263,17 +322,19 @@ func (h *Hub) ApplyTelemetryIngest(
 		h.terminals[addr] = t
 	}
 
-	// Do not overwrite newer telemetry with out-of-order older packet timestamp
 	if t.LastSeenAt == nil || !receivedAt.Before(*t.LastSeenAt) {
 		ts := receivedAt
 		t.LastSeenAt = &ts
 	}
 	t.OnlineStatus = "online"
 	t.Online = true
-	if protoVersion != "" {
+	if sessionID != "" {
+		t.ActiveSessionID = sessionID
+	}
+	if protoVersion != "" && t.ProtocolVersion == "" {
 		t.ProtocolVersion = protoVersion
 	}
-	if templateID != "" {
+	if templateID != "" && t.TemplateID == "" {
 		t.TemplateID = templateID
 	}
 	if transportName != "" {
@@ -289,6 +350,9 @@ func (h *Hub) ApplyTelemetryIngest(
 		t.LatestMetrics = make(map[string]any, len(values))
 	}
 	for k, v := range values {
+		if k == "lon" || k == "lat" {
+			continue
+		}
 		if k == "pump_running" {
 			t.LatestMetrics[k] = v >= 0.5
 		} else if k == "alarm_code" {
@@ -298,9 +362,11 @@ func (h *Hub) ApplyTelemetryIngest(
 			t.LatestMetrics[k] = v
 		}
 	}
-	if hasGPS && !t.ManualCoordOverride {
-		t.Lon = wgsLon
-		t.Lat = wgsLat
+	if hasGPS && !t.ManualCoordOverride && protocol.IsValidGPS(wgsLon, wgsLat) {
+		lonCopy := wgsLon
+		latCopy := wgsLat
+		t.Lon = &lonCopy
+		t.Lat = &latCopy
 		t.CoordSystem = "WGS84"
 		locTs := receivedAt
 		t.LocationUpdatedAt = &locTs
@@ -311,7 +377,7 @@ func (h *Hub) ApplyTelemetryIngest(
 
 // GetTerminal fetches a single terminal snapshot by deviceAddr.
 func (h *Hub) GetTerminal(deviceAddr string) (TerminalSnapshot, bool) {
-	addr := strings.ToUpper(strings.TrimSpace(deviceAddr))
+	addr := protocol.NormalizeDeviceAddr(deviceAddr)
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	if t, ok := h.terminals[addr]; ok {
@@ -320,31 +386,40 @@ func (h *Hub) GetTerminal(deviceAddr string) (TerminalSnapshot, bool) {
 	return TerminalSnapshot{}, false
 }
 
-// IsKnown10NTerminal checks whether deviceAddr is configured specifically for legacy 10+4N framing.
-func (h *Hub) IsKnown10NTerminal(deviceAddr string) bool {
-	addr := strings.ToUpper(strings.TrimSpace(deviceAddr))
+// LookupDeviceBinding returns the registered protocol binding for deviceAddr (#11).
+func (h *Hub) LookupDeviceBinding(deviceAddr string) protocol.DeviceBinding {
+	addr := protocol.NormalizeDeviceAddr(deviceAddr)
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	if t, ok := h.terminals[addr]; ok {
-		return t.ProtocolVersion == "10+4N"
+		return protocol.DeviceBinding{
+			Bound:           true,
+			ProtocolVersion: t.ProtocolVersion,
+			TemplateID:      t.TemplateID,
+		}
 	}
-	return false
+	return protocol.DeviceBinding{Bound: false}
 }
 
-// BuildAccountSnapshot returns the RBAC-filtered terminal list and summary counters for an account.
-func (h *Hub) BuildAccountSnapshot(account string) ([]TerminalSnapshot, SummaryMetrics, string) {
-	allowedGroup := h.AllowedSiteGroup(account)
+// BuildScopedSnapshot returns the RBAC-filtered terminal list and summary counters for allowedGroup.
+func (h *Hub) BuildScopedSnapshot(account string, allowedGroup string) ([]TerminalSnapshot, SummaryMetrics) {
+	if allowedGroup == "" {
+		allowedGroup = h.AllowedSiteGroup(account)
+	}
 
 	h.mu.RLock()
 	statusFn := h.statusFn
 	list := make([]TerminalSnapshot, 0, len(h.terminals))
-	var onlineCnt, offlineCnt, alarmCnt int
+	var onlineCnt, offlineCnt, alarmCnt, unknownLocCnt int
 	for _, t := range h.terminals {
-		if allowedGroup != SiteGroupAll && !strings.EqualFold(t.SiteGroup, allowedGroup) {
+		if !IsSiteGroupAllowed(allowedGroup, t.SiteGroup) {
 			continue
 		}
 		cp := cloneSnapshot(*t)
 		list = append(list, cp)
+		if !cp.HasGPS {
+			unknownLocCnt++
+		}
 		if cp.Online {
 			onlineCnt++
 			if cp.AlarmActive {
@@ -367,44 +442,47 @@ func (h *Hub) BuildAccountSnapshot(account string) ([]TerminalSnapshot, SummaryM
 	}
 
 	summary := SummaryMetrics{
-		Total:        len(list),
-		Online:       onlineCnt,
-		Offline:      offlineCnt,
-		Alarm:        alarmCnt,
-		FramesPerSec: h.lastFPS.Load(),
-		WALBuffered:  walBuf,
-		DBConnected:  dbConn,
+		Total:           len(list),
+		Online:          onlineCnt,
+		Offline:         offlineCnt,
+		Alarm:           alarmCnt,
+		UnknownLocation: unknownLocCnt,
+		FramesPerSec:    h.lastFPS.Load(),
+		WALBuffered:     walBuf,
+		DBConnected:     dbConn,
 	}
-	return list, summary, allowedGroup
+	return list, summary
 }
 
-// Subscribe registers a WebSocket listener scoped to account.
-func (h *Hub) Subscribe(account string) (uint64, <-chan RealtimeEvent, func()) {
-	if strings.TrimSpace(account) == "" {
-		account = "admin"
-	}
+// Subscribe registers an authenticated WebSocket listener scoped strictly to (account, allowedSiteGroup).
+func (h *Hub) Subscribe(account string, allowedSiteGroup string) (uint64, <-chan RealtimeEvent, func()) {
 	ch := make(chan RealtimeEvent, 32)
 	h.subMu.Lock()
 	h.nextSubID++
 	id := h.nextSubID
 	h.subscribers[id] = &subscriber{
-		id:      id,
-		account: strings.ToLower(strings.TrimSpace(account)),
-		ch:      ch,
+		id:               id,
+		account:          strings.ToLower(strings.TrimSpace(account)),
+		allowedSiteGroup: allowedSiteGroup,
+		ch:               ch,
 	}
 	h.subMu.Unlock()
 
-	// Push immediate initial snapshot so UI paints in 0ms without waiting for next 1s tick
-	terms, sum, grp := h.BuildAccountSnapshot(account)
-	ch <- RealtimeEvent{
+	// Non-blocking immediate initial push (#32)
+	terms, sum := h.BuildScopedSnapshot(account, allowedSiteGroup)
+	initEvt := RealtimeEvent{
 		Type:             "snapshot_tick",
 		Event:            "snapshot_tick",
 		Timestamp:        time.Now().UTC(),
 		Account:          account,
-		AllowedSiteGroup: grp,
+		AllowedSiteGroup: allowedSiteGroup,
 		WALPendingCount:  sum.WALBuffered,
 		Summary:          &sum,
 		Terminals:        terms,
+	}
+	select {
+	case ch <- initEvt:
+	default:
 	}
 
 	unsub := func() {
@@ -418,19 +496,6 @@ func (h *Hub) Subscribe(account string) (uint64, <-chan RealtimeEvent, func()) {
 	return id, ch, unsub
 }
 
-// UpdateSubscriberAccount dynamically changes the account filter for an open WebSocket subscriber.
-func (h *Hub) UpdateSubscriberAccount(subID uint64, newAccount string) {
-	if strings.TrimSpace(newAccount) == "" {
-		return
-	}
-	h.subMu.Lock()
-	sub, ok := h.subscribers[subID]
-	if ok {
-		sub.account = strings.ToLower(strings.TrimSpace(newAccount))
-	}
-	h.subMu.Unlock()
-}
-
 // SubscriberCount returns the number of currently connected WebSocket clients.
 func (h *Hub) SubscriberCount() int {
 	h.subMu.RLock()
@@ -438,7 +503,7 @@ func (h *Hub) SubscriberCount() int {
 	return len(h.subscribers)
 }
 
-// BroadcastReceipt pushes a command_receipt event immediately to subscribers permitted to view deviceAddr.
+// BroadcastReceipt pushes a command_receipt event immediately ONLY to subscribers authorized for deviceAddr's siteGroup.
 func (h *Hub) BroadcastReceipt(deviceAddr string, receiptPayload any) {
 	siteGrp := h.terminalSiteGroup(deviceAddr)
 	now := time.Now().UTC()
@@ -446,7 +511,7 @@ func (h *Hub) BroadcastReceipt(deviceAddr string, receiptPayload any) {
 	h.subMu.RLock()
 	defer h.subMu.RUnlock()
 	for _, sub := range h.subscribers {
-		if siteGrp != "" && !h.IsSiteGroupAllowed(sub.account, siteGrp) {
+		if siteGrp != "" && !IsSiteGroupAllowed(sub.allowedSiteGroup, siteGrp) {
 			continue
 		}
 		evt := RealtimeEvent{
@@ -464,12 +529,21 @@ func (h *Hub) BroadcastReceipt(deviceAddr string, receiptPayload any) {
 	}
 }
 
-// BroadcastAnomaly pushes a frame_anomaly event immediately to connected WebSocket clients.
-func (h *Hub) BroadcastAnomaly(anomalyPayload any) {
+// BroadcastAnomaly pushes a frame_anomaly event ONLY to global admin subscribers (or site-scoped if sourceAddr matches a terminal).
+func (h *Hub) BroadcastAnomaly(anomalyPayload protocol.FrameAnomalyLog) {
+	siteGrp := h.terminalSiteGroup(anomalyPayload.SourceAddr)
 	now := time.Now().UTC()
+
 	h.subMu.RLock()
 	defer h.subMu.RUnlock()
 	for _, sub := range h.subscribers {
+		if siteGrp != "" {
+			if !IsSiteGroupAllowed(sub.allowedSiteGroup, siteGrp) {
+				continue
+			}
+		} else if !strings.EqualFold(sub.allowedSiteGroup, SiteGroupAll) {
+			continue
+		}
 		evt := RealtimeEvent{
 			Type:      "frame_anomaly",
 			Event:     "frame_anomaly",
@@ -506,10 +580,11 @@ func (h *Hub) sweepOffline(now time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, t := range h.terminals {
-		if t.Online && t.LastSeenAt != nil && now.Sub(*t.LastSeenAt) > h.offlineTimeout {
-			// Transition to offline while preserving exact LastSeenAt acquisition timestamp!
+		if t.Online && (t.LastSeenAt == nil || now.Sub(*t.LastSeenAt) > h.offlineTimeout) {
+			// Transition to offline while strictly preserving exact LastSeenAt acquisition timestamp!
 			t.Online = false
 			t.OnlineStatus = "offline"
+			t.ActiveSessionID = ""
 			recomputeDerivedStatus(t)
 		}
 	}
@@ -521,27 +596,26 @@ func (h *Hub) broadcastSnapshotTick(now time.Time) {
 		h.subMu.RUnlock()
 		return
 	}
-	accountsNeeded := make(map[string]struct{}, 3)
+	groupsNeeded := make(map[string]struct{}, 3)
 	for _, sub := range h.subscribers {
-		accountsNeeded[sub.account] = struct{}{}
+		groupsNeeded[sub.allowedSiteGroup] = struct{}{}
 	}
 	h.subMu.RUnlock()
 
 	type cachedPayload struct {
 		terms []TerminalSnapshot
 		sum   SummaryMetrics
-		grp   string
 	}
-	cache := make(map[string]cachedPayload, len(accountsNeeded))
-	for acct := range accountsNeeded {
-		terms, sum, grp := h.BuildAccountSnapshot(acct)
-		cache[acct] = cachedPayload{terms: terms, sum: sum, grp: grp}
+	cache := make(map[string]cachedPayload, len(groupsNeeded))
+	for grp := range groupsNeeded {
+		terms, sum := h.BuildScopedSnapshot("", grp)
+		cache[grp] = cachedPayload{terms: terms, sum: sum}
 	}
 
 	h.subMu.RLock()
 	defer h.subMu.RUnlock()
 	for _, sub := range h.subscribers {
-		cp, ok := cache[sub.account]
+		cp, ok := cache[sub.allowedSiteGroup]
 		if !ok {
 			continue
 		}
@@ -551,7 +625,7 @@ func (h *Hub) broadcastSnapshotTick(now time.Time) {
 			Event:            "snapshot_tick",
 			Timestamp:        now,
 			Account:          sub.account,
-			AllowedSiteGroup: cp.grp,
+			AllowedSiteGroup: sub.allowedSiteGroup,
 			WALPendingCount:  sumCopy.WALBuffered,
 			Summary:          &sumCopy,
 			Terminals:        cp.terms,
@@ -559,13 +633,12 @@ func (h *Hub) broadcastSnapshotTick(now time.Time) {
 		select {
 		case sub.ch <- evt:
 		default:
-			// Drop slow client tick rather than blocking real-time 1s broadcast loop
 		}
 	}
 }
 
 func (h *Hub) terminalSiteGroup(deviceAddr string) string {
-	addr := strings.ToUpper(strings.TrimSpace(deviceAddr))
+	addr := protocol.NormalizeDeviceAddr(deviceAddr)
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	if t, ok := h.terminals[addr]; ok {
@@ -598,10 +671,26 @@ func recomputeDerivedStatus(t *TerminalSnapshot) {
 			t.StatusBadge = "online"
 		}
 	}
+
+	if t.Lon != nil && t.Lat != nil && protocol.IsValidGPS(*t.Lon, *t.Lat) {
+		t.HasGPS = true
+		if t.ManualCoordOverride {
+			t.LocationSource = "manual_locked"
+		} else {
+			t.LocationSource = "gps_auto"
+		}
+	} else {
+		t.Lon = nil
+		t.Lat = nil
+		t.HasGPS = false
+		t.LocationSource = "unknown"
+	}
 }
 
 func cloneSnapshot(t TerminalSnapshot) TerminalSnapshot {
 	cp := t
+	cp.Lon = cloneFloatPtr(t.Lon)
+	cp.Lat = cloneFloatPtr(t.Lat)
 	if t.LastSeenAt != nil {
 		ts := *t.LastSeenAt
 		cp.LastSeenAt = &ts
@@ -612,6 +701,14 @@ func cloneSnapshot(t TerminalSnapshot) TerminalSnapshot {
 	}
 	cp.LatestMetrics = cloneMetrics(t.LatestMetrics)
 	return cp
+}
+
+func cloneFloatPtr(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 func cloneMetrics(m map[string]any) map[string]any {

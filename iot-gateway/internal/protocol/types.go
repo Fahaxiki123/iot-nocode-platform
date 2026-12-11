@@ -26,17 +26,29 @@ const (
 	CoordGCJ02 = "GCJ02"
 	CoordBD09  = "BD09"
 
-	AnomalyBadLength       = "bad_length"
-	AnomalyCRCMismatch     = "crc_mismatch"
-	AnomalyTailMismatch    = "tail_mismatch"
-	AnomalyUnknownCmd10N   = "unknown_cmd_10n"
-	AnomalyStaleSeqReceipt = "stale_seq_receipt"
-	AnomalyCIDRRejected    = "cidr_rejected"
-	AnomalyAuthRejected    = "auth_rejected"
+	SpecStatusPendingBoardLock = "pending_board_lock"
+	SpecStatusLabelPending     = "待与真机板端最终锁定"
+
+	CapabilityPumpSwitch  = "pump_switch"
+	CapabilitySetPressure = "set_pressure"
+
+	AnomalyBadLength              = "bad_length"
+	AnomalyCRCMismatch            = "crc_mismatch"
+	AnomalyTailMismatch           = "tail_mismatch"
+	AnomalyUnknownCmd             = "unknown_cmd"
+	AnomalyInvalidFloat           = "invalid_float_nan_inf"
+	AnomalyIncompleteFrameTimeout = "incomplete_frame_timeout"
+	AnomalyUDPOversize            = "udp_oversize"
+	AnomalyUDPTruncated           = "udp_truncated"
+	AnomalyStaleSeqReceipt        = "stale_seq_receipt"
+	AnomalyCIDRRejected           = "cidr_rejected"
+	AnomalyAuthRejected           = "auth_rejected"
 
 	MinFrame14Len = 14
 	MaxFrame14Len = 512
 	MaxSlotCount  = 124
+
+	DefaultFrameAssemblyTimeout = 500 * time.Millisecond
 )
 
 // SlotDef defines one 4-byte slot inside the N*4B payload of a 10+4N or 14+4N frame.
@@ -47,20 +59,23 @@ type SlotDef struct {
 	DataType    string  `json:"dataType"`              // int32 | uint32 | float32
 	Scale       float64 `json:"scale"`                 // default 1.0 if 0
 	Offset      float64 `json:"offset"`                // value = raw * scale + offset
-	Unit        string  `json:"unit"`                  // e.g. °C, MPa, m3/h, V
+	Unit        string  `json:"unit"`                  // e.g. °C, MPa, m³/h, V
+	Tolerance   float64 `json:"tolerance,omitempty"`   // e.g. 0.02 MPa readback tolerance
 	GpsRole     string  `json:"gpsRole,omitempty"`     // "" | "lon" | "lat"
 	GpsFormat   string  `json:"gpsFormat,omitempty"`   // "" | "float_deg" | "ddmm"
 	CoordSystem string  `json:"coordSystem,omitempty"` // WGS84 | GCJ02 | BD09
 }
 
-// CommandDef defines a command code (2B) and its expected N*4B slot layout.
+// CommandDef defines a command code (2B), capabilities, paired receipt command, and exact N*4B slot layout.
 type CommandDef struct {
-	CmdHex        string    `json:"cmdHex"`        // e.g. "0x0101"
-	Name          string    `json:"name"`          // human-readable description
-	Direction     string    `json:"direction"`     // "uplink" | "downlink" | "receipt"
-	ExpectedSlots int       `json:"expectedSlots"` // required for 10+4N framing; 0..124
-	IsReceipt     bool      `json:"isReceipt"`
-	IsControl     bool      `json:"isControl"`
+	CmdHex        string    `json:"cmdHex"`                  // e.g. "0x0001", "0x0101", "0x8101"
+	Name          string    `json:"name"`                    // human-readable description
+	Direction     string    `json:"direction"`               // "uplink" | "downlink" | "receipt"
+	ExpectedSlots int       `json:"expectedSlots"`           // exact N slots (0..124)
+	IsReceipt     bool      `json:"isReceipt"`               // true for ACK/receipt frames (e.g. 0x8101)
+	IsControl     bool      `json:"isControl"`               // true for downlink control frames
+	PairedCmdHex  string    `json:"pairedCmdHex,omitempty"`  // e.g. "0x8101" on 0x0101, "0x0101" on 0x8101
+	Capabilities  []string  `json:"capabilities,omitempty"`  // e.g. ["pump_switch", "set_pressure"]
 	Slots         []SlotDef `json:"slots"`
 }
 
@@ -76,18 +91,30 @@ func (c *CommandDef) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// HasCapability checks whether cmd declares capName (e.g. "pump_switch" or "set_pressure").
+func (c CommandDef) HasCapability(capName string) bool {
+	for _, item := range c.Capabilities {
+		if item == capName {
+			return true
+		}
+	}
+	return false
+}
+
 // ProtocolTemplate represents a web-configurable binary framing template.
 type ProtocolTemplate struct {
-	ID           string       `json:"id"`
-	Name         string       `json:"name"`
-	VersionType  string       `json:"versionType"`  // "10+4N" | "14+4N"
-	HeaderHex    string       `json:"headerHex"`    // default "AA55"
-	TailHex      string       `json:"tailHex"`      // default "55AA"
-	Endianness   string       `json:"endianness"`   // "little" | "big"
-	ChecksumAlgo string       `json:"checksumAlgo"` // CRC16-MODBUS | CRC16-CCITT | SUM16 | XOR16
-	Commands     []CommandDef `json:"commands"`
-	IsActive     bool         `json:"isActive"`
-	UpdatedAt    time.Time    `json:"updatedAt"`
+	ID              string       `json:"id"`
+	Name            string       `json:"name"`
+	VersionType     string       `json:"versionType"`     // "10+4N" | "14+4N"
+	HeaderHex       string       `json:"headerHex"`       // default "AA55"
+	TailHex         string       `json:"tailHex"`         // default "55AA"
+	Endianness      string       `json:"endianness"`      // "little" | "big"
+	ChecksumAlgo    string       `json:"checksumAlgo"`    // CRC16-MODBUS | CRC16-CCITT | SUM16 | XOR16
+	SpecStatus      string       `json:"specStatus"`      // "pending_board_lock" | "board_locked"
+	SpecStatusLabel string       `json:"specStatusLabel"` // "待与真机板端最终锁定"
+	Commands        []CommandDef `json:"commands"`
+	IsActive        bool         `json:"isActive"`
+	UpdatedAt       time.Time    `json:"updatedAt"`
 }
 
 // DecodedField captures a single decoded 4-byte slot.
@@ -131,6 +158,7 @@ type DecodedFrame struct {
 	CmdName      string             `json:"cmdName"`
 	Direction    string             `json:"direction"`
 	IsReceipt    bool               `json:"isReceipt"`
+	PairedCmdHex string             `json:"pairedCmdHex,omitempty"`
 	SeqID        uint16             `json:"seqId"`
 	ChecksumAlgo string             `json:"checksumAlgo"`
 	ChecksumHex  string             `json:"checksumHex"`
@@ -155,6 +183,8 @@ type PreviewResult struct {
 	Valid               bool               `json:"valid"`
 	VersionType         string             `json:"versionType"`
 	TemplateID          string             `json:"templateId"`
+	SpecStatus          string             `json:"specStatus"`
+	SpecStatusLabel     string             `json:"specStatusLabel"`
 	RawHex              string             `json:"rawHex"`
 	ByteLength          int                `json:"byteLength"`
 	FrameLen            int                `json:"frameLen"`
@@ -179,13 +209,14 @@ type PreviewResult struct {
 	Message             string             `json:"message,omitempty"`
 }
 
-// FrameAnomalyLog records rejected/resynchronized malformed packets.
+// FrameAnomalyLog records rejected/resynchronized malformed packets with deterministic RecordUID for WAL idempotency.
 type FrameAnomalyLog struct {
 	ID         int64     `json:"id"`
+	RecordUID  string    `json:"recordUid"`
 	OccurredAt time.Time `json:"occurredAt"`
 	SourceAddr string    `json:"sourceAddr"`
-	Transport  string    `json:"transport"` // tcp | udp | api
-	Reason     string    `json:"reason"`    // bad_length | crc_mismatch | tail_mismatch | ...
+	Transport  string    `json:"transport"` // tcp | udp
+	Reason     string    `json:"reason"`    // bad_length | crc_mismatch | tail_mismatch | incomplete_frame_timeout | ...
 	RawHex     string    `json:"rawHex"`
 	Detail     string    `json:"detail,omitempty"`
 }
@@ -199,3 +230,13 @@ type PresetSample struct {
 	RawHex      string `json:"rawHex"`
 	Description string `json:"description"`
 }
+
+// DeviceBinding describes which protocol version and template ID a deviceAddr is registered to in terminals ledger.
+type DeviceBinding struct {
+	Bound           bool
+	ProtocolVersion string
+	TemplateID      string
+}
+
+// DeviceBindingLookup resolves a terminal's bound protocol version and template ID by canonical deviceAddr (e.g. "0101").
+type DeviceBindingLookup func(deviceAddr string) DeviceBinding

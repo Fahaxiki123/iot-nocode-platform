@@ -1,6 +1,14 @@
 <template>
-  <div class="workbench-layout">
-    <!-- Clean Left Sidebar Navigation (Plain Chinese Only) -->
+  <!-- Boot Session Verification Loading State -->
+  <div v-if="store.authChecking" class="boot-checking-screen">
+    <div class="boot-card">正在验证登录会话...</div>
+  </div>
+
+  <!-- Unauthenticated -> Clean Light-Theme Enterprise Login View -->
+  <LoginView v-else-if="!isAuthenticated" />
+
+  <!-- Authenticated -> Light-Theme Enterprise Workbench -->
+  <div v-else class="workbench-layout">
     <aside class="workbench-sidebar" aria-label="主导航菜单">
       <div class="sidebar-brand">
         <div class="brand-mark" aria-hidden="true">
@@ -45,11 +53,9 @@
       </nav>
     </aside>
 
-    <!-- Main Content Column -->
     <div class="workbench-content-col">
       <TopHeader />
 
-      <!-- Mobile Horizontal Nav Bar (visible <= 768px) -->
       <nav class="mobile-nav-strip" aria-label="移动端导航">
         <button
           v-for="item in allNavItems"
@@ -71,31 +77,32 @@
         <ProtocolStudio v-else />
       </main>
     </div>
+  </div>
 
-    <!-- Global Toast Stack -->
-    <div v-if="store.toasts.length" class="toast-stack" role="status" aria-live="polite">
-      <div
-        v-for="t in store.toasts"
-        :key="t.id"
-        class="toast-item"
-        :class="t.type"
-      >
-        <span>{{ t.type === 'error' ? '⚠' : t.type === 'success' ? '✓' : 'ℹ' }}</span>
-        <span>{{ t.message }}</span>
-      </div>
+  <!-- Global Toast Stack (visible on both Login & Workbench) -->
+  <div v-if="store.toasts.length" class="toast-stack" role="status" aria-live="polite">
+    <div
+      v-for="t in store.toasts"
+      :key="t.id"
+      class="toast-item"
+      :class="t.type"
+    >
+      <span>{{ t.type === 'error' ? '⚠' : t.type === 'success' ? '✓' : 'ℹ' }}</span>
+      <span>{{ t.message }}</span>
     </div>
   </div>
 </template>
 
 <script setup>
 import { onMounted } from 'vue';
+import LoginView from './components/LoginView.vue';
 import TopHeader from './components/TopHeader.vue';
 import GridBuilder from './components/GridBuilder.vue';
 import FreeCanvasScada from './components/FreeCanvasScada.vue';
 import OfflineGisScreen from './components/OfflineGisScreen.vue';
 import NoCodeDatabase from './components/NoCodeDatabase.vue';
 import ProtocolStudio from './components/ProtocolStudio.vue';
-import { store, startPortalLifecycle } from './store/platformStore.js';
+import { store, isAuthenticated, startPortalLifecycle } from './store/platformStore.js';
 
 const primaryNavItems = [
   {
@@ -123,11 +130,7 @@ const primaryNavItems = [
 const settingsIcon =
   '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10" cy="10" r="2.6"/><path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4" stroke-linecap="round"/></svg>';
 
-const allNavItems = [
-  ...primaryNavItems,
-  { key: 'protocol', label: '系统接入设置' }
-];
-
+const allNavItems = [...primaryNavItems, { key: 'protocol', label: '系统接入设置' }];
 const validTabs = ['grid', 'canvas', 'gis', 'nocode', 'protocol'];
 
 function selectNav(key) {
@@ -143,7 +146,7 @@ onMounted(() => {
     if (validTabs.includes(hash)) {
       store.activeTab = hash;
     } else {
-      store.activeTab = 'grid'; // Default landing page: 运行总览
+      store.activeTab = 'grid';
     }
   }
   startPortalLifecycle();
@@ -151,13 +154,31 @@ onMounted(() => {
 </script>
 
 <style scoped>
+.boot-checking-screen {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-app);
+}
+
+.boot-card {
+  padding: 18px 28px;
+  border-radius: var(--radius-md);
+  background: #ffffff;
+  border: 1px solid var(--border-light);
+  box-shadow: var(--shadow-card);
+  color: var(--text-secondary);
+  font-size: 14px;
+  font-weight: 500;
+}
+
 .workbench-layout {
   min-height: 100vh;
   display: flex;
   background: var(--bg-app);
 }
 
-/* Left Sidebar */
 .workbench-sidebar {
   width: 228px;
   flex-shrink: 0;
@@ -257,7 +278,6 @@ onMounted(() => {
   flex-shrink: 0;
 }
 
-/* Main Content Area */
 .workbench-content-col {
   flex: 1;
   min-width: 0;

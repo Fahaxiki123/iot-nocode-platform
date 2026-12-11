@@ -1,6 +1,6 @@
 <template>
   <div class="access-settings-page">
-    <!-- Top 3 Horizontal Sub-Tabs (Zero collision between field config and hex tester) -->
+    <!-- Top Horizontal Sub-Tabs (4th tab 账号与权限 visible only to global admin) -->
     <div class="subnav-row">
       <div class="subtab-bar" role="tablist">
         <button
@@ -27,6 +27,15 @@
         >
           控制回执与异常日志
         </button>
+        <button
+          v-if="isAdminUser"
+          type="button"
+          class="subtab-btn"
+          :class="{ active: activeSubTab === 'users' }"
+          @click="openUsersSubTab"
+        >
+          账号与权限
+        </button>
       </div>
     </div>
 
@@ -34,7 +43,10 @@
     <section v-if="activeSubTab === 'config'" class="card">
       <div class="card-header">
         <div>
-          <h2 class="card-title">设备上报与控制数据项定义</h2>
+          <h2 class="card-title">
+            <span>设备上报与控制数据项定义</span>
+            <span class="badge badge-warn">待与真机板端最终锁定</span>
+          </h2>
           <div class="card-subtitle">配置现场设备按顺序上报的各项监测数值、单位与经纬度坐标字段</div>
         </div>
 
@@ -49,11 +61,27 @@
               {{ friendlyTemplateTitle(p) }}
             </option>
           </select>
-          <button type="button" class="btn btn-sm" @click="createNewTemplate">+ 新建协议模板</button>
-          <button type="button" class="btn btn-primary" :disabled="savingTpl" @click="saveTemplate">
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="!canEditNocodeConfig"
+            @click="createNewTemplate"
+          >
+            + 新建协议模板
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="savingTpl || !canEditNocodeConfig"
+            @click="saveTemplate"
+          >
             {{ savingTpl ? '保存中...' : '保存配置' }}
           </button>
         </div>
+      </div>
+
+      <div v-if="!canEditNocodeConfig" class="readonly-hint-banner">
+        当前登录账号仅具查看与在线测试权限；如需修改协议模板结构，请使用管理员账号登录。
       </div>
 
       <!-- Command Type Selector Bar -->
@@ -70,35 +98,58 @@
             <span>{{ cmd.name }}</span>
             <span class="cmd-count">{{ cmd.slots?.length || 0 }} 项</span>
           </button>
-          <button type="button" class="btn btn-sm" @click="addCommand">+ 新增指令类型</button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="!canEditNocodeConfig"
+            @click="addCommand"
+          >
+            + 新增指令类型
+          </button>
         </div>
       </div>
 
-      <!-- Active Command Fields & Spacious Data-Slot Table -->
+      <!-- Active Command Fields & Balanced 8-Column Data-Slot Table -->
       <div v-if="activeCommand" class="cmd-editor-panel">
         <div class="cmd-basic-row">
-          <div class="form-field" style="min-width: 240px; flex: 1">
+          <div class="form-field" style="min-width: 220px; flex: 1">
             <label>指令业务名称</label>
-            <input class="input" v-model="activeCommand.name" placeholder="例如：周期数据上报" />
+            <input
+              class="input"
+              v-model="activeCommand.name"
+              :disabled="!canEditNocodeConfig"
+              placeholder="例如：周期数据上报"
+            />
           </div>
-          <div class="form-field" style="min-width: 180px">
+          <div class="form-field" style="min-width: 175px">
             <label>通讯方向</label>
-            <select class="select" v-model="activeCommand.direction">
+            <select class="select" v-model="activeCommand.direction" :disabled="!canEditNocodeConfig">
               <option value="uplink">设备主动上报</option>
               <option value="downlink">平台远程控制下发</option>
               <option value="receipt">设备执行结果回执</option>
             </select>
           </div>
-          <div class="form-field" style="width: 140px">
+          <div class="form-field" style="width: 130px">
             <label>指令编号 (Hex)</label>
-            <input class="input code-text" v-model="activeCommand.cmdHex" maxlength="4" />
+            <input
+              class="input code-text"
+              v-model="activeCommand.cmdHex"
+              :disabled="!canEditNocodeConfig"
+              maxlength="4"
+            />
           </div>
           <div class="add-slot-btn-wrap">
-            <button type="button" class="btn btn-success" @click="addSlot">+ 添加数据项</button>
+            <button
+              type="button"
+              class="btn btn-success"
+              :disabled="!canEditNocodeConfig"
+              @click="addSlot"
+            >
+              + 添加数据项
+            </button>
           </div>
         </div>
 
-        <!-- Wide, Zero-Truncation Data-Slot Table (Fits 100% inside 1440x900 without horizontal clipping) -->
         <div class="table-wrap slots-table-wrap">
           <table class="data-table slots-data-table">
             <thead>
@@ -117,27 +168,48 @@
               <tr v-for="(slot, sIdx) in activeCommand.slots" :key="sIdx">
                 <td class="num-tabular text-muted" style="white-space: nowrap">第 {{ sIdx + 1 }} 项</td>
                 <td>
-                  <input class="input slot-name-input" v-model="slot.label" placeholder="如：出水压力" />
+                  <input
+                    class="input slot-name-input"
+                    v-model="slot.label"
+                    :disabled="!canEditNocodeConfig"
+                    placeholder="如：出水压力"
+                  />
                 </td>
                 <td>
-                  <input class="input code-text field-key-input" v-model="slot.fieldKey" placeholder="如：pressure" />
+                  <input
+                    class="input code-text field-key-input"
+                    v-model="slot.fieldKey"
+                    :disabled="!canEditNocodeConfig"
+                    placeholder="如：pressure"
+                  />
                 </td>
                 <td>
-                  <select class="select wide-type-select" v-model="slot.dataType">
+                  <select class="select wide-type-select" v-model="slot.dataType" :disabled="!canEditNocodeConfig">
                     <option value="float32">小数 (Float)</option>
                     <option value="uint32">整数 (Uint)</option>
                     <option value="int32">有符号整数 (Int)</option>
                   </select>
                 </td>
                 <td>
-                  <input class="input num-tabular slot-scale-input" type="number" step="0.01" v-model.number="slot.scale" />
+                  <input
+                    class="input num-tabular slot-scale-input"
+                    type="number"
+                    step="0.01"
+                    v-model.number="slot.scale"
+                    :disabled="!canEditNocodeConfig"
+                  />
                 </td>
                 <td>
-                  <input class="input slot-unit-input" v-model="slot.unit" placeholder="如 MPa" />
+                  <input
+                    class="input slot-unit-input"
+                    v-model="slot.unit"
+                    :disabled="!canEditNocodeConfig"
+                    placeholder="如 MPa"
+                  />
                 </td>
                 <td>
                   <div class="gps-settings-cell">
-                    <select class="select gps-role-select" v-model="slot.gpsRole">
+                    <select class="select gps-role-select" v-model="slot.gpsRole" :disabled="!canEditNocodeConfig">
                       <option value="none">普通监测数值</option>
                       <option value="lon">设备经度坐标</option>
                       <option value="lat">设备纬度坐标</option>
@@ -146,6 +218,7 @@
                       v-if="slot.gpsRole && slot.gpsRole !== 'none'"
                       class="select gps-sub-select"
                       v-model="slot.gpsFormat"
+                      :disabled="!canEditNocodeConfig"
                     >
                       <option value="float_deg">十进制度数</option>
                       <option value="ddmm">度分格式 (DDMM)</option>
@@ -154,19 +227,27 @@
                       v-if="slot.gpsRole && slot.gpsRole !== 'none'"
                       class="select gps-sub-select"
                       v-model="slot.coordSystem"
+                      :disabled="!canEditNocodeConfig"
                     >
-                      <option value="WGS84">标准地图坐标</option>
+                      <option value="WGS84">标准 WGS-84</option>
                       <option value="GCJ02">国测局坐标转换</option>
                       <option value="BD09">百度坐标转换</option>
                     </select>
                   </div>
                 </td>
                 <td style="text-align: right; white-space: nowrap">
-                  <button type="button" class="btn btn-xs btn-danger" @click="removeSlot(sIdx)">删除</button>
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-danger"
+                    :disabled="!canEditNocodeConfig"
+                    @click="removeSlot(sIdx)"
+                  >
+                    删除
+                  </button>
                 </td>
               </tr>
               <tr v-if="!activeCommand.slots?.length">
-                <td colspan="8" class="empty-msg">当前指令尚未添加数据项，请点击右上角「+ 添加数据项」</td>
+                <td colspan="8" class="empty-msg">当前指令尚未添加数据项</td>
               </tr>
             </tbody>
           </table>
@@ -175,37 +256,37 @@
 
       <!-- Folded Low-Level Framing Parameters Accordion -->
       <details class="advanced-accordion">
-        <summary>高级通讯帧参数（帧头、帧尾、校验算法与字节顺序 — 技术人员可展开调整）</summary>
+        <summary>高级通讯帧参数（帧头、帧尾、校验算法与字节顺序 — 技术人员可展开查看）</summary>
         <div class="accordion-body form-grid">
           <div class="form-field">
             <label>协议模板显示名称</label>
-            <input class="input" v-model="editingTpl.name" />
+            <input class="input" v-model="editingTpl.name" :disabled="!canEditNocodeConfig" />
           </div>
           <div class="form-field">
             <label>协议结构版本</label>
-            <select class="select" v-model="editingTpl.versionType">
-              <option value="14+4N">新版标准协议（带帧长与回执序号）</option>
-              <option value="10+4N">老设备兼容协议（按固定项数识别）</option>
+            <select class="select" v-model="editingTpl.versionType" :disabled="!canEditNocodeConfig">
+              <option value="14+4N">新版标准协议 14+4N（带帧长与回执序号）</option>
+              <option value="10+4N">老设备兼容协议 10+4N（按固定项数识别）</option>
             </select>
           </div>
           <div class="form-field">
             <label>起始帧头标识 (Hex)</label>
-            <input class="input code-text" v-model="editingTpl.headerHex" maxlength="4" />
+            <input class="input code-text" v-model="editingTpl.headerHex" :disabled="!canEditNocodeConfig" maxlength="4" />
           </div>
           <div class="form-field">
             <label>结束帧尾标识 (Hex)</label>
-            <input class="input code-text" v-model="editingTpl.tailHex" maxlength="4" />
+            <input class="input code-text" v-model="editingTpl.tailHex" :disabled="!canEditNocodeConfig" maxlength="4" />
           </div>
           <div class="form-field">
             <label>多字节排列顺序</label>
-            <select class="select" v-model="editingTpl.endianness">
+            <select class="select" v-model="editingTpl.endianness" :disabled="!canEditNocodeConfig">
               <option value="little">小端字节序（低位在前 · 推荐）</option>
               <option value="big">大端字节序（高位在前）</option>
             </select>
           </div>
           <div class="form-field">
             <label>数据完整性校验算法</label>
-            <select class="select" v-model="editingTpl.checksumAlgo">
+            <select class="select" v-model="editingTpl.checksumAlgo" :disabled="!canEditNocodeConfig">
               <option value="CRC16-MODBUS">CRC16 工业标准校验 (Modbus)</option>
               <option value="CRC16-CCITT">CRC16 通讯校验 (CCITT)</option>
               <option value="SUM16">16位累加和校验 (SUM16)</option>
@@ -222,7 +303,7 @@
         <div class="card-header">
           <div>
             <h2 class="card-title">设备报文在线解析与校验测试</h2>
-            <div class="card-subtitle">粘贴现场设备抓包数据，或点击下方示例一键验证数值与位置解析是否正确</div>
+            <div class="card-subtitle">粘贴现场设备抓包数据，或点击下方示例调用服务端真实解析引擎校验数值与经纬度</div>
           </div>
           <button type="button" class="btn btn-primary" :disabled="previewLoading" @click="runHexPreview">
             {{ previewLoading ? '正在解析...' : '开始解析验证' }}
@@ -239,7 +320,7 @@
             :class="{ 'btn-primary': activePresetKey === preset.key }"
             @click="applyPreset(preset)"
           >
-            {{ friendlyPresetLabel(preset) }}
+            {{ preset.label }}
           </button>
         </div>
 
@@ -252,11 +333,14 @@
             placeholder="粘贴十六进制字节串，例如 AA 55 ..."
           ></textarea>
         </div>
+
+        <div v-if="previewError" class="result-status-banner is-fail" style="margin-top: 14px; margin-bottom: 0">
+          解析请求失败：{{ previewError }}
+        </div>
       </div>
 
       <!-- Human-Readable Decoded Result Card -->
       <div v-if="previewResult" class="card">
-        <!-- Clear Plain-Chinese Result Banner FIRST -->
         <div
           class="result-status-banner"
           :class="
@@ -272,7 +356,7 @@
               校验通过 √ · 已成功解析出 {{ previewResult.frames.length }} 帧完整设备数据
             </strong>
             <strong v-else-if="previewResult.recoveredAfterSliding">
-              异常自动恢复成功 √ · 检测到前段含有损坏数据，系统已自动跳过异常字节并完整恢复后续正常报文
+              异常自动恢复成功 √ · 检测到前段含有损坏数据，系统已逐字节滑动重同步并完整恢复后续正常报文
             </strong>
             <strong v-else>
               报文校验未通过 · 请核对协议模板或检查数据是否完整
@@ -286,7 +370,6 @@
         </div>
 
         <template v-if="previewResult.primary">
-          <!-- 4-Card Summary Strip -->
           <div class="decoded-summary-grid">
             <div class="d-sum-item">
               <span>设备编号</span>
@@ -299,7 +382,7 @@
             <div class="d-sum-item">
               <span>回执确认序号</span>
               <strong class="num-tabular">
-                {{ previewResult.versionType === '14+4N' ? `第 ${previewResult.primary.seqId} 号` : '无（老设备协议）' }}
+                {{ previewResult.versionType === '14+4N' ? `第 ${previewResult.primary.seqId} 号` : '无（老协议 10+4N）' }}
               </strong>
             </div>
             <div class="d-sum-item">
@@ -308,16 +391,14 @@
             </div>
           </div>
 
-          <!-- Decoded Location Banner (when GPS present) -->
           <div v-if="previewResult.primary.wgs84" class="gps-decoded-banner num-tabular">
-            <span>解析出设备地理位置：</span>
+            <span>解析出 WGS-84 标准地理坐标：</span>
             <strong>
               东经 {{ previewResult.primary.wgs84.lon }}°，北纬 {{ previewResult.primary.wgs84.lat }}°
             </strong>
-            <span class="gps-tag">已自动转换为标准地图坐标</span>
+            <span class="gps-tag">源基准 {{ previewResult.primary.wgs84.sourceSystem }} → WGS-84</span>
           </div>
 
-          <!-- Spacious Decoded Values Table -->
           <div v-if="previewResult.primary.decodedFields?.length" class="table-wrap" style="margin-top: 16px">
             <table class="data-table">
               <thead>
@@ -344,7 +425,6 @@
             </table>
           </div>
 
-          <!-- Folded Raw Byte-by-Byte Hex Breakdown Accordion -->
           <details class="advanced-accordion" style="margin-top: 18px">
             <summary>查看底层字节拆解明细（供通讯联调核对字节位置）</summary>
             <div class="accordion-body byte-cards-grid">
@@ -367,7 +447,7 @@
     </section>
 
     <!-- ==================== 3. 控制回执与异常日志 ==================== -->
-    <section v-else class="card">
+    <section v-else-if="activeSubTab === 'logs'" class="card">
       <div class="card-header">
         <div class="log-type-pills">
           <button
@@ -397,28 +477,33 @@
           <thead>
             <tr>
               <th>发送时间</th>
-              <th>目标设备编号</th>
+              <th>设备编号</th>
+              <th>协议</th>
               <th>控制操作内容</th>
-              <th>确认序号</th>
-              <th>执行状态</th>
-              <th>操作账号</th>
+              <th>请求号 / 追踪码</th>
+              <th>执行回执状态</th>
+              <th>操作人</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="cmd in store.commandLogs.slice(0, 25)" :key="cmd.id">
+            <tr v-for="cmd in store.commandLogs.slice(0, 30)" :key="cmd.commandUid || cmd.id">
               <td class="num-tabular">{{ formatDateTime(cmd.issuedAt) }}</td>
               <td class="code-text cell-bold">{{ cmd.deviceAddr }}</td>
+              <td><span class="badge badge-offline">{{ cmd.protocolVersion }}</span></td>
               <td>{{ cmd.actionLabel }}</td>
-              <td class="num-tabular">{{ cmd.seqId > 0 ? `#${cmd.seqId}` : '状态回读核对' }}</td>
+              <td class="code-text">
+                {{ cmd.seqId > 0 ? `#${cmd.seqId}` : '-' }}
+                <span class="text-muted">({{ String(cmd.commandUid || '').slice(-6) }})</span>
+              </td>
               <td>
                 <span class="badge" :class="receiptBadge(cmd.receiptStatus)">
-                  {{ RECEIPT_META[cmd.receiptStatus]?.label || cmd.receiptLabel }}
+                  {{ formatReceiptBadgeText(cmd) }}
                 </span>
               </td>
-              <td>{{ friendlyAccountName(cmd.issuedBy) }}</td>
+              <td>{{ cmd.issuedBy || '-' }}</td>
             </tr>
             <tr v-if="store.commandLogs.length === 0">
-              <td colspan="6" class="empty-msg">暂无远程控制操作记录</td>
+              <td colspan="7" class="empty-msg">暂无远程控制操作记录</td>
             </tr>
           </tbody>
         </table>
@@ -437,13 +522,13 @@
             </tr>
           </thead>
           <tbody>
-            <tr v-for="anom in store.anomalyLogs.slice(0, 25)" :key="anom.id">
+            <tr v-for="anom in store.anomalyLogs.slice(0, 30)" :key="anom.id">
               <td class="num-tabular">{{ formatDateTime(anom.occurredAt) }}</td>
               <td class="code-text">{{ anom.transport }} · {{ anom.sourceAddr }}</td>
               <td>
                 <span class="badge badge-warn">{{ friendlyAnomalyReason(anom.reason) }}</span>
               </td>
-              <td>自动跳过异常字节并恢复后续正常数据接收</td>
+              <td>{{ anom.recoveryAction }}</td>
               <td class="code-text hex-snippet" :title="anom.rawHex">{{ anom.rawHex }}</td>
             </tr>
             <tr v-if="store.anomalyLogs.length === 0">
@@ -453,24 +538,152 @@
         </table>
       </div>
     </section>
+
+    <!-- ==================== 4. 账号与权限 (Admin Only — #2) ==================== -->
+    <section v-else-if="activeSubTab === 'users' && isAdminUser" class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">系统账号与站点权限管理</h2>
+          <div class="card-subtitle">管理登录用户密码、站点数据隔离范围、远程控制授权与库表配置权限</div>
+        </div>
+        <div style="display: flex; gap: 10px">
+          <button type="button" class="btn btn-sm" @click="loadAuthUsers">刷新列表</button>
+          <button type="button" class="btn btn-primary btn-sm" @click="openCreateUserModal">+ 新增账号</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>登录账号</th>
+              <th>显示姓名</th>
+              <th>所属角色</th>
+              <th>允许访问站点范围</th>
+              <th>远程控制权限</th>
+              <th>协议与库表修改权限</th>
+              <th>账号状态</th>
+              <th style="text-align: right">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="u in store.usersList" :key="u.account">
+              <td class="code-text cell-bold">{{ u.account }}</td>
+              <td>{{ u.displayName }}</td>
+              <td>{{ u.isAdmin ? '全局管理员' : '站点运维专员' }}</td>
+              <td><span class="badge badge-info">{{ u.scopeLabel }} ({{ u.allowedSiteGroup }})</span></td>
+              <td>
+                <span class="badge" :class="u.canControl ? 'badge-online' : 'badge-offline'">
+                  {{ u.canControl ? '允许控制' : '仅只读监看' }}
+                </span>
+              </td>
+              <td>
+                <span class="badge" :class="u.canEditNocode ? 'badge-online' : 'badge-offline'">
+                  {{ u.canEditNocode ? '允许配置' : '禁止修改' }}
+                </span>
+              </td>
+              <td>
+                <span class="badge" :class="u.isActive ? 'badge-online' : 'badge-alarm'">
+                  {{ u.isActive ? '正常启用' : '已停用' }}
+                </span>
+              </td>
+              <td style="text-align: right">
+                <button type="button" class="btn btn-xs" @click="openEditUserModal(u)">编辑权限 / 重置密码</button>
+              </td>
+            </tr>
+            <tr v-if="store.usersList.length === 0">
+              <td colspan="8" class="empty-msg">正在加载账号列表...</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ==================== MODAL: 新增 / 编辑系统账号 ==================== -->
+    <div v-if="showUserModal" class="modal-backdrop" @click.self="showUserModal = false">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3>{{ isEditingUser ? `编辑账号权限 · ${userForm.account}` : '新增系统登录账号' }}</h3>
+          <button type="button" class="btn btn-xs" @click="showUserModal = false">✕</button>
+        </div>
+
+        <div class="form-grid">
+          <div class="form-field">
+            <label>登录账号标识</label>
+            <input
+              class="input code-text"
+              v-model.trim="userForm.account"
+              :disabled="isEditingUser"
+              placeholder="例如：operator_east"
+            />
+          </div>
+          <div class="form-field">
+            <label>显示姓名</label>
+            <input class="input" v-model.trim="userForm.displayName" placeholder="例如：东区值班专员" />
+          </div>
+          <div class="form-field">
+            <label>{{ isEditingUser ? '重置密码（留空则保持原密码）' : '初始登录密码' }}</label>
+            <input
+              class="input"
+              type="password"
+              v-model="userForm.password"
+              :placeholder="isEditingUser ? '不修改密码请留空' : '至少 8 位密码'"
+            />
+          </div>
+          <div class="form-field">
+            <label>可访问站点范围</label>
+            <select class="select" v-model="userForm.allowedSiteGroup">
+              <option value="ALL">全部站点 (ALL)</option>
+              <option value="SITE_GROUP_A">一区站点 (SITE_GROUP_A)</option>
+              <option value="SITE_GROUP_B">二区站点 (SITE_GROUP_B)</option>
+            </select>
+          </div>
+          <div class="form-field" style="grid-column: 1 / -1; gap: 10px">
+            <label class="checkbox-inline">
+              <input type="checkbox" v-model="userForm.canControl" />
+              <span>允许下发远程启停与设参控制指令</span>
+            </label>
+            <label class="checkbox-inline">
+              <input type="checkbox" v-model="userForm.canEditNocode" />
+              <span>允许修改协议模板、无代码表结构与入库策略</span>
+            </label>
+            <label class="checkbox-inline">
+              <input type="checkbox" v-model="userForm.isActive" />
+              <span>账号启用状态（取消勾选后立即禁止登录）</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn" @click="showUserModal = false">取消</button>
+          <button type="button" class="btn btn-primary" :disabled="savingUser" @click="submitUserModal">
+            {{ savingUser ? '保存中...' : '保存账号' }}
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, watch, onMounted } from 'vue';
+import { ref, reactive, computed, watch, onMounted } from 'vue';
 import {
   store,
   RECEIPT_META,
+  isAdminUser,
+  canEditNocodeConfig,
+  formatReceiptBadgeText,
   apiRequest,
   previewProtocolHex,
   loadCommandAndAnomalyLogs,
+  loadAuthUsers,
   pushToast,
   formatDateTime
 } from '../store/platformStore.js';
 import { getBuiltInHexPresets } from '../utils/protocolCodec.js';
 
-const activeSubTab = ref('config'); // 'config' | 'tester' | 'logs'
-const activeLogTab = ref('commands'); // 'commands' | 'anomalies'
+const activeSubTab = ref('config');
+const activeLogTab = ref('commands');
 
 const presets = computed(() => getBuiltInHexPresets(store.protocols));
 const selectedTplId = ref(store.protocols[0]?.id || 'tpl-14n-default');
@@ -483,6 +696,22 @@ const activePresetKey = ref(initialPresets[0].key);
 const rawHexInput = ref(initialPresets[0].hex);
 const previewLoading = ref(false);
 const previewResult = ref(null);
+const previewError = ref('');
+
+/* ---------- Admin User Management State ---------- */
+const showUserModal = ref(false);
+const isEditingUser = ref(false);
+const savingUser = ref(false);
+const userForm = reactive({
+  account: '',
+  displayName: '',
+  password: '',
+  role: 'site_operator',
+  allowedSiteGroup: 'SITE_GROUP_A',
+  canControl: true,
+  canEditNocode: false,
+  isActive: true
+});
 
 function cloneTpl(tpl) {
   return JSON.parse(
@@ -491,6 +720,7 @@ function cloneTpl(tpl) {
         id: 'tpl-14n-custom',
         name: '自定义设备通讯模板',
         versionType: '14+4N',
+        specStatus: 'pending_board_lock',
         headerHex: 'AA55',
         tailHex: '55AA',
         endianness: 'little',
@@ -508,20 +738,9 @@ const activeCommand = computed(() => {
 
 function friendlyTemplateTitle(p) {
   if ((p.versionType || p.version_type) === '10+4N') {
-    return `老设备兼容协议 · ${p.name.replace(/旧版\s*10\+4N\s*/g, '')}`;
+    return `老设备兼容协议 (10+4N) · ${p.name}`;
   }
-  return `新版标准协议（带回执确认）· ${p.name.replace(/新版\s*14\+4N\s*/g, '')}`;
-}
-
-function friendlyPresetLabel(preset) {
-  const map = {
-    '14n_gps_uplink': '标准上报样例（含经纬度）',
-    '14n_ctrl_down': '远程控制下发样例',
-    '14n_seq_receipt': '设备执行回执样例',
-    '10n_legacy_uplink': '老设备上报样例',
-    'bad_crc_sliding': '损坏报文自动恢复样例'
-  };
-  return map[preset.key] || preset.label;
+  return `新版标准协议 (14+4N) · ${p.name}`;
 }
 
 function friendlySlotType(dt) {
@@ -533,28 +752,28 @@ function friendlySlotType(dt) {
 function friendlyAnomalyReason(reason) {
   const map = {
     crc_mismatch: '数据校验不一致',
-    bad_length: '报文长度异常',
+    bad_length: '报文长度越界/非法',
     tail_mismatch: '结束标识不匹配',
-    incomplete_half_frame: '数据尚未接收完整'
+    incomplete_half_frame: '半帧数据待补齐',
+    incomplete_frame_timeout: '半帧等待超时 (500ms)',
+    stale_seq_receipt: '迟到/旧请求号回执丢弃',
+    unknown_cmd_10n: '未注册命令码拦截',
+    slot_count_mismatch: '数据项数量不匹配'
   };
   return map[reason] || reason;
 }
 
 function friendlyAnomalyExplain(anom) {
   if (anom.reason === 'crc_mismatch') {
-    return `字节位置 ${anom.offset} 处检测到校验码不匹配，已自动跳过并重新对齐后续正常数据。`;
+    return `字节偏移 ${anom.offset ?? 0} 处检测到校验码不一致，系统已自动跳过异常字节并重新对齐后续正常数据。`;
   }
   if (anom.reason === 'bad_length') {
-    return `字节位置 ${anom.offset} 处报文长度超出合理范围，已自动跳过异常头部。`;
+    return `字节偏移 ${anom.offset ?? 0} 处报文帧长非法，系统已自动滑动 1 字节重同步。`;
   }
-  return anom.message;
-}
-
-function friendlyAccountName(acc) {
-  if (acc === 'admin') return '全部站点管理员';
-  if (acc === 'operator_site_a') return '一区站点专员';
-  if (acc === 'operator_site_b') return '二区站点专员';
-  return acc;
+  if (anom.reason === 'incomplete_frame_timeout') {
+    return '半帧等待超过 500ms 截止时间，系统已记录超时异常并向后滑动恢复后续正常帧。';
+  }
+  return anom.message || anom.reason;
 }
 
 function loadSelectedTemplate() {
@@ -566,16 +785,19 @@ function loadSelectedTemplate() {
 }
 
 function createNewTemplate() {
+  if (!canEditNocodeConfig.value) return;
   const newId = `tpl-custom-${Date.now().toString().slice(-4)}`;
   const fresh = {
     id: newId,
     name: `自定义设备协议 (${newId.slice(-4)})`,
     versionType: '14+4N',
+    specStatus: 'pending_board_lock',
     headerHex: 'AA55',
     tailHex: '55AA',
     endianness: 'little',
     checksumAlgo: 'CRC16-MODBUS',
     isActive: true,
+    _isNewDraft: true,
     commands: [
       {
         cmdHex: '0005',
@@ -584,8 +806,8 @@ function createNewTemplate() {
         expectedSlots: 3,
         slots: [
           { slotIndex: 0, fieldKey: 'water_level', label: '水池液位', dataType: 'float32', scale: 1, offset: 0, unit: 'm', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-          { slotIndex: 1, fieldKey: 'lon', label: '经度坐标', dataType: 'float32', scale: 1, offset: 0, unit: '°', gpsRole: 'lon', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-          { slotIndex: 2, fieldKey: 'lat', label: '纬度坐标', dataType: 'float32', scale: 1, offset: 0, unit: '°', gpsRole: 'lat', gpsFormat: 'float_deg', coordSystem: 'WGS84' }
+          { slotIndex: 1, fieldKey: 'lon', label: '经度坐标', dataType: 'float32', scale: 1, offset: 0, unit: '°E', gpsRole: 'lon', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
+          { slotIndex: 2, fieldKey: 'lat', label: '纬度坐标', dataType: 'float32', scale: 1, offset: 0, unit: '°N', gpsRole: 'lat', gpsFormat: 'float_deg', coordSystem: 'WGS84' }
         ]
       }
     ]
@@ -598,6 +820,7 @@ function createNewTemplate() {
 }
 
 function addCommand() {
+  if (!canEditNocodeConfig.value) return;
   editingTpl.value.commands.push({
     cmdHex: '0010',
     name: '新增数据指令',
@@ -622,7 +845,7 @@ function addCommand() {
 }
 
 function addSlot() {
-  if (!activeCommand.value) return;
+  if (!canEditNocodeConfig.value || !activeCommand.value) return;
   const idx = activeCommand.value.slots.length;
   activeCommand.value.slots.push({
     slotIndex: idx,
@@ -640,7 +863,7 @@ function addSlot() {
 }
 
 function removeSlot(sIdx) {
-  if (!activeCommand.value) return;
+  if (!canEditNocodeConfig.value || !activeCommand.value) return;
   activeCommand.value.slots.splice(sIdx, 1);
   activeCommand.value.slots.forEach((s, idx) => {
     s.slotIndex = idx;
@@ -649,6 +872,7 @@ function removeSlot(sIdx) {
 }
 
 async function saveTemplate() {
+  if (!canEditNocodeConfig.value) return;
   savingTpl.value = true;
   try {
     for (const c of editingTpl.value.commands) {
@@ -665,24 +889,27 @@ async function saveTemplate() {
       c.expectedN = slots.length;
     }
     const existingIdx = store.protocols.findIndex((p) => p.id === editingTpl.value.id);
-    if (store.apiConnected) {
-      const isExisting = existingIdx >= 0 && !String(editingTpl.value.id).startsWith('tpl-custom-');
-      if (isExisting) {
-        await apiRequest(`/api/v1/protocols/${encodeURIComponent(editingTpl.value.id)}`, {
-          method: 'PUT',
-          body: editingTpl.value
-        });
-      } else {
-        await apiRequest('/api/v1/protocols', {
-          method: 'POST',
-          body: editingTpl.value
-        });
-      }
-    }
-    if (existingIdx >= 0) {
-      store.protocols.splice(existingIdx, 1, cloneTpl(editingTpl.value));
+    const isNewDraft = Boolean(editingTpl.value._isNewDraft);
+    const cleanBody = cloneTpl(editingTpl.value);
+    delete cleanBody._isNewDraft;
+    cleanBody.isActive = cleanBody.isActive !== false;
+
+    if (!isNewDraft && existingIdx >= 0) {
+      await apiRequest(`/api/v1/protocols/${encodeURIComponent(cleanBody.id)}`, {
+        method: 'PUT',
+        body: cleanBody
+      });
     } else {
-      store.protocols.push(cloneTpl(editingTpl.value));
+      await apiRequest('/api/v1/protocols', {
+        method: 'POST',
+        body: cleanBody
+      });
+    }
+    editingTpl.value._isNewDraft = false;
+    if (existingIdx >= 0) {
+      store.protocols.splice(existingIdx, 1, cloneTpl(cleanBody));
+    } else {
+      store.protocols.push(cloneTpl(cleanBody));
     }
     pushToast('协议数据项配置已保存生效', 'success');
     await runHexPreview();
@@ -709,8 +936,12 @@ async function applyPreset(preset) {
 
 async function runHexPreview() {
   previewLoading.value = true;
+  previewError.value = '';
   try {
     previewResult.value = await previewProtocolHex(rawHexInput.value, editingTpl.value);
+  } catch (err) {
+    previewError.value = err.message || '服务端报文预览调用失败';
+    previewResult.value = null;
   } finally {
     previewLoading.value = false;
   }
@@ -723,6 +954,86 @@ async function refreshAuditLogs() {
 
 function receiptBadge(status) {
   return RECEIPT_META[status]?.badgeClass || 'badge-offline';
+}
+
+/* ---------- Admin User Management Actions ---------- */
+async function openUsersSubTab() {
+  activeSubTab.value = 'users';
+  await loadAuthUsers().catch((err) => pushToast(`加载账号列表失败：${err.message}`, 'error'));
+}
+
+function openCreateUserModal() {
+  isEditingUser.value = false;
+  Object.assign(userForm, {
+    account: '',
+    displayName: '',
+    password: '',
+    role: 'site_operator',
+    allowedSiteGroup: 'SITE_GROUP_A',
+    canControl: true,
+    canEditNocode: false,
+    isActive: true
+  });
+  showUserModal.value = true;
+}
+
+function openEditUserModal(u) {
+  isEditingUser.value = true;
+  Object.assign(userForm, {
+    account: u.account,
+    displayName: u.displayName,
+    password: '',
+    role: u.role,
+    allowedSiteGroup: u.allowedSiteGroup || 'SITE_GROUP_A',
+    canControl: u.canControl,
+    canEditNocode: u.canEditNocode,
+    isActive: u.isActive
+  });
+  showUserModal.value = true;
+}
+
+async function submitUserModal() {
+  if (!userForm.account || !userForm.displayName) {
+    pushToast('请填写登录账号和显示姓名', 'error');
+    return;
+  }
+  if (!isEditingUser.value && !userForm.password) {
+    pushToast('请为新账号设置初始登录密码', 'error');
+    return;
+  }
+  savingUser.value = true;
+  try {
+    const role = userForm.allowedSiteGroup === 'ALL' ? 'global_admin' : 'site_operator';
+    const body = {
+      account: userForm.account,
+      displayName: userForm.displayName,
+      role,
+      allowedSiteGroup: userForm.allowedSiteGroup,
+      allowedSiteGroups: userForm.allowedSiteGroup === 'ALL' ? ['ALL'] : [userForm.allowedSiteGroup],
+      canControl: userForm.canControl,
+      canEditNocode: userForm.canEditNocode,
+      isActive: userForm.isActive,
+      ...(userForm.password ? { password: userForm.password } : {})
+    };
+    if (isEditingUser.value) {
+      await apiRequest(`/api/v1/auth/users/${encodeURIComponent(userForm.account)}`, {
+        method: 'PATCH',
+        body
+      });
+    } else {
+      await apiRequest('/api/v1/auth/users', {
+        method: 'POST',
+        body
+      });
+    }
+    await loadAuthUsers();
+    showUserModal.value = false;
+    pushToast('账号权限已保存', 'success');
+  } catch (err) {
+    pushToast(`保存账号失败：${err.message}`, 'error');
+  } finally {
+    savingUser.value = false;
+  }
 }
 
 watch(
@@ -774,7 +1085,16 @@ onMounted(() => {
   min-width: 280px;
 }
 
-/* Command Selector Pills */
+.readonly-hint-banner {
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-light);
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
 .cmd-selector-bar {
   margin-bottom: 16px;
 }
@@ -822,7 +1142,6 @@ onMounted(() => {
   border: 1px solid var(--border-light);
 }
 
-/* Command Editor Box */
 .cmd-editor-panel {
   padding: 18px;
   border-radius: var(--radius-md);
@@ -842,7 +1161,6 @@ onMounted(() => {
   margin-left: auto;
 }
 
-/* Balanced 8-Column Data-Slot Table — Fits 1440x900 with ZERO Truncation & ZERO Horizontal Clipping */
 .slots-data-table th,
 .slots-data-table td {
   padding: 10px 8px;
@@ -892,7 +1210,6 @@ onMounted(() => {
   min-width: 138px;
 }
 
-/* Collapsible Accordions */
 .advanced-accordion {
   margin-top: 20px;
   border: 1px solid var(--border-light);
@@ -920,7 +1237,6 @@ onMounted(() => {
   border-top: 1px solid var(--border-light);
 }
 
-/* 2. Online Hex Tester */
 .tester-stack {
   display: flex;
   flex-direction: column;
@@ -1044,7 +1360,6 @@ onMounted(() => {
   color: var(--text-secondary);
 }
 
-/* Folded Byte Breakdown Cards (Wide, never mid-word wrapping!) */
 .byte-cards-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(225px, 1fr));
@@ -1056,8 +1371,6 @@ onMounted(() => {
   border-radius: 8px;
   background: var(--bg-subtle);
   border: 1px solid var(--border-light);
-  word-break: normal;
-  overflow-wrap: break-word;
 }
 
 .byte-card-head {
@@ -1093,7 +1406,6 @@ onMounted(() => {
   color: var(--text-secondary);
 }
 
-/* 3. Audit Logs */
 .log-type-pills {
   display: inline-flex;
   background: var(--bg-muted);
@@ -1128,6 +1440,14 @@ onMounted(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text-secondary);
+}
+
+.checkbox-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  cursor: pointer;
 }
 
 .empty-msg {

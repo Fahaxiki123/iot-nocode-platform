@@ -6,29 +6,17 @@
       <span class="page-sub-desc">{{ activePageMeta.subtitle }}</span>
     </div>
 
-    <!-- Right: Compact Realtime Status + Site-View Switcher + Data Admin Link -->
+    <!-- Right: Compact Realtime Status + Current Authenticated Session + Logout -->
     <div class="topbar-right-controls">
       <div class="conn-indicator" :class="connClass" :title="connTooltip">
         <span class="status-dot" :class="connDotClass"></span>
         <span>{{ connText }}</span>
       </div>
 
-      <div class="view-switcher">
-        <label for="site-view-select" class="view-label">当前视角：</label>
-        <select
-          id="site-view-select"
-          class="select view-select"
-          :value="store.currentAccount"
-          @change="onAccountChange($event.target.value)"
-        >
-          <option
-            v-for="opt in ACCOUNT_OPTIONS"
-            :key="opt.account"
-            :value="opt.account"
-          >
-            {{ opt.label }}
-          </option>
-        </select>
+      <div v-if="store.authUser" class="user-session-pill">
+        <span class="user-session-text">
+          当前登录：<strong>{{ store.authUser.displayName }}</strong> · {{ store.authUser.scopeLabel }}
+        </span>
       </div>
 
       <a
@@ -41,17 +29,21 @@
         <span>数据后台</span>
         <span aria-hidden="true">↗</span>
       </a>
+
+      <button
+        type="button"
+        class="btn btn-sm logout-btn"
+        @click="handleLogout"
+      >
+        退出登录
+      </button>
     </div>
   </header>
 </template>
 
 <script setup>
 import { computed } from 'vue';
-import {
-  store,
-  ACCOUNT_OPTIONS,
-  switchActiveAccount
-} from '../store/platformStore.js';
+import { store, logoutSession } from '../store/platformStore.js';
 
 const PAGE_HEADERS = {
   grid: {
@@ -72,7 +64,7 @@ const PAGE_HEADERS = {
   },
   protocol: {
     title: '系统接入设置',
-    subtitle: '供技术人员配置设备通讯数据项、在线测试报文与查看通讯日志'
+    subtitle: '供技术人员配置设备通讯数据项、在线测试报文、查看日志及管理账号权限'
   }
 };
 
@@ -80,32 +72,15 @@ const activePageMeta = computed(() => {
   return PAGE_HEADERS[store.activeTab] || PAGE_HEADERS.grid;
 });
 
-const connClass = computed(() => {
-  if (store.wsConnected) return 'is-ok';
-  if (store.standaloneFallback && store.standaloneSandboxWs) return 'is-demo';
-  return 'is-down';
-});
+const connClass = computed(() => (store.wsConnected ? 'is-ok' : 'is-down'));
+const connDotClass = computed(() => (store.wsConnected ? 'online' : 'alarm'));
+const connText = computed(() => (store.wsConnected ? '实时连接正常' : '实时连接已断开'));
+const connTooltip = computed(() =>
+  store.wsConnected ? '每秒自动同步现场设备最新状态' : '实时连接中断期间将自动锁定远程控制'
+);
 
-const connDotClass = computed(() => {
-  if (store.wsConnected) return 'online';
-  if (store.standaloneFallback && store.standaloneSandboxWs) return 'online';
-  return 'alarm';
-});
-
-const connText = computed(() => {
-  if (store.wsConnected) return '实时连接正常';
-  if (store.standaloneFallback && store.standaloneSandboxWs) return '本地演示模式';
-  return '实时连接已断开';
-});
-
-const connTooltip = computed(() => {
-  if (store.wsConnected) return '每秒自动同步现场设备最新状态';
-  if (store.standaloneFallback) return '当前展示内置演示数据，接入服务后自动切换实时数据';
-  return '实时连接中断期间将自动锁定远程控制';
-});
-
-function onAccountChange(nextAccount) {
-  switchActiveAccount(nextAccount);
+async function handleLogout() {
+  await logoutSession();
 }
 </script>
 
@@ -147,7 +122,7 @@ function onAccountChange(nextAccount) {
 .topbar-right-controls {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
 }
 
@@ -164,37 +139,24 @@ function onAccountChange(nextAccount) {
   border: 1px solid var(--green-border);
 }
 
-.conn-indicator.is-demo {
-  background: var(--primary-soft);
-  color: var(--primary);
-  border-color: var(--primary-border);
-}
-
 .conn-indicator.is-down {
   background: var(--red-bg);
   color: var(--red-text);
   border-color: var(--red-border);
 }
 
-.view-switcher {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.view-label {
+.user-session-pill {
+  padding: 5px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-light);
   font-size: 13px;
   color: var(--text-secondary);
-  font-weight: 500;
-  white-space: nowrap;
 }
 
-.view-select {
-  width: auto;
-  min-width: 176px;
-  padding: 6px 12px;
-  font-size: 13.5px;
-  font-weight: 500;
+.user-session-pill strong {
+  color: var(--text-primary);
+  font-weight: 600;
 }
 
 .admin-link {
@@ -207,18 +169,22 @@ function onAccountChange(nextAccount) {
   text-decoration: none;
 }
 
+.logout-btn {
+  color: var(--text-secondary);
+}
+
+.logout-btn:hover {
+  color: var(--red-text);
+  border-color: var(--red-border);
+  background: var(--red-bg);
+}
+
 @media (max-width: 768px) {
   .workbench-topbar {
     padding: 12px 16px;
   }
   .page-sub-desc {
     display: none;
-  }
-  .view-label {
-    display: none;
-  }
-  .view-select {
-    min-width: 148px;
   }
 }
 </style>

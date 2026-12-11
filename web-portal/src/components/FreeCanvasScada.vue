@@ -3,30 +3,20 @@
     <!-- Clean Header Bar: Pure Monitoring Mode by default; Editor tools tucked behind 编辑画面 -->
     <section class="card scada-header-card">
       <div class="scada-bar-left">
-        <label for="scada-device-select" class="picker-label">当前监控设备：</label>
-        <select
-          id="scada-device-select"
-          class="select device-select"
-          v-model="store.selectedTerminalAddr"
-        >
-          <option v-for="t in visibleTerminals" :key="t.deviceAddr" :value="t.deviceAddr">
-            {{ t.name }}（编号 {{ t.deviceAddr }}）
-          </option>
-        </select>
-
-        <span v-if="focusTerm" class="badge" :class="focusBadgeClass">
-          {{ focusStatusLabel }}
+        <span class="scada-station-title">泵站工艺组态监盘</span>
+        <span class="scada-binding-note">
+          画布内每个监控卡片与控制面板均按其<strong>独立绑定的设备编号</strong>精确取值与下发指令（绝不跨设备误发）
         </span>
       </div>
 
       <div class="scada-bar-right">
         <!-- Editor Controls (Visible ONLY when editMode is ON) -->
         <template v-if="editMode">
-          <label class="btn btn-sm upload-bg-label" title="上传现场设备照片或工艺底图">
-            <span>上传自定义底图</span>
+          <label class="btn btn-sm upload-bg-label" title="仅支持 PNG / JPG / WebP 位图（不超过 5MB）">
+            <span>上传底图 (PNG/JPG)</span>
             <input
               type="file"
-              accept=".png,.jpg,.jpeg,.svg,image/*"
+              accept="image/png,image/jpeg,image/webp"
               style="display: none"
               @change="onBackgroundUpload"
             />
@@ -40,13 +30,26 @@
             恢复默认流程图
           </button>
 
-          <select class="select btn-sm" style="width: auto; min-width: 160px" v-model="addNodeType">
+          <select class="select btn-sm" style="width: auto; min-width: 150px" v-model="addNodeType">
             <option value="live_readout">+ 实时数值卡片</option>
             <option value="tri_state_lamp">+ 运行状态指示灯</option>
             <option value="sparkline">+ 迷你趋势曲线</option>
             <option value="alarm_tag">+ 告警提示牌</option>
             <option value="scada_control">+ 远程控制面板</option>
           </select>
+
+          <select
+            class="select btn-sm"
+            style="width: auto; min-width: 185px"
+            v-model="newNodeDeviceAddr"
+            title="为新增组件指定绑定设备"
+          >
+            <option value="">— 请选择绑定设备 —</option>
+            <option v-for="t in visibleTerminals" :key="t.deviceAddr" :value="t.deviceAddr">
+              绑定：{{ t.name }} ({{ t.deviceAddr }})
+            </option>
+          </select>
+
           <button type="button" class="btn btn-sm" @click="addScadaNode">添加组件</button>
 
           <button type="button" class="btn btn-sm btn-primary" :disabled="savingCanvas" @click="saveScadaLayout">
@@ -58,18 +61,12 @@
           type="button"
           class="btn btn-sm"
           :class="editMode ? 'btn-warn' : ''"
-          @click="editMode = !editMode"
+          @click="toggleEditMode"
         >
           {{ editMode ? '完成编辑' : '编辑画面' }}
         </button>
       </div>
     </section>
-
-    <!-- Offline Protection Notice Banner (Only shown when selected device is offline or disconnected) -->
-    <div v-if="controlLock.locked" class="blind-control-lock-banner">
-      <span>⚠</span>
-      <span>{{ controlLock.reason }}（最后上报时间：{{ formatDateTime(focusTerm?.lastSeenAt) }}）</span>
-    </div>
 
     <!-- Clean Light Process Diagram Stage -->
     <div class="card scada-stage-card">
@@ -81,7 +78,7 @@
         @pointerup="onPointerUp"
         @pointerleave="onPointerUp"
       >
-        <!-- Custom Uploaded Background -->
+        <!-- Custom Uploaded Raster Background (PNG/JPG/WebP <= 5MB) -->
         <img
           v-if="customBgDataUrl"
           :src="customBgDataUrl"
@@ -108,12 +105,11 @@
             </linearGradient>
           </defs>
 
-          <!-- Subtle Diagram Title -->
           <text x="36" y="42" fill="#64748B" font-size="14" font-weight="600">
-            泵站标准供水工艺流程 · {{ focusTerm?.name || '现场站点' }}
+            泵站标准供水工艺流程画面
           </text>
 
-          <!-- 1. Raw Water Intake Tank (Left) -->
+          <!-- 1. Raw Water Intake Tank -->
           <rect x="60" y="240" width="175" height="230" rx="8" fill="#FFFFFF" stroke="#94A3B8" stroke-width="2.5" />
           <rect x="66" y="310" width="163" height="154" rx="4" fill="url(#lightWaterFill)" />
           <line x1="66" y1="310" x2="229" y2="310" stroke="#2563EB" stroke-width="1.8" stroke-dasharray="6 4" />
@@ -122,7 +118,7 @@
           <!-- Suction Pipe -->
           <rect x="235" y="388" width="188" height="20" rx="2" fill="#E2E8F0" stroke="#94A3B8" stroke-width="1.8" />
           <rect
-            v-if="isPumpFlowing"
+            v-if="anyBoundPumpRunning"
             x="239"
             y="393"
             width="180"
@@ -142,7 +138,7 @@
               :stroke="pumpStrokeColor"
               stroke-width="3.5"
             />
-            <g :class="{ 'impeller-spin': isPumpFlowing }">
+            <g :class="{ 'impeller-spin': anyBoundPumpRunning }">
               <line x1="-26" y1="0" x2="26" y2="0" :stroke="pumpStrokeColor" stroke-width="3" />
               <line x1="0" y1="-26" x2="0" y2="26" :stroke="pumpStrokeColor" stroke-width="3" />
               <line x1="-18" y1="-18" x2="18" y2="18" :stroke="pumpStrokeColor" stroke-width="2.2" />
@@ -158,7 +154,7 @@
           <rect x="455" y="220" width="20" height="134" fill="#E2E8F0" stroke="#94A3B8" stroke-width="1.8" />
           <rect x="455" y="220" width="490" height="20" fill="#E2E8F0" stroke="#94A3B8" stroke-width="1.8" />
           <rect
-            v-if="isPumpFlowing"
+            v-if="anyBoundPumpRunning"
             x="460"
             y="225"
             width="480"
@@ -183,13 +179,13 @@
             <text x="0" y="40" text-anchor="middle" fill="#64748B" font-size="12">电动调节阀</text>
           </g>
 
-          <!-- 5. Outlet Water Tower (Right) -->
+          <!-- 5. Outlet Water Tower -->
           <rect x="945" y="155" width="188" height="315" rx="8" fill="#FFFFFF" stroke="#94A3B8" stroke-width="2.5" />
           <rect x="951" y="245" width="176" height="219" rx="4" fill="url(#lightWaterFill)" />
           <text x="1039" y="192" text-anchor="middle" fill="#334155" font-size="14" font-weight="600">高位供水调蓄塔</text>
         </svg>
 
-        <!-- Clean Floating SCADA Cards -->
+        <!-- Clean Floating SCADA Cards (Each strictly bound to its own node.deviceAddr — #1) -->
         <div
           v-for="(node, idx) in scadaNodes"
           :key="node.id"
@@ -198,21 +194,44 @@
           :style="{ left: `${node.x}%`, top: `${node.y}%` }"
           @pointerdown="onNodePointerDown($event, idx)"
         >
-          <!-- Edit Mode Header (Hidden in Pure Monitoring Mode!) -->
-          <div v-if="editMode" class="node-edit-header">
-            <span>可拖拽移动</span>
-            <button type="button" class="node-del-btn" @pointerdown.stop @click="removeNode(idx)">删除</button>
+          <!-- Edit Mode Header: Explicit Device Binding Selector + Delete (#1) -->
+          <div v-if="editMode" class="node-edit-header" @pointerdown.stop>
+            <select
+              class="node-bind-select"
+              v-model="node.deviceAddr"
+              title="显式指定该组件绑定的设备地址"
+            >
+              <option value="">— 未绑定设备 —</option>
+              <option
+                v-if="node.deviceAddr && !isDeviceInVisibleScope(node.deviceAddr)"
+                :value="node.deviceAddr"
+              >
+                无权限/未知 ({{ node.deviceAddr }})
+              </option>
+              <option v-for="t in visibleTerminals" :key="t.deviceAddr" :value="t.deviceAddr">
+                {{ t.deviceAddr }} · {{ t.name }}
+              </option>
+            </select>
+            <button type="button" class="node-del-btn" @click="removeNode(idx)">删除</button>
           </div>
 
           <!-- 1. Live Value Card -->
           <div v-if="node.type === 'live_readout'" class="scada-readout-card">
-            <div class="readout-label">{{ node.label }}</div>
+            <div class="readout-top-row">
+              <span class="readout-label">{{ node.label }}</span>
+              <span class="bound-addr-chip code-text">{{ node.deviceAddr || '未绑定' }}</span>
+            </div>
             <div class="readout-val-row num-tabular">
               <span class="readout-num">{{ getNodeMetric(node) }}</span>
-              <span class="readout-unit">{{ node.unit }}</span>
+              <span v-if="nodeTerm(node)" class="readout-unit">{{ node.unit }}</span>
             </div>
             <div class="readout-ts">
-              {{ nodeTerm(node)?.onlineStatus === 'online' ? '实时更新' : '离线记录' }} · {{ shortTs(nodeTerm(node)?.lastSeenAt) }}
+              <template v-if="!nodeTerm(node)">
+                {{ resolveNodeBinding(node).reason }}
+              </template>
+              <template v-else>
+                {{ nodeTerm(node).onlineStatus === 'online' ? '实时更新' : '离线缓存' }} · {{ shortTs(nodeTerm(node).lastSeenAt) }}
+              </template>
             </div>
           </div>
 
@@ -220,7 +239,10 @@
           <div v-else-if="node.type === 'tri_state_lamp'" class="scada-lamp-card">
             <span class="industrial-lamp" :class="getLampStateClass(node)"></span>
             <div>
-              <div class="lamp-title">{{ node.label }}</div>
+              <div class="lamp-title">
+                {{ node.label }}
+                <span class="bound-addr-chip code-text">{{ node.deviceAddr || '未绑定' }}</span>
+              </div>
               <div class="lamp-status-label">{{ getLampStateText(node) }}</div>
             </div>
           </div>
@@ -228,8 +250,8 @@
           <!-- 3. Mini Sparkline Card -->
           <div v-else-if="node.type === 'sparkline'" class="scada-spark-card">
             <div class="spark-top num-tabular">
-              <span>{{ node.label }}</span>
-              <strong>{{ getNodeMetric(node) }} {{ node.unit }}</strong>
+              <span>{{ node.label }} ({{ node.deviceAddr || '未绑定' }})</span>
+              <strong>{{ getNodeMetric(node) }} {{ nodeTerm(node) ? node.unit : '' }}</strong>
             </div>
             <svg viewBox="0 0 150 40" class="spark-svg">
               <polyline
@@ -247,9 +269,9 @@
             v-else-if="node.type === 'alarm_tag'"
             class="scada-alarm-card"
             :class="
-              nodeTerm(node)?.onlineStatus !== 'online'
+              !nodeTerm(node) || nodeTerm(node).onlineStatus !== 'online'
                 ? 'is-offline'
-                : nodeTerm(node)?.alarmActive
+                : nodeTerm(node).alarmActive
                   ? 'is-alarm'
                   : 'is-normal'
             "
@@ -257,19 +279,26 @@
             <span class="alarm-dot"></span>
             <div>
               <div class="alarm-main-text">
-                {{
-                  nodeTerm(node)?.onlineStatus !== 'online'
-                    ? '设备通讯离线'
-                    : nodeTerm(node)?.alarmActive
-                      ? nodeTerm(node).alarmMessage || '出水压力超限告警'
-                      : '现场运行平稳 · 无告警'
-                }}
+                <template v-if="!nodeTerm(node)">
+                  {{ resolveNodeBinding(node).reason }}
+                </template>
+                <template v-else>
+                  {{
+                    nodeTerm(node).onlineStatus !== 'online'
+                      ? `设备离线 (${node.deviceAddr})`
+                      : nodeTerm(node).alarmActive
+                        ? nodeTerm(node).alarmMessage || '出水压力超限告警'
+                        : '现场运行平稳 · 无告警'
+                  }}
+                </template>
               </div>
-              <div class="alarm-sub-ts">上报于 {{ shortTs(nodeTerm(node)?.lastSeenAt) }}</div>
+              <div v-if="nodeTerm(node)" class="alarm-sub-ts">
+                {{ node.deviceAddr }} · 上报于 {{ shortTs(nodeTerm(node).lastSeenAt) }}
+              </div>
             </div>
           </div>
 
-          <!-- 5. Clean Remote Control Panel -->
+          <!-- 5. Clean Remote Control Panel (Visibly shows bound deviceAddr + protocol badge, NEVER falls back!) -->
           <div
             v-else-if="node.type === 'scada_control'"
             class="scada-ctrl-card"
@@ -277,7 +306,13 @@
             @pointerdown.stop="editMode ? onNodePointerDown($event, idx) : null"
           >
             <div class="scada-ctrl-head">
-              <strong>{{ node.label }}</strong>
+              <div class="ctrl-title-meta">
+                <strong>{{ node.label }}</strong>
+                <span class="badge badge-offline code-text">{{ node.deviceAddr || '未绑定' }}</span>
+                <span v-if="nodeTerm(node)" class="badge badge-info">
+                  {{ nodeTerm(node).protocolVersion }}
+                </span>
+              </div>
               <span class="badge" :class="nodeReceiptBadgeClass(node)">
                 {{ nodeReceiptDisplayLabel(node) }}
               </span>
@@ -300,24 +335,31 @@
               >
                 停止水泵
               </button>
-              <input
-                type="number"
-                step="0.02"
-                min="0.1"
-                max="1.2"
-                class="input num-tabular scada-sp-input"
-                v-model.number="scadaSetpoint"
-                :disabled="nodeControlLock(node).locked || editMode"
-                aria-label="目标压力设定"
-              />
-              <button
-                type="button"
-                class="btn btn-xs btn-primary"
-                :disabled="nodeControlLock(node).locked || editMode || busyCmd"
-                @click="issueScadaCmd(node, 1, true)"
-              >
-                设压(MPa)
-              </button>
+
+              <!-- Setpoint controls shown ONLY when bound device protocol supports set_pressure (#7) -->
+              <template v-if="nodeSupportsSetPressure(node)">
+                <input
+                  type="number"
+                  step="0.02"
+                  min="0.1"
+                  max="1.2"
+                  class="input num-tabular scada-sp-input"
+                  v-model.number="scadaSetpoint"
+                  :disabled="nodeControlLock(node).locked || editMode"
+                  aria-label="目标压力设定"
+                />
+                <button
+                  type="button"
+                  class="btn btn-xs btn-primary"
+                  :disabled="nodeControlLock(node).locked || editMode || busyCmd"
+                  @click="issueScadaCmd(node, 1, true)"
+                >
+                  设压(MPa)
+                </button>
+              </template>
+              <span v-else-if="nodeTerm(node)" class="legacy-no-sp-tag">
+                老协议仅支持启停
+              </span>
             </div>
 
             <div v-if="nodeControlLock(node).locked" class="scada-lock-hint">
@@ -335,19 +377,23 @@ import { ref, computed, watch } from 'vue';
 import {
   store,
   RECEIPT_META,
+  normalizeAddr,
   visibleTerminals,
-  selectedTerminal,
+  getTerminalCapabilities,
   getControlLockState,
+  formatReceiptBadgeText,
   dispatchTerminalCommand,
   apiRequest,
   pushToast,
+  formatMetricNumber,
   formatDateTime
 } from '../store/platformStore.js';
 
 const canvasRef = ref(null);
-const editMode = ref(false); // Pure Monitoring Mode by default!
+const editMode = ref(false);
 const savingCanvas = ref(false);
 const addNodeType = ref('live_readout');
+const newNodeDeviceAddr = ref('');
 const customBgDataUrl = ref(store.layouts.canvas?.backgroundDataUrl || '');
 
 const draggingIdx = ref(-1);
@@ -355,14 +401,21 @@ const dragOffset = ref({ dx: 0, dy: 0 });
 const scadaSetpoint = ref(0.48);
 const busyCmd = ref(false);
 
+const MAX_BG_BYTES = 5 * 1024 * 1024;
+const ALLOWED_RASTER_MIMES = ['image/png', 'image/jpeg', 'image/webp'];
+
+function defaultFirstVisibleAddr() {
+  return visibleTerminals.value[0]?.deviceAddr || '0x0101';
+}
+
 function createDefaultScadaNodes() {
+  const addr = defaultFirstVisibleAddr();
   return [
-    { id: 'sn-temp', type: 'live_readout', label: '出水温度', metricKey: 'temperature', unit: '℃', x: 18, y: 14 },
-    { id: 'sn-pres', type: 'live_readout', label: '主管出水压力', metricKey: 'pressure', unit: 'MPa', x: 39, y: 14 },
-    { id: 'sn-flow', type: 'sparkline', label: '瞬时流量走势', metricKey: 'flow_rate', unit: 'm³/h', x: 59, y: 13 },
-    { id: 'sn-alarm', type: 'alarm_tag', label: '现场告警状态', x: 5, y: 81 },
-    { id: 'sn-lamp', type: 'tri_state_lamp', label: '主水泵运行状态', x: 31, y: 81 },
-    { id: 'sn-ctrl', type: 'scada_control', label: '远程启停与压力设定', x: 58, y: 74 }
+    { id: 'sn-lamp', type: 'tri_state_lamp', label: '主水泵运行状态', x: 6, y: 13, deviceAddr: addr },
+    { id: 'sn-pres', type: 'live_readout', label: '主管出水压力', metricKey: 'pressure', unit: 'MPa', x: 30, y: 11, deviceAddr: addr },
+    { id: 'sn-flow', type: 'sparkline', label: '瞬时流量走势', metricKey: 'flow_rate', unit: 'm³/h', x: 53, y: 11, deviceAddr: addr },
+    { id: 'sn-alarm', type: 'alarm_tag', label: '现场告警状态', x: 75, y: 12, deviceAddr: addr },
+    { id: 'sn-ctrl', type: 'scada_control', label: '主泵远程控制', x: 3, y: 65, deviceAddr: addr }
   ];
 }
 
@@ -384,45 +437,73 @@ watch(
   }
 );
 
-const focusTerm = selectedTerminal;
-const controlLock = computed(() => getControlLockState(focusTerm.value));
+function isDeviceInVisibleScope(addr) {
+  const norm = normalizeAddr(addr);
+  return Boolean(norm && visibleTerminals.value.some((t) => t.deviceAddr === norm));
+}
 
-const focusBadgeClass = computed(() => {
-  if (!focusTerm.value || focusTerm.value.onlineStatus !== 'online') return 'badge-offline';
-  if (focusTerm.value.alarmActive) return 'badge-alarm';
-  return 'badge-online';
-});
-
-const focusStatusLabel = computed(() => {
-  if (!focusTerm.value || focusTerm.value.onlineStatus !== 'online') return '当前离线';
-  if (focusTerm.value.alarmActive) return '当前告警';
-  return '运行正常';
-});
-
-const isPumpFlowing = computed(() => {
-  return (
-    focusTerm.value?.onlineStatus === 'online' &&
-    Number(focusTerm.value?.latestMetrics?.pump_running ?? 0) > 0
-  );
-});
-
-const pumpStrokeColor = computed(() => {
-  if (!focusTerm.value || focusTerm.value.onlineStatus !== 'online') return '#94A3B8';
-  if (focusTerm.value.alarmActive) return '#EF4444';
-  return isPumpFlowing.value ? '#10B981' : '#F59E0B';
-});
+/**
+ * Strict Node Binding Resolution (#1):
+ * NEVER falls back to selectedTerminal / focusTerm when unbound, filtered out by RBAC, or deleted!
+ */
+function resolveNodeBinding(node) {
+  const boundAddr = node?.deviceAddr ? normalizeAddr(node.deviceAddr) : '';
+  if (!boundAddr) {
+    return {
+      status: 'unbound',
+      terminal: null,
+      locked: true,
+      reason: '组件未绑定设备 · 请在编辑画面中指定设备'
+    };
+  }
+  const found = visibleTerminals.value.find((t) => t.deviceAddr === boundAddr) || null;
+  if (!found) {
+    return {
+      status: 'missing_or_forbidden',
+      terminal: null,
+      boundAddr,
+      locked: true,
+      reason: `绑定设备 (${boundAddr}) 不在当前账号权限范围或不存在 · 已禁止控制`
+    };
+  }
+  const lock = getControlLockState(found);
+  return {
+    status: 'ok',
+    terminal: found,
+    boundAddr,
+    locked: lock.locked,
+    reason: lock.reason
+  };
+}
 
 function nodeTerm(node) {
-  if (node?.deviceAddr) {
-    const found = visibleTerminals.value.find((t) => t.deviceAddr === node.deviceAddr);
-    if (found) return found;
-  }
-  return focusTerm.value;
+  return resolveNodeBinding(node).terminal;
 }
 
 function nodeControlLock(node) {
-  return getControlLockState(nodeTerm(node));
+  const res = resolveNodeBinding(node);
+  return { locked: res.locked, reason: res.reason };
 }
+
+function nodeSupportsSetPressure(node) {
+  const t = nodeTerm(node);
+  if (!t) return false;
+  return getTerminalCapabilities(t).supportsSetPressure;
+}
+
+const anyBoundPumpRunning = computed(() => {
+  return scadaNodes.value.some((n) => {
+    const t = nodeTerm(n);
+    return t && t.onlineStatus === 'online' && Number(t.latestMetrics?.pump_running ?? 0) > 0;
+  });
+});
+
+const pumpStrokeColor = computed(() => {
+  const firstTerm = scadaNodes.value.map((n) => nodeTerm(n)).find(Boolean);
+  if (!firstTerm || firstTerm.onlineStatus !== 'online') return '#94A3B8';
+  if (firstTerm.alarmActive) return '#EF4444';
+  return anyBoundPumpRunning.value ? '#10B981' : '#F59E0B';
+});
 
 function getLampStateClass(node) {
   const t = nodeTerm(node);
@@ -432,8 +513,10 @@ function getLampStateClass(node) {
 }
 
 function getLampStateText(node) {
-  const t = nodeTerm(node);
-  if (!t || t.onlineStatus !== 'online') return '离线失联';
+  const bind = resolveNodeBinding(node);
+  if (!bind.terminal) return bind.status === 'unbound' ? '未绑定设备' : '无权限或不存在';
+  const t = bind.terminal;
+  if (t.onlineStatus !== 'online') return '离线失联';
   if (t.alarmActive) return '异常告警';
   return Number(t.latestMetrics?.pump_running ?? 0) > 0 ? '正常运行中' : '在线待机';
 }
@@ -444,10 +527,10 @@ function nodeReceipt(node) {
 }
 
 function nodeReceiptDisplayLabel(node) {
-  if (nodeControlLock(node).locked) return '设备离线·已禁控';
-  const r = nodeReceipt(node);
-  if (!r) return '可远程操作';
-  return RECEIPT_META[r.receiptStatus]?.label || r.receiptLabel;
+  const bind = resolveNodeBinding(node);
+  if (!bind.terminal) return bind.status === 'unbound' ? '未绑定·已禁控' : '无权限·已禁控';
+  if (bind.locked) return '设备离线·已禁控';
+  return formatReceiptBadgeText(nodeReceipt(node), '可远程操作');
 }
 
 function nodeReceiptBadgeClass(node) {
@@ -459,8 +542,9 @@ function nodeReceiptBadgeClass(node) {
 
 function getNodeMetric(node) {
   const t = nodeTerm(node);
-  const val = t?.latestMetrics?.[node.metricKey || 'pressure'];
-  return val !== undefined && val !== null ? val : '-';
+  if (!t) return '—';
+  const val = t.latestMetrics?.[node.metricKey || 'pressure'];
+  return formatMetricNumber(val, '—');
 }
 
 function shortTs(iso) {
@@ -470,12 +554,13 @@ function shortTs(iso) {
 
 function buildSparklinePoints(node) {
   const t = nodeTerm(node);
+  if (!t) return '4,22 146,22';
   const metricKey = node.metricKey || 'pressure';
-  const addr = t?.deviceAddr;
-  const hist = (addr && store.historyByDevice[addr]) || [];
+  const hist = store.historyByDevice[t.deviceAddr] || [];
+  const curVal = Number(t.latestMetrics?.[metricKey] ?? 0);
   const vals = hist.length >= 2
-    ? hist.slice(-20).map((h) => Number(h[metricKey] ?? 0))
-    : [100, 103, 101, 105, Number(t?.latestMetrics?.[metricKey] ?? 104)];
+    ? hist.slice(-20).map((h) => Number(h[metricKey] ?? curVal))
+    : [curVal, curVal];
   const min = Math.min(...vals);
   const max = Math.max(...vals);
   const span = Math.max(0.02, max - min);
@@ -488,16 +573,40 @@ function buildSparklinePoints(node) {
     .join(' ');
 }
 
+function toggleEditMode() {
+  editMode.value = !editMode.value;
+  if (editMode.value && !newNodeDeviceAddr.value) {
+    newNodeDeviceAddr.value = visibleTerminals.value[0]?.deviceAddr || '';
+  }
+}
+
+/* ---------- Strict Raster-Only Background Upload (Blocks SVG XSS & >5MB — #32 item 3.6) ---------- */
 function onBackgroundUpload(evt) {
   const file = evt.target.files?.[0];
+  evt.target.value = '';
   if (!file) return;
+
+  const lowerName = String(file.name || '').toLowerCase();
+  if (lowerName.endsWith('.svg') || file.type === 'image/svg+xml' || !ALLOWED_RASTER_MIMES.includes(file.type)) {
+    pushToast('安全限制：仅支持上传 PNG、JPG 或 WebP 位图，禁止上传 SVG 文件', 'error');
+    return;
+  }
+  if (file.size > MAX_BG_BYTES) {
+    pushToast('底图文件大小不能超过 5MB', 'error');
+    return;
+  }
+
   const reader = new FileReader();
   reader.onload = () => {
-    customBgDataUrl.value = String(reader.result || '');
-    pushToast(`已载入底图「${file.name}」，可拖拽卡片对齐设备位置`, 'success');
+    const resultStr = String(reader.result || '');
+    if (!/^data:image\/(png|jpeg|webp);base64,/i.test(resultStr)) {
+      pushToast('图片格式校验未通过，请上传标准 PNG/JPG/WebP 图片', 'error');
+      return;
+    }
+    customBgDataUrl.value = resultStr;
+    pushToast(`已载入底图「${file.name}」，可拖拽组件调整位置`, 'success');
   };
   reader.readAsDataURL(file);
-  evt.target.value = '';
 }
 
 function restoreBuiltInSvgBg() {
@@ -524,7 +633,7 @@ function onPointerMove(evt) {
   const rawX = ((evt.clientX - rect.left) / rect.width) * 100 - dragOffset.value.dx;
   const rawY = ((evt.clientY - rect.top) / rect.height) * 100 - dragOffset.value.dy;
   const node = scadaNodes.value[draggingIdx.value];
-  node.x = Number(Math.max(1, Math.min(80, rawX)).toFixed(1));
+  node.x = Number(Math.max(1, Math.min(78, rawX)).toFixed(1));
   node.y = Number(Math.max(2, Math.min(82, rawY)).toFixed(1));
 }
 
@@ -533,18 +642,23 @@ function onPointerUp() {
 }
 
 function addScadaNode() {
+  if (!newNodeDeviceAddr.value) {
+    pushToast('请先在下拉框中选择新组件要绑定的目标设备', 'error');
+    return;
+  }
   const presets = {
     live_readout: { label: '供电电压', metricKey: 'voltage', unit: 'V' },
-    tri_state_lamp: { label: '辅泵状态指示' },
+    tri_state_lamp: { label: '水泵状态指示' },
     sparkline: { label: '压力变化走势', metricKey: 'pressure', unit: 'MPa' },
     alarm_tag: { label: '现场运行状态牌' },
-    scada_control: { label: '辅泵远程控制' }
+    scada_control: { label: '远程控制面板' }
   };
   scadaNodes.value.push({
     id: `sn-${Date.now().toString().slice(-5)}`,
     type: addNodeType.value,
     ...presets[addNodeType.value],
-    x: 24 + (scadaNodes.value.length % 4) * 8,
+    deviceAddr: normalizeAddr(newNodeDeviceAddr.value),
+    x: 22 + (scadaNodes.value.length % 4) * 8,
     y: 34 + (scadaNodes.value.length % 3) * 8
   });
 }
@@ -554,6 +668,11 @@ function removeNode(idx) {
 }
 
 async function saveScadaLayout() {
+  const unbound = scadaNodes.value.find((n) => !n.deviceAddr);
+  if (unbound) {
+    pushToast(`组件「${unbound.label}」尚未绑定设备，请绑定后再保存画面`, 'error');
+    return;
+  }
   savingCanvas.value = true;
   try {
     const configJson = {
@@ -561,18 +680,17 @@ async function saveScadaLayout() {
       backgroundDataUrl: customBgDataUrl.value
     };
     store.layouts.canvas = JSON.parse(JSON.stringify(configJson));
-    if (store.apiConnected) {
-      await apiRequest('/api/v1/layouts', {
-        method: 'POST',
-        body: {
-          layoutKey: 'default_scada_canvas',
-          mode: 'canvas',
-          title: '泵站工艺监控画面',
-          configJson
-        }
-      });
-    }
-    pushToast('工艺画面排版已保存', 'success');
+    await apiRequest('/api/v1/layouts', {
+      method: 'POST',
+      body: {
+        layoutKey: 'default_pump_scada',
+        layout_key: 'default_pump_scada',
+        mode: 'scada',
+        title: '泵站工艺监控画面',
+        configJson
+      }
+    });
+    pushToast('工艺画面及组件设备绑定已保存', 'success');
   } catch (err) {
     pushToast(`保存失败：${err.message}`, 'error');
   } finally {
@@ -581,12 +699,15 @@ async function saveScadaLayout() {
 }
 
 async function issueScadaCmd(node, pumpSwitch, isSetpoint = false) {
-  const targetTerm = nodeTerm(node);
-  if (!targetTerm) return;
+  const bind = resolveNodeBinding(node);
+  if (!bind.terminal || bind.locked) {
+    pushToast(`已拦截：${bind.reason}`, 'error');
+    return;
+  }
   busyCmd.value = true;
   try {
     await dispatchTerminalCommand({
-      terminal: targetTerm,
+      terminal: bind.terminal,
       actionLabel: isSetpoint
         ? `设定目标压力 ${scadaSetpoint.value} MPa`
         : pumpSwitch
@@ -594,7 +715,8 @@ async function issueScadaCmd(node, pumpSwitch, isSetpoint = false) {
           : '停止水泵',
       cmdHex: node?.cmdHex,
       pumpSwitch,
-      targetPressure: scadaSetpoint.value
+      targetPressure: scadaSetpoint.value,
+      isSetpoint
     });
   } finally {
     busyCmd.value = false;
@@ -618,23 +740,29 @@ async function issueScadaCmd(node, pumpSwitch, isSetpoint = false) {
   flex-wrap: wrap;
 }
 
-.scada-bar-left,
-.scada-bar-right {
+.scada-bar-left {
   display: flex;
-  align-items: center;
-  gap: 10px;
+  align-items: baseline;
+  gap: 12px;
   flex-wrap: wrap;
 }
 
-.picker-label {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text-secondary);
+.scada-station-title {
+  font-size: 15.5px;
+  font-weight: 700;
+  color: var(--text-primary);
 }
 
-.device-select {
-  width: auto;
-  min-width: 240px;
+.scada-binding-note {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.scada-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .upload-bg-label {
@@ -649,7 +777,7 @@ async function issueScadaCmd(node, pumpSwitch, isSetpoint = false) {
 .scada-stage {
   position: relative;
   width: 100%;
-  min-width: 820px;
+  min-width: 840px;
   aspect-ratio: 1200 / 600;
   max-height: 70vh;
   background: linear-gradient(180deg, #f8fafc 0%, #f1f5f9 100%);
@@ -685,7 +813,6 @@ async function issueScadaCmd(node, pumpSwitch, isSetpoint = false) {
   animation: spinImpeller 1.6s linear infinite;
 }
 
-/* Floating Cards on Canvas */
 .scada-node {
   position: absolute;
   z-index: 10;
@@ -706,11 +833,22 @@ async function issueScadaCmd(node, pumpSwitch, isSetpoint = false) {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 3px 8px;
+  gap: 6px;
+  padding: 4px 8px;
   background: var(--primary);
   color: #ffffff;
   font-size: 11.5px;
   border-radius: 8px 8px 0 0;
+}
+
+.node-bind-select {
+  background: #ffffff;
+  color: var(--text-primary);
+  border: none;
+  border-radius: 4px;
+  font-size: 11.5px;
+  padding: 2px 6px;
+  max-width: 180px;
 }
 
 .node-del-btn {
@@ -719,16 +857,32 @@ async function issueScadaCmd(node, pumpSwitch, isSetpoint = false) {
   color: #fee2e2;
   cursor: pointer;
   font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.bound-addr-chip {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-muted);
+  color: var(--text-secondary);
 }
 
 /* 1. Readout Card */
 .scada-readout-card {
-  min-width: 158px;
+  min-width: 170px;
   padding: 10px 14px;
   background: rgba(255, 255, 255, 0.96);
   border: 1px solid var(--border-light);
   border-radius: 10px;
   box-shadow: 0 4px 14px rgba(15, 23, 42, 0.07);
+}
+
+.readout-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .readout-label {
@@ -807,6 +961,9 @@ async function issueScadaCmd(node, pumpSwitch, isSetpoint = false) {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .lamp-status-label {
@@ -816,7 +973,7 @@ async function issueScadaCmd(node, pumpSwitch, isSetpoint = false) {
 
 /* 3. Sparkline Card */
 .scada-spark-card {
-  width: 196px;
+  width: 205px;
   padding: 10px 12px;
   background: rgba(255, 255, 255, 0.96);
   border: 1px solid var(--border-light);
@@ -894,8 +1051,9 @@ async function issueScadaCmd(node, pumpSwitch, isSetpoint = false) {
 
 /* 5. Control Card */
 .scada-ctrl-card {
-  min-width: 295px;
-  padding: 12px 14px;
+  min-width: 240px;
+  max-width: 310px;
+  padding: 10px 12px;
   background: rgba(255, 255, 255, 0.98);
   border: 1px solid var(--border-light);
   border-radius: 10px;
@@ -911,21 +1069,38 @@ async function issueScadaCmd(node, pumpSwitch, isSetpoint = false) {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 10px;
-  font-size: 13px;
-  margin-bottom: 10px;
+  gap: 6px;
+  font-size: 12.5px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.ctrl-title-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
 }
 
 .scada-ctrl-btns {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  flex-wrap: wrap;
 }
 
 .scada-sp-input {
-  width: 72px;
-  padding: 4px 8px;
-  font-size: 13px;
+  width: 66px;
+  padding: 3px 6px;
+  font-size: 12.5px;
+}
+
+.legacy-no-sp-tag {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  padding: 2px 6px;
+  background: var(--bg-subtle);
+  border-radius: 4px;
 }
 
 .scada-lock-hint {

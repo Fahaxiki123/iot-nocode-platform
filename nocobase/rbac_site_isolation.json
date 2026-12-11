@@ -1,27 +1,32 @@
 {
   "$schema": "https://docs.nocobase.com/schemas/acl-roles-v1.6.json",
   "meta": {
-    "platform": "分散终端远程监控与无代码配置平台 V1.2",
+    "platform": "分散终端远程监控与无代码配置平台 V2.0",
     "nocobaseVersion": "1.6.15",
-    "description": "基于站点组 (site_group = SITE_GROUP_A / SITE_GROUP_B) 的多角色行级数据隔离配置，与 PostgreSQL site_permissions 表、v_scoped_* 视图及 Web Portal X-User-Account 头保持 100% 同口径隔离。"
+    "license": "AGPL-3.0",
+    "authTableSeparation": "NocoBase 使用其自身管理的 public.users / public.roles 系统表；IoT 平台网关与统一 Web 门户使用独立的 public.iot_users (PBKDF2-SHA256) 与 public.iot_site_permissions，双方共库无任何表结构冲突。",
+    "description": "基于站点组 (site_group = SITE_GROUP_A / SITE_GROUP_B) 的多角色行级数据隔离配置，与 PostgreSQL iot_site_permissions 表、iot_app FORCE RLS 策略及 Web Portal 服务端会话保持 100% 同口径隔离。"
   },
   "accounts": [
     {
       "username": "admin",
-      "nickname": "全局系统管理员（全部站点）",
+      "nickname": "全局系统管理员",
       "roles": ["root", "global_admin"],
+      "pgIotAccount": "admin",
       "pgSitePermissionGroup": "ALL"
     },
     {
       "username": "operator_site_a",
-      "nickname": "一区站点运维专员（仅浙北片区 SITE_GROUP_A）",
+      "nickname": "一区站点运维专员",
       "roles": ["site_a_operator"],
+      "pgIotAccount": "operator_site_a",
       "pgSitePermissionGroup": "SITE_GROUP_A"
     },
     {
       "username": "operator_site_b",
-      "nickname": "二区站点运维专员（仅皖南片区 SITE_GROUP_B）",
+      "nickname": "二区站点运维专员",
       "roles": ["site_b_operator"],
+      "pgIotAccount": "operator_site_b",
       "pgSitePermissionGroup": "SITE_GROUP_B"
     }
   ],

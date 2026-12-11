@@ -1,6 +1,6 @@
 <template>
   <div class="gis-page">
-    <!-- Clean Map Filter Toolbar -->
+    <!-- Clean Map Filter Toolbar (Including 位置未知 filter pill & honest tile source status — #17, #32) -->
     <section class="card gis-filter-bar">
       <div class="filter-left">
         <select class="select project-select" v-model="projectFilter" aria-label="按项目筛选地图设备">
@@ -32,11 +32,13 @@
           placeholder="查找设备名称或编号..."
           aria-label="查找设备"
         />
-        <span class="badge badge-online">本地离线地图已就绪</span>
+        <span class="badge" :class="loadedTileCount > 0 ? 'badge-info' : 'badge-warn'">
+          {{ tileStatusLabel }}
+        </span>
       </div>
     </section>
 
-    <!-- Main Full-Height Map Card + Compact Device List -->
+    <!-- Main Full-Height Map Card + Device Directory -->
     <div class="gis-main-grid">
       <div
         ref="viewportRef"
@@ -47,7 +49,7 @@
         @pointerleave="onMapPointerUp"
         @wheel.prevent="onMapWheel"
       >
-        <!-- Layer 1: Local Offline XYZ Tiles (/tiles/{z}/{x}/{y}.png) -->
+        <!-- Layer 1: Local Offline XYZ Tiles (/tiles/{z}/{x}/{y}.png) — Crisp un-washed rendering! -->
         <div class="xyz-tile-layer" aria-hidden="true">
           <img
             v-for="tile in visibleTiles"
@@ -67,11 +69,10 @@
           />
         </div>
 
-        <!-- Layer 2: Clean Light Vector River/Lake & Coordinate Fallback Layer -->
+        <!-- Layer 2: Coordinate Graticule (Decorative SVG rivers hidden automatically when tiles load — #32) -->
         <svg
           :viewBox="`0 0 ${viewSize.w} ${viewSize.h}`"
           class="vector-fallback-svg"
-          :class="{ 'has-raster-tiles': loadedTileCount > 0 }"
           aria-hidden="true"
         >
           <g class="graticule-group">
@@ -85,7 +86,7 @@
                 stroke-dasharray="4 4"
               />
               <text :x="mer.x + 5" y="18" fill="#64748B" font-size="11">
-                东经 {{ mer.lon.toFixed(1) }}°
+                {{ mer.lon.toFixed(1) }}°E
               </text>
             </g>
             <g v-for="par in graticuleParallels" :key="`lat-${par.lat}`">
@@ -98,56 +99,31 @@
                 stroke-dasharray="4 4"
               />
               <text x="10" :y="par.y - 5" fill="#64748B" font-size="11">
-                北纬 {{ par.lat.toFixed(1) }}°
+                {{ par.lat.toFixed(1) }}°N
               </text>
             </g>
           </g>
 
-          <g class="hydro-contours">
+          <!-- Vector fallback contours shown ONLY when zero raster tiles loaded -->
+          <g v-if="loadedTileCount === 0" class="hydro-contours">
             <polyline
               :points="projectPoly(YANGTZE_RIVER_COORDS)"
               fill="none"
-              stroke="rgba(59, 130, 246, 0.32)"
-              stroke-width="8"
+              stroke="rgba(59, 130, 246, 0.28)"
+              stroke-width="7"
               stroke-linecap="round"
               stroke-linejoin="round"
             />
-            <polyline
-              :points="projectPoly(QIANTANG_RIVER_COORDS)"
-              fill="none"
-              stroke="rgba(59, 130, 246, 0.25)"
-              stroke-width="5"
-              stroke-linecap="round"
-            />
             <polygon
               :points="projectPoly(TAIHU_LAKE_COORDS)"
-              fill="rgba(96, 165, 250, 0.24)"
-              stroke="rgba(37, 99, 235, 0.35)"
-              stroke-width="1.5"
+              fill="rgba(96, 165, 250, 0.2)"
+              stroke="rgba(37, 99, 235, 0.32)"
+              stroke-width="1.4"
             />
-            <polygon
-              :points="projectPoly(WANNAN_CONTOUR_OUTER)"
-              fill="rgba(16, 185, 129, 0.07)"
-              stroke="rgba(16, 185, 129, 0.24)"
-              stroke-width="1.2"
-              stroke-dasharray="6 4"
-            />
-            <text
-              v-for="lbl in regionVectorLabels"
-              :key="lbl.text"
-              :x="lbl.pos.x"
-              :y="lbl.pos.y"
-              fill="#64748B"
-              font-size="12.5"
-              font-weight="600"
-              text-anchor="middle"
-            >
-              {{ lbl.text }}
-            </text>
           </g>
         </svg>
 
-        <!-- Layer 3: Plotted Device Markers -->
+        <!-- Layer 3: Plotted Device Markers (STRICTLY ONLY devices with real non-null lon/lat — #17!) -->
         <div class="markers-layer">
           <button
             v-for="m in projectedMarkers"
@@ -159,7 +135,7 @@
               { 'is-selected': popupTerminal?.deviceAddr === m.terminal.deviceAddr }
             ]"
             :style="{ left: `${m.x}px`, top: `${m.y}px` }"
-            :title="`${m.terminal.name}（${m.terminal.deviceAddr}）`"
+            :title="`${m.terminal.name}（${m.terminal.deviceAddr}）· ${getCoordSourceLabel(m.terminal)}`"
             @pointerdown.stop
             @click.stop="selectMarker(m.terminal)"
           >
@@ -171,11 +147,38 @@
           </button>
         </div>
 
+        <!-- Floating Drawer Banner when filtering 位置未知 devices -->
+        <div
+          v-if="statusFilter === 'unknown_gps'"
+          class="unknown-gps-overlay-card"
+          @pointerdown.stop
+        >
+          <div class="unk-title">位置未知设备清单（共 {{ unknownLocationTerminals.length }} 台）</div>
+          <div class="unk-desc">
+            以下设备尚未上报 GPS 坐标且未配置人工锁定坐标，因此不在地图上落点伪造位置：
+          </div>
+          <div class="unk-items">
+            <div v-for="ut in unknownLocationTerminals" :key="ut.deviceAddr" class="unk-row">
+              <span><strong>{{ ut.name }}</strong>（{{ ut.deviceAddr }} · {{ ut.protocolVersion }}）</span>
+              <div style="display: flex; gap: 6px">
+                <button type="button" class="btn btn-xs" @click="selectMarker(ut)">查看状态</button>
+                <button
+                  type="button"
+                  class="btn btn-xs btn-primary"
+                  @click="drillDownToTerminal(ut.deviceAddr, 'nocode', { nocodeSubTab: 'ledger', ledgerEntityTab: 'terminals' })"
+                >
+                  去台账补录坐标
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- Floating Zoom Controls -->
         <div class="map-zoom-controls" @pointerdown.stop>
           <button type="button" class="zoom-btn" title="放大地图" @click="changeZoom(1)">+</button>
           <button type="button" class="zoom-btn" title="缩小地图" @click="changeZoom(-1)">−</button>
-          <button type="button" class="zoom-btn fit-btn" title="自动居中显示全部设备" @click="fitVisibleTerminals">
+          <button type="button" class="zoom-btn fit-btn" title="自动居中显示已定位设备" @click="fitVisibleTerminals">
             重置视野
           </button>
         </div>
@@ -185,9 +188,10 @@
           <span><i class="legend-dot online"></i> 正常运行</span>
           <span><i class="legend-dot alarm"></i> 当前告警</span>
           <span><i class="legend-dot offline"></i> 离线失联</span>
+          <span>WGS-84 标准坐标系 · 已排除位置未知设备 {{ unknownLocationTerminals.length }} 台</span>
         </div>
 
-        <!-- Clean White Detail Card / Drawer on Marker Click -->
+        <!-- Clean White Detail Card / Drawer -->
         <aside
           v-if="popupTerminal"
           class="terminal-detail-card"
@@ -209,13 +213,14 @@
                 </span>
               </div>
               <div class="popup-sub">
-                编号 {{ popupTerminal.deviceAddr }} · {{ findSiteName(popupTerminal.siteId) }}
+                编号 <span class="code-text">{{ popupTerminal.deviceAddr }}</span>
+                · {{ popupTerminal.protocolVersion }}
+                · {{ findSiteName(popupTerminal.siteId) }}
               </div>
             </div>
             <button type="button" class="btn btn-xs" @click="popupTerminalAddr = ''">关闭</button>
           </div>
 
-          <!-- Offline Stale Data Warning -->
           <div v-if="popupTerminal.onlineStatus !== 'online'" class="stale-cache-notice">
             该设备当前处于离线状态，下方展示的是断线前最后一次记录，请勿视作实时数据。
           </div>
@@ -227,15 +232,24 @@
           <div class="popup-metrics-grid num-tabular">
             <div class="p-metric">
               <span>出水压力</span>
-              <strong>{{ popupTerminal.latestMetrics?.pressure ?? '-' }} <small>MPa</small></strong>
+              <strong>
+                {{ formatMetricNumber(popupTerminal.latestMetrics?.pressure) }}
+                <small v-if="popupTerminal.latestMetrics?.pressure !== undefined && popupTerminal.latestMetrics?.pressure !== null">MPa</small>
+              </strong>
             </div>
             <div class="p-metric">
               <span>瞬时流量</span>
-              <strong>{{ popupTerminal.latestMetrics?.flow_rate ?? '-' }} <small>m³/h</small></strong>
+              <strong>
+                {{ formatMetricNumber(popupTerminal.latestMetrics?.flow_rate) }}
+                <small v-if="popupTerminal.latestMetrics?.flow_rate !== undefined && popupTerminal.latestMetrics?.flow_rate !== null">m³/h</small>
+              </strong>
             </div>
             <div class="p-metric">
               <span>设备温度</span>
-              <strong>{{ popupTerminal.latestMetrics?.temperature ?? '-' }} <small>℃</small></strong>
+              <strong>
+                {{ formatMetricNumber(popupTerminal.latestMetrics?.temperature) }}
+                <small v-if="popupTerminal.latestMetrics?.temperature !== undefined && popupTerminal.latestMetrics?.temperature !== null">°C</small>
+              </strong>
             </div>
             <div class="p-metric">
               <span>水泵状态</span>
@@ -243,26 +257,43 @@
                 {{
                   popupTerminal.onlineStatus !== 'online'
                     ? '离线未知'
-                    : popupTerminal.latestMetrics?.pump_running
-                      ? '运行中'
-                      : '已停机'
+                    : popupTerminal.latestMetrics?.pump_running === undefined
+                      ? '—'
+                      : popupTerminal.latestMetrics.pump_running
+                        ? '运行中'
+                        : '已停机'
                 }}
               </strong>
             </div>
           </div>
 
+          <!-- Exact Acquisition Timestamp + Nullable WGS-84 Location & Real locationUpdatedAt (#17, #32) -->
           <div class="popup-ts-box num-tabular">
-            <div>最后上报时间：<strong>{{ formatDateTime(popupTerminal.lastSeenAt) }}</strong></div>
-            <div>
-              地理位置：东经 {{ popupTerminal.lon?.toFixed(4) }}°，北纬 {{ popupTerminal.lat?.toFixed(4) }}°
-              <span class="coord-src">（{{ popupTerminal.manualCoordOverride ? '人工校准位置' : '设备自动定位' }}）</span>
+            <div>遥测最后采集：<strong>{{ formatDateTime(popupTerminal.lastSeenAt) }}</strong></div>
+            <template v-if="hasTerminalCoords(popupTerminal)">
+              <div>
+                WGS-84 坐标：东经 {{ popupTerminal.lon.toFixed(6) }}°，北纬 {{ popupTerminal.lat.toFixed(6) }}°
+                <span class="badge" :class="popupTerminal.manualCoordOverride ? 'badge-warn' : 'badge-online'" style="margin-left: 4px">
+                  {{ getCoordSourceLabel(popupTerminal) }}
+                </span>
+              </div>
+              <div>
+                定位更新时间：{{ popupTerminal.locationUpdatedAt ? formatDateTime(popupTerminal.locationUpdatedAt) : '无独立定位时间记录' }}
+              </div>
+            </template>
+            <div v-else class="unknown-coord-line">
+              WGS-84 坐标：<strong>位置未知</strong>（未上报 GPS 且未设置人工锁定坐标）
             </div>
           </div>
 
-          <!-- Remote Control Section with Strict Offline Lock -->
+          <!-- Remote Control Section: Visibly shows bound deviceAddr + protocol badge + capability guard (#1, #6, #7) -->
           <div class="popup-control-box">
             <div class="popup-ctrl-head">
-              <strong>远程控制</strong>
+              <div class="ctrl-head-left">
+                <strong>远程控制</strong>
+                <span class="badge badge-offline code-text">{{ popupTerminal.deviceAddr }}</span>
+                <span class="badge badge-info">{{ popupTerminal.protocolVersion }}</span>
+              </div>
               <span class="badge" :class="popupReceiptBadgeClass">{{ popupReceiptText }}</span>
             </div>
 
@@ -288,28 +319,30 @@
               >
                 停止水泵
               </button>
-              <input
-                type="number"
-                step="0.02"
-                min="0.1"
-                max="1.2"
-                class="input num-tabular popup-sp-input"
-                v-model.number="popupSetpoint"
-                :disabled="popupControlLock.locked"
-                aria-label="设定目标压力"
-              />
-              <button
-                type="button"
-                class="btn btn-sm btn-primary"
-                :disabled="popupControlLock.locked || sendingPopupCmd"
-                @click="sendPopupCommand(1, true)"
-              >
-                设压
-              </button>
+              <template v-if="popupSupportsSetPressure">
+                <input
+                  type="number"
+                  step="0.02"
+                  min="0.1"
+                  max="1.2"
+                  class="input num-tabular popup-sp-input"
+                  v-model.number="popupSetpoint"
+                  :disabled="popupControlLock.locked"
+                  aria-label="设定目标压力"
+                />
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  :disabled="popupControlLock.locked || sendingPopupCmd"
+                  @click="sendPopupCommand(1, true)"
+                >
+                  设压
+                </button>
+              </template>
+              <span v-else class="legacy-hint">老协议仅支持启停</span>
             </div>
           </div>
 
-          <!-- 1-Click Jump Buttons (Plain Chinese Nav Names) -->
           <div class="popup-jump-bar">
             <button
               type="button"
@@ -336,11 +369,11 @@
         </aside>
       </div>
 
-      <!-- Right Compact Device Directory -->
+      <!-- Right Device Directory (Clearly flags 位置未知 / 人工锁定坐标 / GPS自动定位) -->
       <aside class="card gis-roster-card">
         <div class="roster-head">
           <strong>设备列表（{{ filteredGisTerminals.length }} 台）</strong>
-          <span class="roster-hint">点击设备在地图中居中查看</span>
+          <span class="roster-hint">点击已定位设备居中查看，位置未知设备可打开详情或补录坐标</span>
         </div>
 
         <div class="roster-list">
@@ -360,8 +393,13 @@
               <span class="roster-name">{{ t.name }}</span>
             </div>
             <div class="roster-item-sub num-tabular">
-              <span>{{ findSiteName(t.siteId) }}</span>
-              <span>{{ t.latestMetrics?.pressure ?? '-' }} MPa</span>
+              <span class="code-text">{{ t.deviceAddr }}</span>
+              <span
+                class="coord-pill"
+                :class="!hasTerminalCoords(t) ? 'is-unk' : t.manualCoordOverride ? 'is-manual' : 'is-gps'"
+              >
+                {{ getCoordSourceLabel(t) }}
+              </span>
             </div>
           </button>
         </div>
@@ -375,12 +413,17 @@ import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import {
   store,
   RECEIPT_META,
+  hasTerminalCoords,
+  getCoordSourceLabel,
+  getTerminalCapabilities,
+  formatReceiptBadgeText,
   visibleProjects,
   visibleTerminals,
   globalStats,
   getControlLockState,
   dispatchTerminalCommand,
   drillDownToTerminal,
+  formatMetricNumber,
   formatDateTime
 } from '../store/platformStore.js';
 
@@ -396,15 +439,6 @@ const YANGTZE_RIVER_COORDS = [
   [121.45, 31.56]
 ];
 
-const QIANTANG_RIVER_COORDS = [
-  [118.45, 29.55],
-  [119.18, 29.74],
-  [119.68, 29.96],
-  [120.18, 30.25],
-  [120.78, 30.38],
-  [121.35, 30.42]
-];
-
 const TAIHU_LAKE_COORDS = [
   [119.94, 31.38],
   [120.22, 31.49],
@@ -412,19 +446,6 @@ const TAIHU_LAKE_COORDS = [
   [120.48, 31.02],
   [120.14, 30.94],
   [119.91, 31.12]
-];
-
-const WANNAN_CONTOUR_OUTER = [
-  [117.88, 29.55],
-  [119.08, 29.62],
-  [119.22, 31.12],
-  [118.15, 31.16]
-];
-
-const REGION_ANCHORS = [
-  { text: '浙北太湖水网片区', lon: 120.32, lat: 31.18 },
-  { text: '嘉兴平原供水片区', lon: 120.62, lat: 30.65 },
-  { text: '皖南山地泵站片区', lon: 118.58, lat: 30.42 }
 ];
 
 const viewportRef = ref(null);
@@ -443,7 +464,7 @@ const projectFilter = ref('');
 const statusFilter = ref('all');
 const rosterSearch = ref('');
 const popupTerminalAddr = ref(store.gisOpenDetailAddr || '');
-const popupSetpoint = ref(0.46);
+const popupSetpoint = ref(0.48);
 const sendingPopupCmd = ref(false);
 
 function findSiteName(siteId) {
@@ -522,12 +543,23 @@ const visibleTiles = computed(() => {
   return tiles;
 });
 
-const loadedTileCount = computed(() => Object.keys(loadedTiles).length);
+const loadedTileCount = computed(() => {
+  return visibleTiles.value.filter((t) => loadedTiles[t.key] && !failedTiles[t.key]).length;
+});
+
+const tileStatusLabel = computed(() => {
+  if (loadedTileCount.value > 0) {
+    return '离线示意网格底图（待导入正式区域瓦片包）';
+  }
+  return '离线矢量经纬网格兜底（未检出本地瓦片）';
+});
 
 function onTileLoaded(key) {
+  delete failedTiles[key];
   loadedTiles[key] = true;
 }
 function onTileError(key) {
+  delete loadedTiles[key];
   failedTiles[key] = true;
 }
 
@@ -557,20 +589,20 @@ const graticuleParallels = computed(() => {
   return arr;
 });
 
-const regionVectorLabels = computed(() => {
-  return REGION_ANCHORS.map((r) => ({
-    text: r.text,
-    pos: projectLonLatToScreen(r.lon, r.lat)
-  }));
-});
-
 const normalOnlineCount = computed(() => Math.max(0, stats.value.online - stats.value.alarm));
+const unknownLocationTerminals = computed(() => {
+  return visibleTerminals.value.filter((t) => {
+    if (projectFilter.value && String(t.projectId) !== projectFilter.value) return false;
+    return !hasTerminalCoords(t);
+  });
+});
 
 const statusFilterOpts = computed(() => [
   { key: 'all', label: '全部', dot: '', count: stats.value.total },
   { key: 'online', label: '正常', dot: 'online', count: normalOnlineCount.value },
   { key: 'alarm', label: '告警', dot: 'alarm', count: stats.value.alarm },
-  { key: 'offline', label: '离线', dot: 'offline', count: stats.value.offline }
+  { key: 'offline', label: '离线', dot: 'offline', count: stats.value.offline },
+  { key: 'unknown_gps', label: '位置未知', dot: '', count: unknownLocationTerminals.value.length }
 ]);
 
 const filteredGisTerminals = computed(() => {
@@ -580,6 +612,7 @@ const filteredGisTerminals = computed(() => {
     if (statusFilter.value === 'online' && (t.onlineStatus !== 'online' || t.alarmActive)) return false;
     if (statusFilter.value === 'offline' && t.onlineStatus === 'online') return false;
     if (statusFilter.value === 'alarm' && !(t.onlineStatus === 'online' && t.alarmActive)) return false;
+    if (statusFilter.value === 'unknown_gps' && hasTerminalCoords(t)) return false;
     if (kw) {
       if (!t.deviceAddr.toLowerCase().includes(kw) && !t.name.toLowerCase().includes(kw)) return false;
     }
@@ -587,11 +620,16 @@ const filteredGisTerminals = computed(() => {
   });
 });
 
+/**
+ * Projected Markers (#17):
+ * STRICTLY skips any terminal lacking valid non-null coordinates — NEVER plots fake default coordinates!
+ */
 const projectedMarkers = computed(() => {
   return filteredGisTerminals.value
+    .filter((t) => hasTerminalCoords(t))
     .slice(0, 220)
     .map((t) => {
-      const pos = projectLonLatToScreen(Number(t.lon || 120.15), Number(t.lat || 30.27));
+      const pos = projectLonLatToScreen(t.lon, t.lat);
       const statusClass =
         t.onlineStatus !== 'online'
           ? 'marker-offline'
@@ -615,6 +653,7 @@ const popupTerminal = computed(() => {
 });
 
 const popupControlLock = computed(() => getControlLockState(popupTerminal.value));
+const popupSupportsSetPressure = computed(() => getTerminalCapabilities(popupTerminal.value).supportsSetPressure);
 
 const popupReceiptObj = computed(() => {
   const addr = popupTerminal.value?.deviceAddr;
@@ -623,8 +662,7 @@ const popupReceiptObj = computed(() => {
 
 const popupReceiptText = computed(() => {
   if (popupControlLock.value.locked) return '设备离线·已禁控';
-  if (!popupReceiptObj.value) return '可远程操作';
-  return RECEIPT_META[popupReceiptObj.value.receiptStatus]?.label || popupReceiptObj.value.receiptLabel;
+  return formatReceiptBadgeText(popupReceiptObj.value, '可远程操作');
 });
 
 const popupReceiptBadgeClass = computed(() => {
@@ -670,11 +708,10 @@ function changeZoom(delta) {
 }
 
 function fitVisibleTerminals() {
-  const list = filteredGisTerminals.value;
-  if (list.length === 0) return;
-  const lons = list.map((t) => Number(t.lon)).filter((n) => Number.isFinite(n));
-  const lats = list.map((t) => Number(t.lat)).filter((n) => Number.isFinite(n));
-  if (lons.length === 0 || lats.length === 0) return;
+  const located = filteredGisTerminals.value.filter((t) => hasTerminalCoords(t));
+  if (located.length === 0) return;
+  const lons = located.map((t) => t.lon);
+  const lats = located.map((t) => t.lat);
   const minLon = Math.min(...lons);
   const maxLon = Math.max(...lons);
   const minLat = Math.min(...lats);
@@ -696,26 +733,27 @@ function selectMarker(terminal) {
 function focusOnTerminal(terminal) {
   popupTerminalAddr.value = terminal.deviceAddr;
   store.selectedTerminalAddr = terminal.deviceAddr;
-  if (Number.isFinite(terminal.lon) && Number.isFinite(terminal.lat)) {
+  if (hasTerminalCoords(terminal)) {
     centerLon.value = terminal.lon;
     centerLat.value = terminal.lat;
     if (zoom.value < 9) zoom.value = 9;
   }
 }
 
-async function sendPopupCommand(pumpSwitch, withSetpoint = false) {
+async function sendPopupCommand(pumpSwitch, isSetpoint = false) {
   if (!popupTerminal.value) return;
   sendingPopupCmd.value = true;
   try {
     await dispatchTerminalCommand({
       terminal: popupTerminal.value,
-      actionLabel: withSetpoint
+      actionLabel: isSetpoint
         ? `设定目标压力 ${popupSetpoint.value} MPa`
         : pumpSwitch
           ? '远程启动水泵'
           : '远程停止水泵',
       pumpSwitch,
-      targetPressure: popupSetpoint.value
+      targetPressure: popupSetpoint.value,
+      isSetpoint
     });
   } finally {
     sendingPopupCmd.value = false;
@@ -723,13 +761,11 @@ async function sendPopupCommand(pumpSwitch, withSetpoint = false) {
 }
 
 watch(
-  () => store.currentAccount,
+  () => store.authUser?.account,
   () => {
     fitVisibleTerminals();
-    if (visibleTerminals.value.length > 0 && popupTerminalAddr.value) {
-      if (!visibleTerminals.value.some((t) => t.deviceAddr === popupTerminalAddr.value)) {
-        popupTerminalAddr.value = '';
-      }
+    if (popupTerminalAddr.value && !visibleTerminals.value.some((t) => t.deviceAddr === popupTerminalAddr.value)) {
+      popupTerminalAddr.value = '';
     }
   }
 );
@@ -747,11 +783,8 @@ onMounted(() => {
   if (store.gisOpenDetailAddr) {
     const target = visibleTerminals.value.find((t) => t.deviceAddr === store.gisOpenDetailAddr);
     store.gisOpenDetailAddr = '';
-    if (target) {
-      focusOnTerminal(target);
-    } else {
-      fitVisibleTerminals();
-    }
+    if (target) focusOnTerminal(target);
+    else fitVisibleTerminals();
   } else {
     fitVisibleTerminals();
   }
@@ -831,10 +864,9 @@ onBeforeUnmount(() => {
   padding: 7px 12px;
 }
 
-/* Main Grid */
 .gis-main-grid {
   display: grid;
-  grid-template-columns: 1fr 290px;
+  grid-template-columns: 1fr 295px;
   gap: 16px;
   align-items: stretch;
 }
@@ -844,7 +876,7 @@ onBeforeUnmount(() => {
   height: calc(100vh - 205px);
   min-height: 540px;
   padding: 0;
-  background: linear-gradient(180deg, #eef4fa 0%, #e5eef7 100%);
+  background: #e8eff6;
   overflow: hidden;
   cursor: grab;
   user-select: none;
@@ -864,8 +896,7 @@ onBeforeUnmount(() => {
 .xyz-tile-img {
   position: absolute;
   display: block;
-  opacity: 0.32;
-  filter: brightness(1.45) saturate(0.75);
+  opacity: 0.96;
 }
 
 .vector-fallback-svg {
@@ -877,7 +908,6 @@ onBeforeUnmount(() => {
   z-index: 2;
 }
 
-/* Markers */
 .markers-layer {
   position: absolute;
   inset: 0;
@@ -903,7 +933,7 @@ onBeforeUnmount(() => {
   height: 14px;
   border-radius: 50%;
   border: 2.5px solid #ffffff;
-  box-shadow: 0 2px 5px rgba(15, 23, 42, 0.25);
+  box-shadow: 0 2px 5px rgba(15, 23, 42, 0.28);
   transition: transform 0.15s ease;
 }
 
@@ -912,17 +942,9 @@ onBeforeUnmount(() => {
   transform: scale(1.45);
 }
 
-.marker-online .marker-core {
-  background: #10b981;
-}
-
-.marker-offline .marker-core {
-  background: #64748b;
-}
-
-.marker-alarm .marker-core {
-  background: #ef4444;
-}
+.marker-online .marker-core { background: #10b981; }
+.marker-offline .marker-core { background: #64748b; }
+.marker-alarm .marker-core { background: #ef4444; }
 
 .alarm-radar-ring {
   position: absolute;
@@ -936,21 +958,15 @@ onBeforeUnmount(() => {
 }
 
 @keyframes radarExpand {
-  0% {
-    transform: scale(0.8);
-    opacity: 0.9;
-  }
-  100% {
-    transform: scale(2.5);
-    opacity: 0;
-  }
+  0% { transform: scale(0.8); opacity: 0.9; }
+  100% { transform: scale(2.5); opacity: 0; }
 }
 
 .marker-caption {
   margin-top: 3px;
   padding: 2px 7px;
   border-radius: 5px;
-  background: rgba(255, 255, 255, 0.94);
+  background: rgba(255, 255, 255, 0.95);
   border: 1px solid var(--border-light);
   box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
   color: var(--text-primary);
@@ -966,7 +982,51 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 
-/* Zoom Controls */
+/* Unknown GPS Floating List Card */
+.unknown-gps-overlay-card {
+  position: absolute;
+  top: 16px;
+  left: 72px;
+  z-index: 16;
+  max-width: 440px;
+  max-height: 360px;
+  overflow-y: auto;
+  background: rgba(255, 255, 255, 0.98);
+  border: 1px solid var(--border-light);
+  border-radius: 12px;
+  box-shadow: var(--shadow-elevated);
+  padding: 14px 16px;
+}
+
+.unk-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.unk-desc {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin: 4px 0 10px;
+}
+
+.unk-items {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.unk-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  background: var(--bg-subtle);
+  border-radius: 8px;
+  font-size: 12.5px;
+}
+
 .map-zoom-controls {
   position: absolute;
   top: 16px;
@@ -1005,7 +1065,6 @@ onBeforeUnmount(() => {
   font-weight: 500;
 }
 
-/* Legend */
 .map-bottom-legend {
   position: absolute;
   left: 16px;
@@ -1021,6 +1080,7 @@ onBeforeUnmount(() => {
   box-shadow: var(--shadow-card);
   font-size: 12.5px;
   color: var(--text-secondary);
+  flex-wrap: wrap;
 }
 
 .legend-dot {
@@ -1034,12 +1094,11 @@ onBeforeUnmount(() => {
 .legend-dot.alarm { background: #ef4444; }
 .legend-dot.offline { background: #64748b; }
 
-/* White Terminal Detail Card */
 .terminal-detail-card {
   position: absolute;
   top: 16px;
   right: 16px;
-  width: 370px;
+  width: 380px;
   max-width: calc(100% - 32px);
   z-index: 20;
   background: #ffffff;
@@ -1139,8 +1198,8 @@ onBeforeUnmount(() => {
   margin-bottom: 12px;
 }
 
-.coord-src {
-  color: var(--text-muted);
+.unknown-coord-line {
+  color: var(--amber-text);
 }
 
 .popup-control-box {
@@ -1155,8 +1214,17 @@ onBeforeUnmount(() => {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
   font-size: 13px;
   margin-bottom: 10px;
+}
+
+.ctrl-head-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 .popup-ctrl-btns {
@@ -1172,6 +1240,11 @@ onBeforeUnmount(() => {
   font-size: 13px;
 }
 
+.legacy-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 .popup-jump-bar {
   display: flex;
   gap: 8px;
@@ -1181,7 +1254,6 @@ onBeforeUnmount(() => {
   flex: 1;
 }
 
-/* Right Device List */
 .gis-roster-card {
   display: flex;
   flex-direction: column;
@@ -1250,29 +1322,29 @@ onBeforeUnmount(() => {
   margin-top: 4px;
   display: flex;
   justify-content: space-between;
+  align-items: center;
   font-size: 12px;
   color: var(--text-muted);
 }
 
+.coord-pill {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-weight: 600;
+}
+.coord-pill.is-gps { background: var(--green-bg); color: var(--green-text); }
+.coord-pill.is-manual { background: var(--amber-bg); color: var(--amber-text); }
+.coord-pill.is-unk { background: var(--slate-bg); color: var(--slate-text); }
+
 @media (max-width: 1100px) {
-  .gis-main-grid {
-    grid-template-columns: 1fr;
-  }
-  .gis-roster-card {
-    height: 300px;
-    min-height: 260px;
-  }
+  .gis-main-grid { grid-template-columns: 1fr; }
+  .gis-roster-card { height: 300px; min-height: 260px; }
 }
 
 @media (max-width: 768px) {
-  .map-search-input,
-  .project-select {
-    width: 100%;
-  }
-  .map-viewport {
-    height: 500px;
-    min-height: 460px;
-  }
+  .map-search-input, .project-select { width: 100%; }
+  .map-viewport { height: 500px; min-height: 460px; }
   .terminal-detail-card {
     top: auto;
     bottom: 10px;

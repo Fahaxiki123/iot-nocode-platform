@@ -1,140 +1,139 @@
-# 分散终端远程监控与无代码配置平台（V1.2）
+# 分散终端远程监控与无代码配置平台（V2.0 生产加固版）
 
-遵循 V1.2「先整体、再分五个局部、分三阶段稳步填实」架构方案构建的分散终端（4G 模块 + LAN 口）远程数据集中存取、无代码数据库、双模式无代码 UI 与离线 GIS 大屏一体化平台。
+面向分散现场终端（4G 通讯模块 + LAN 口）的远程数据集中存取、无代码数据库、浅色企业级双模式工作台与离线 GIS 地图监控平台。
 
 ---
 
-## 一、五个局部与统一四容器架构（V1.2 Section 1 & 6.1）
+## 一、核心架构与四容器职责分工
 
-| 局部 / 容器 | 核心组件 | 端口 / 统一路径 | 职责边界 |
+| 模块 / 容器 | 技术组件与开源协议 | 默认监听（默认仅绑定 `127.0.0.1`） | 核心职责与 V2.0 安全边界 |
 | :--- | :--- | :--- | :--- |
-| **局部 1 · 通讯与协议接入** (`iot-gateway`) | Go 1.22 轻量双协议网关 | TCP & UDP `:9100` / 内部 `:8090` | 并列兼容旧版 `10+4N` 与新版 `14+4N`、可视化模板与 Hex 预览、1 字节滑动坏帧恢复、请求号 `SeqID` 幂等回执、1 秒内存快照 WebSocket、HTTP `409` 离线防盲控、本地 WAL 断库缓冲补写 |
-| **局部 2 · 无代码数据库与台账** (`postgres-db` + `nocobase-app`) | PostgreSQL 16 + NocoBase `1.6.15` (Apache-2.0) | 内部 `:5432` / 统一入口 `/nocobase/` | **共用同一 PostgreSQL 16 主库**（零外部数据源商业插件费）；原生按月时间分区承载高频运行表，无代码建表/改列零丢包联动、15s 定时+变化+告警落库策略、四级关联台账、多账号站点隔离、同口径导出 Excel CSV |
-| **局部 3 · 双模式无代码 UI** (`web-portal`) | Vue 3 响应式统一门户 (PC / 手机共用) | 统一入口 `/` | **模式 A 网格积木拼装**（PC 多列拖拽、手机单列自动重排）+ **模式 B 工业组态自由画布**（上传工艺底图任意坐标摆控件、1 秒刷新、严谨回执角标） |
-| **局部 4 · 离线 GIS 地图大屏** (`web-portal` + `deploy/tiles`) | 本地 XYZ 离线瓦片 + 矢量兜底图层 | 统一入口 `/` & `/tiles/{z}/{x}/{y}.png` | 零第三方外网地图依赖，读取终端自动上报 WGS-84 经纬度实时打点（在线/离线/告警着色），点击弹窗标注真实最后采集时刻、离线自动置灰禁控、一键下钻曲线/画布/台账 |
-| **局部 5 · 容器编排与安全上云** (`web-proxy` + `deploy/` + `simulator/`) | Nginx 1.27 / Caddy + 运维安全脚本 + 200 台模拟器 | 统一入口 `:8080` (`:8443` HTTPS) | 本地 Windows Docker Desktop 与阿里云/腾讯云 Linux 一套配置通用；受控网络 `ALLOWED_CIDRS` 防火墙白名单、异机备份恢复脚本、容量实算器及零依赖 Node.js 全闭环测试套件 |
+| **协议网关服务** (`iot-gateway`) | Go 1.23 标准库单服务 | TCP & UDP `127.0.0.1:9100` / HTTP `127.0.0.1:8090` | 双协议接入（`14+4N` 与 `10+4N`）、按终端绑定模板路由、500ms 半帧超时滑动恢复、连接会话纪元 (`sessionID`) 隔离、严格回执容差核对（`exec_code == 1` 且 `±0.02 MPa`）、PBKDF2 密码会话鉴权、`record_uid` 幂等 WAL 断库补写与坏行隔离 |
+| **统一关系与时序主库** (`postgres-db`) | PostgreSQL 16 (`postgres:16-alpine`) | `127.0.0.1:5432`（本地原生开发默认 `:15432`） | 最小权限角色分离：`iot_migrator`（表所有者/受控无代码 DDL）、`iot_ingestor`（遥测批量入库）、`iot_app`（严格受 `FORCE ROW LEVEL SECURITY` 行级站点隔离约束）、`nocobase_user`（独立连接角色，与 `public.iot_users` 零表名冲突）；原生按月分区 + 180 天保留调度 |
+| **无代码数据底座** (`nocobase-app`) | NocoBase `1.6.15` 社区版 (**AGPL-3.0**) | 容器内 `:80`（经 `/nocobase/` 统一代理） | 直连同一 PostgreSQL 16 主库（无需外部数据源商业插件），提供多表关联管理与扩展表单 |
+| **统一企业工作台** (`web-portal` + `web-proxy`) | Vue 3 浅色企业工作台 + Nginx `1.27` / Caddy | `http://127.0.0.1:8080` (`:8443` HTTPS) | 统一单入口分发 `/`（运行总览 / 工艺画面 / 地图分布 / 数据与台账 / 系统接入设置）、`/api/v1/`（剥离客户端伪造头）、`/ws/realtime`、`/nocobase/` 及 `/tiles/` 本地离线地图瓦片 |
 
 ---
 
-## 二、快速启动指南
+## 二、预置登录账号（PBKDF2-SHA256 服务端会话鉴权）
 
-### 方式 A：零 Docker 原生本地一键启动与全闭环验证（Windows / Linux / macOS 即开即用）
+平台启用真实服务端密码登录（`POST /api/v1/auth/login`，签发 `HttpOnly; SameSite=Lax` 会话 Cookie `iot_session` 与 Bearer Token），**完全不信任任何客户端伪造的 `X-User-Account` 或 URL 账号参数**。
 
-无需安装 Docker 或 Go，仅需 Node.js（v20+ / v26+，完全零外部依赖）即可拉起包含 **200 台实时分散终端模拟、真实 TCP/UDP `:9100` 双协议监听、1 秒 WebSocket 快照、离线地图瓦片与完整 `/api/v1/*` 接口**的一体化验证环境（仓库已预置构建好的 `web-portal/dist/` 与 354 张 `deploy/tiles/` 离线 PNG 瓦片，克隆即跑）：
+| 账号 (`account`) | 初始密码（上线前请修改） | 站点数据权限范围 | 远程控制权限 | 无代码改表/改协议权限 |
+| :--- | :--- | :--- | :--- | :--- |
+| `admin` | `Admin@2026!` | 全部站点 (`SITE_GROUP_A` + `SITE_GROUP_B`) | 允许 | 允许（含账号权限管理） |
+| `operator_site_a` | `SiteA@2026!` | 仅一区站点 (`SITE_GROUP_A`) | 允许（仅一区） | 只读（写操作返回 `403`） |
+| `operator_site_b` | `SiteB@2026!` | 仅二区站点 (`SITE_GROUP_B`) | 允许（仅二区） | 只读（写操作返回 `403`） |
 
-```bash
-# 1. 克隆仓库并进入项目根目录
+---
+
+## 三、快速启动指南
+
+### 方式 A：原生 Go 1.23 网关 + PostgreSQL 16 生产级本地运行
+
+```powershell
 git clone https://github.com/Fahaxiki123/iot-nocode-platform.git
 cd iot-nocode-platform
 
-# 2. 直接启动零 Docker 一体化全栈网关与 200 台实时终端模拟器（开箱即用）
-node simulator/local_all_in_one_dev.mjs
+# 1. 初始化 PostgreSQL 16 主库（按序执行角色分离、表结构、按月分区、无代码桥接与种子数据）
+psql -h 127.0.0.1 -p 15432 -U postgres -d iot_platform -v ON_ERROR_STOP=1 -f db/init/00_roles.sql
+psql -h 127.0.0.1 -p 15432 -U postgres -d iot_platform -v ON_ERROR_STOP=1 -f db/init/01_schema.sql
+psql -h 127.0.0.1 -p 15432 -U postgres -d iot_platform -v ON_ERROR_STOP=1 -f db/init/02_partitions.sql
+psql -h 127.0.0.1 -p 15432 -U postgres -d iot_platform -v ON_ERROR_STOP=1 -f db/init/03_nocode_bridge.sql
+psql -h 127.0.0.1 -p 15432 -U postgres -d iot_platform -v ON_ERROR_STOP=1 -f db/init/04_seed_demo.sql
+
+# 2. 编译并运行 Go 协议网关（同时托管 web-portal/dist 与离线瓦片）
+cd iot-gateway
+go test -race ./...
+go build -o iot-gateway.exe ./cmd/gateway
+$env:HTTP_ADDR = ":8080"
+$env:INGRESS_ADDR = "127.0.0.1:9100"
+$env:PUBLIC_DIR = "../web-portal/dist"
+$env:TILES_DIR = "../deploy/tiles"
+$env:DATABASE_URL = "postgres://iot_app:iot_app_2026@127.0.0.1:15432/iot_platform?sslmode=disable"
+$env:INGEST_DATABASE_URL = "postgres://iot_ingestor:iot_ingestor_2026@127.0.0.1:15432/iot_platform?sslmode=disable"
+$env:DDL_DATABASE_URL = "postgres://iot_migrator:iot_migrator_2026@127.0.0.1:15432/iot_platform?sslmode=disable"
+.\iot-gateway.exe
 ```
 
-> **可选重构建说明**：若修改了前端源码或离线底图范围，可执行以下命令重新构建：
-> ```bash
-> # 重新生成本地离线 PNG 地图瓦片 (Zoom 0..10 + fallback.png)
-> node deploy/tiles/generate_offline_tiles.mjs
->
-> # 重新构建 Vue 3 前端生产门户 (Windows PowerShell 请使用 npm.cmd)
-> cd web-portal
-> npm install
-> npm run build
-> cd ..
-> ```
+### 方式 B：零依赖 Node.js 一体化沙箱启动与自动化闭环回归测试
 
-启动后浏览器直接访问统一入口：**`http://127.0.0.1:8080`**
-- 顶部账号切换器可一键切换 `admin`（全部站点）、`operator_site_a`（仅一区 `SITE_GROUP_A`）、`operator_site_b`（仅二区 `SITE_GROUP_B`），直观验证站点数据与控制隔离。
-- 真实终端或调试助手可直接向本机 `127.0.0.1:9100`（TCP 或 UDP）发送 `10+4N` / `14+4N` 十六进制报文。
+仓库已预置构建好的 `web-portal/dist/` 与 `deploy/tiles/` 离线示意网格瓦片，无需安装 Docker 即可一键回归验证：
 
-#### 运行 V1.2 附页必测四场景 + 无代码闭环 E2E 测试与 200 台并发压测
+```bash
+git clone https://github.com/Fahaxiki123/iot-nocode-platform.git
+cd iot-nocode-platform
 
-```powershell
-# 自动执行：1.半帧分片 / 2.粘包与载荷撞帧尾(0x55 0xAA) / 3.坏长度(10/900)与错CRC的1字节滑动恢复 /
-#          4.旧请求号迟到丢弃与同号重试幂等 / 5.在线改字段0丢包 + 站点隔离 + 同口径UTF-8 BOM CSV导出 + 409防盲控 + WAL断库补写
+# 启动零依赖一体化网关与 200 台终端模拟器（访问 http://127.0.0.1:8080）
+node simulator/local_all_in_one_dev.mjs
+
+# 运行 V2.0 全套协议四场景 + 502B残帧超时 + 0.48/0.15容差拦截 + 会话隔离 + 分页全量导出 E2E 验收
 node simulator/test_4_scenarios.mjs
 
-# 执行 200 台终端 × 1 秒并发接入、1s WebSocket 快照延迟与 15s 降频落库磁盘容量核算压测
+# 运行 200 条真实独立 TCP 长连接 + UDP 10+4N 混合并发压测
 node simulator/bench_200_terminals.mjs
 ```
 
----
-
-### 方式 B：标准四容器 Docker Compose 一键编排（本地调试与阿里云 / 腾讯云同构部署）
+### 方式 C：统一四容器 Docker Compose 部署（本地 Docker Desktop / 阿里云 / 腾讯云 Linux）
 
 ```bash
-git clone https://github.com/Fahaxiki123/iot-nocode-platform.git
-cd iot-nocode-platform
-
-# 1. 复制环境变量配置（上云前请修改 POSTGRES_PASSWORD、NOCOBASE_APP_KEY 与 ALLOWED_CIDRS 物联网卡专网白名单）
-#    Linux / macOS: cp .env.example .env
-#    Windows PowerShell: Copy-Item .env.example .env
 cp .env.example .env
-
-# 2. 一键构建并拉起 4 个容器 (postgres-db, nocobase-app, iot-gateway, web-proxy)
+# 上云前务必修改 .env 中的数据库角色强口令、SESSION_SECRET、NOCOBASE_APP_KEY 与 ALLOWED_CIDRS 专网白名单
 docker compose up -d --build
-
-# 3. 查看四容器健康状态
 docker compose ps
 ```
 
-统一单入口访问路径（由 `web-proxy` Nginx `:8080` 合并分发）：
-- `http://127.0.0.1:8080/` — 统一监控门户（协议配置台 / 无代码库表 / 模式A网格 / 模式B自由画布 / 离线GIS大屏）
-- `http://127.0.0.1:8080/api/v1/health` — Go 协议网关 REST API
-- `ws://127.0.0.1:8080/ws/realtime?account=admin` — 1 秒内存快照实时推送通道
-- `http://127.0.0.1:8080/nocobase/` — NocoBase `1.6.15` 社区版无代码管理后台（直连同一 PostgreSQL 16 主库）
-- `http://127.0.0.1:8080/tiles/{z}/{x}/{y}.png` — 本地磁盘静态离线地图瓦片（越界自动回退 `fallback.png`）
-
 ---
 
-## 三、双协议字节级规范与 V1.2 标准 `14+4N` 十六进制联调样例
+## 四、V2.0 黄金双协议字节规范与标准十六进制样例
 
-可直接运行 `node simulator/protocol_codec.mjs` 重新打印并自检以下全部字节级样例。
+> **协议锁定状态**：`specStatus: "pending_board_lock"`（**待与真机板端最终锁定**）。当前 Go 网关、PostgreSQL 种子、Node 模拟器、前端联调台与本文档已 100% 统一为以下字节布局；可通过 `node simulator/protocol_codec.mjs` 自检打印。
 
-### 1. CRC16 与字节序锁定规范（附页对准参数）
-- **帧头 / 帧尾**：固定帧头 `AA 55`（2B），固定帧尾 `55 AA`（2B）。
-- **字节序**：默认统一采用 **小端序 (`little-endian`)** — `FrameLen` (`uint16_le`)、`DeviceAddr` (`uint16_le`)、`Cmd` (`uint16_le`)、`SeqID` (`uint16_le`)、数据槽位 `N×4B` (`float32_le` / `uint32_le` / `int32_le`) 及 `CRC16` (`uint16_le`)；网页协议模板亦支持切换 `big-endian`。
-- **整帧长度合法性（新版 `14+4N`）**：`FrameLen` 为包含帧头至帧尾的整帧总字节数，必须满足 `14 <= FrameLen <= 512` 且 `(FrameLen - 14) % 4 == 0`（即 `0 <= N <= 124`）。不满足或帧尾/CRC 失败时，网关记录 `/api/v1/anomalies` 并**向右滑动 1 字节重同步**，绝不阻塞后续正常帧。
-- **CRC16-MODBUS 算法参数**：多项式 `0xA001`（正向 `0x8005` 反射）、初值 `0xFFFF`、输入输出反转、异或输出 `0x0000`；**校验覆盖范围**为 `帧头第 0 字节` 至 `数据区最后 1 字节`（即 ` frame[0 .. FrameLen-5]`），计算结果按 2 字节小端存放于帧尾前（`frame[FrameLen-4 .. FrameLen-3]`）。
+### 1. 基础成帧、校验与安全恢复规则
+- **帧头 / 帧尾 / 字节序**：固定帧头 `AA 55`（2B），固定帧尾 `55 AA`（2B），默认全字段小端序（`uint16_le` / `uint32_le` / `float32_le`）。
+- **CRC16-MODBUS**：多项式 `0xA001`、初值 `0xFFFF`，覆盖 `Header` 至 `Data` 末尾（`frame[0 .. FrameLen-5]`），小端 2 字节存放。
+- **严谨回执核对口径（`#4, #5, #7`）**：
+  - 新版 `14+4N`（`0x0101` 下发 → 配对 `0x8101` 回执）：**仅当同一连接会话 `sessionID` + 相同 `SeqID` + 配对回执命令 `0x8101` + `exec_code == 1` + 设定值容差 `|applied_pressure - target_pressure| <= 0.02 MPa` 全部满足时**，才标定为 **`已生效` (`applied_confirmed`)**；若返回 `0.15 MPa` 而目标为 `0.48 MPa`，严格标为 **`回读值不符` (`readback_mismatch`)**；断线重连后立即中止旧会话重试（`session_disconnected`）。
+  - 旧版 `10+4N`（`0x0102` 下发）：**仅支持开关启停 (`pump_switch`)，不支持远程设压**（请求设压返回 HTTP `400 CAPABILITY_UNSUPPORTED`）；仅在下发时刻之后收到匹配开关状态的新上报帧时标 **`当前值已核对` (`verified_readback`)**。
+- **1 字节滑动与 500ms 半帧超时解锁（`#10`）**：非法帧长（`<14`、`>512`、非 `14+4N`）、帧尾失配、CRC 失败、`NaN/±Inf` 畸形浮点或**超过 `500ms` 仍未收齐的合法帧长残帧（记 `incomplete_frame_timeout`）**，均立即记录 `/api/v1/anomalies` 并向右滑动 1 字节重同步，绝不卡死后续正常帧。
 
-### 2. 三条标准新版 `14+4N` 十六进制样例（+ 旧版 `10+4N` 对照样例）
+### 2. 标准十六进制联调样例
 
-#### ① 新版 `14+4N` 定时上报样例（含 WGS-84 经纬度，总长 `38` 字节 = `14 + 4×6`）
-- **字段含义**：`Addr=0x0101`，`Cmd=0x0001`，主动上报 `SeqID=0x0000`，6 个 4B 槽位依次为：温度 `24.6℃` (`float32_le`)、压力 `0.42 MPa` (`float32_le`)、流量 `128.5 m³/h` (`float32_le`)、主泵运行 `1` (`uint32_le`)、经度 `120.1551°E` (`float32_le`)、纬度 `30.2741°N` (`float32_le`)，`CRC16-MODBUS=0x52EB`（小端 `EB 52`）。
+#### ① 新版 `14+4N` 综合遥测含经纬度上报（`Cmd=0x0001`，**8 槽位 = 32B 数据，总长 `46` 字节**）
+- **槽位定义**：`[0]` 温度 `24.6°C`、`[1]` 压力 `0.42 MPa`、`[2]` 流量 `128.5 m³/h`、`[3]` 电压 `380.2 V`、`[4]` 主泵运行 `1` (`uint32`)、`[5]` 告警码 `0` (`uint32`)、`[6]` 经度 `120.1551°E` (WGS-84)、`[7]` 纬度 `30.2741°N` (WGS-84)，`SeqID=0x0000`，`CRC16-MODBUS=0x5D07`（小端 `07 5D`）。
 ```text
-AA 55 26 00 01 01 01 00 00 00 CD CC C4 41 3D 0A D7 3E 00 80 00 43 01 00 00 00 69 4F F0 42 5B 31 F2 41 EB 52 55 AA
+AA 55 2E 00 01 01 01 00 00 00 CD CC C4 41 3D 0A D7 3E 00 80 00 43 9A 19 BE 43 01 00 00 00 00 00 00 00 69 4F F0 42 5B 31 F2 41 07 5D 55 AA
 ```
 
-#### ② 新版 `14+4N` 远程控制下发样例（带非零递增请求号 `SeqID=42 / 0x002A`，总长 `22` 字节 = `14 + 4×2`）
-- **字段含义**：`Addr=0x0101`，`Cmd=0x0101`，请求号 `SeqID=0x002A (42)`，槽位 0 启泵开关 `1` (`uint32_le`)，槽位 1 目标稳压设定 `0.48 MPa` (`float32_le`)，`CRC16-MODBUS=0x6387`（小端 `87 63`）。
+#### ② 新版 `14+4N` 远程控制下发（`Cmd=0x0101`，**2 槽位 = 8B 数据，总长 `22` 字节**，`SeqID=42 / 0x002A`）
+- **槽位定义**：`[0]` 主泵启停 `1` (`uint32`)、`[1]` 目标稳压 `0.48 MPa` (`float32`, 容差 `±0.02`)，`CRC16-MODBUS=0x6387`（小端 `87 63`）。
 ```text
 AA 55 16 00 01 01 01 01 2A 00 01 00 00 00 8F C2 F5 3E 87 63 55 AA
 ```
 
-#### ③ 新版 `14+4N` 同号执行回执样例（原样回显 `SeqID=42 / 0x002A` → 严格标定「已生效」，总长 `22` 字节）
-- **字段含义**：`Addr=0x0101`，回执命令 `Cmd=0x8101`，原样带回 `SeqID=0x002A (42)`，槽位 0 执行结果码 `1` (`uint32_le`)，槽位 1 实际生效稳压值 `0.48 MPa` (`float32_le`)，`CRC16-MODBUS=0xA12E`（小端 `2E A1`）。板端收到同号重发时直接返回该缓存回执、不重复执行物理动作。
+#### ③ 新版 `14+4N` 配对同号执行回执（`Cmd=0x8101`，**2 槽位 = 8B 数据，总长 `22` 字节**，`SeqID=42 / 0x002A`）
+- **槽位定义**：`[0]` `exec_code = 1`（`1=成功`, `0=拒绝`, `>=2=硬件错误`）、`[1]` `applied_pressure = 0.48 MPa`（满足 `|0.48 - 0.48| <= 0.02` → 判定「已生效」），`CRC16-MODBUS=0xA12E`（小端 `2E A1`）。
 ```text
 AA 55 16 00 01 01 01 81 2A 00 01 00 00 00 8F C2 F5 3E 2E A1 55 AA
 ```
 
-#### ④ 对照：旧版 `10+4N` 存量终端四遥上报样例（无帧长 / 无请求号，总长 `26` 字节 = `10 + 4×4`）
-- **字段含义**：`Addr=0x0201`，`Cmd=0x0002`，温度 `27.8℃`、压力 `0.36 MPa`、电压 `24.2 V`、主泵状态 `1`，`CRC16-MODBUS=0x5FFC`（小端 `FC 5F`）。控制仅按回读一致标「当前值已核对」，超时或不一致标「本次执行未知 / 超时」。
+#### ④ 旧版 `10+4N` 存量设备四遥上报（`Addr=0x0203`，`Cmd=0x0002`，**4 槽位 = 16B 数据，总长 `26` 字节**，无告警码 / 无 GPS）
+- **槽位定义**：`[0]` 温度 `27.8°C`、`[1]` 压力 `0.36 MPa`、`[2]` 电压 `24.2 V`、`[3]` 水泵状态 `1` (`uint32`)，`CRC16-MODBUS=0xBD85`（小端 `85 BD`）。未携带列在历史表中严格存为 SQL `NULL`，无 GPS 终端在地图页归入「位置未知」列表，绝不伪造默认坐标。（另内置 `0x0003` 单状态上报 14B 与 `0x0102` 开关控制 14B）。
 ```text
-AA 55 01 02 02 00 66 66 DE 41 EC 51 B8 3E 9A 99 C1 41 01 00 00 00 FC 5F 55 AA
+AA 55 03 02 02 00 66 66 DE 41 EC 51 B8 3E 9A 99 C1 41 01 00 00 00 85 BD 55 AA
 ```
 
 ---
 
-## 四、云端安全策略、容量实算与异机备份恢复工具集
+## 五、离线底图、受控网络防火墙与备份恢复演练
 
-1. **受控网络安全加固（严禁公网裸露无鉴权明文控制端口 `9100`）**：
-   - 上线核查清单：`deploy/security/SECURITY_CHECKLIST.md`
-   - Linux 云主机 `DOCKER-USER` 白名单防火墙脚本：`sudo ALLOWED_CIDRS="10.64.0.0/16,127.0.0.0/8" bash deploy/security/cloud_firewall_allowlist.sh`
-   - 自动 HTTPS 反向代理：配置 `.env` 中 `CLOUD_DOMAIN` 后可使用 `deploy/caddy/Caddyfile` 自动签发 TLS 证书，或在 `deploy/nginx/nginx.conf` 中启用 `:8443` TLS 模板。
-2. **云服务器磁盘与带宽容量实算器（V1.2 Section 6.3）**：
-   ```powershell
-   node deploy/ops/capacity_calculator.mjs --terminals=200 --interval=15 --days=180 --tiles-mb=500
-   ```
-3. **跨机迁移与灾备恢复演练（PostgreSQL 16 + NocoBase 配置 + 网关 WAL 缓冲 + SHA-256 校验）**：
-   - Windows PowerShell：`powershell -ExecutionPolicy Bypass -File deploy\ops\backup.ps1` / `restore.ps1 -SnapshotDir <path>`
-   - Linux Bash：`bash deploy/ops/backup.sh` / `bash deploy/ops/restore.sh <snapshot.tar.gz>`
+- **离线地图瓦片说明**：`deploy/tiles/` 随库附带由 `generate_offline_tiles.mjs` 生成的**离线示意网格底图**（供内网断网验证缩放与打点闭环）；三期正式投产前按目标区域替换为合规授权离线瓦片包即可。
+- **云端 `DOCKER-USER` 双栈防火墙加固**（插入在默认 `RETURN` 之前，同时防护 DNAT 端口与 IPv6）：
+  ```bash
+  sudo ALLOWED_CIDRS="10.64.0.0/16,127.0.0.0/8" bash deploy/security/cloud_firewall_allowlist.sh
+  ```
+- **一致性备份与停服务安全恢复**（支持 Docker 卷 `nocobase_storage` 与原生 PostgreSQL 16 双模式，恢复前自动先停网关防冲刷 WAL，强制校验无 BOM `MANIFEST_SHA256.txt`）：
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File deploy\ops\backup.ps1
+  powershell -ExecutionPolicy Bypass -File deploy\ops\restore.ps1 -SnapshotDir <snapshot_path>
+  ```

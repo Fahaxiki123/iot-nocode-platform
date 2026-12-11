@@ -1,6 +1,6 @@
 # ==============================================================================
-# 分散终端远程监控与无代码配置平台 (V1.2 Section 6.1 & 6.2)
-# Caddy 自动 HTTPS 云端可选配置（阿里云 / 腾讯云域名一键自动签发与续期 TLS 证书）
+# 分散终端远程监控与无代码配置平台 (V2.0 Production Hardened)
+# Caddy 自动 HTTPS 云端可选配置
 # ==============================================================================
 {
 	email {$ACME_EMAIL:ops@example.com}
@@ -21,27 +21,50 @@
 		respond `{"status":"ok","service":"caddy-web-proxy"}` 200
 	}
 
-	# 1. Go 协议网关 REST API & 1秒实时 WebSocket
+	# 1. Go 协议网关 REST API & 1秒实时 WebSocket（强制剥离客户端伪造 X-User-Account）
 	handle /api/v1/* {
-		reverse_proxy iot-gateway:8090
+		reverse_proxy iot-gateway:8090 {
+			header_up -X-User-Account
+		}
 	}
 
 	handle /ws/realtime* {
-		reverse_proxy iot-gateway:8090
+		reverse_proxy iot-gateway:8090 {
+			header_up -X-User-Account
+		}
 	}
 
-	# 2. NocoBase 社区版无代码底座
+	# 2. NocoBase 1.6.15 社区版底座（容器内 :80）
 	redir /nocobase /nocobase/ 301
 	handle /nocobase/* {
-		reverse_proxy nocobase-app:13000
+		reverse_proxy nocobase-app:80
 	}
 
-	# 3. 本地离线 GIS 地图瓦片静态高速分发（越界自动兜底 fallback.png）
+	# 3. 本地离线 GIS 地图瓦片静态分发（禁止暴露 .mjs 脚本，且越界 fallback 不设 30 天长缓存）
+	@blockedTiles path /tiles/*.mjs /tiles/*.js /tiles/*.sh /tiles/.*
+	handle @blockedTiles {
+		respond 404
+	}
+
+	handle /tiles/metadata.json {
+		root * /usr/share/nginx
+		header Cache-Control "public, max-age=300"
+		file_server
+	}
+
 	handle_path /tiles/* {
 		root * /usr/share/nginx/tiles
-		header Cache-Control "public, max-age=2592000, immutable"
-		try_files {path} /fallback.png
-		file_server
+		@tileExists file {path}
+		handle @tileExists {
+			header Cache-Control "public, max-age=2592000, immutable"
+			file_server
+		}
+		handle {
+			rewrite * /fallback.png
+			header Cache-Control "public, max-age=60"
+			header X-Offline-Tile-Fallback "true"
+			file_server
+		}
 	}
 
 	# 4. Vue 3 统一门户 SPA

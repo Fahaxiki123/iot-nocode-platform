@@ -16,15 +16,14 @@
       </div>
     </div>
 
-    <!-- ==================== 1. 历史数据查询 (Default) ==================== -->
+    <!-- ==================== 1. 历史数据查询 (Server-Side Pagination & Full Uncapped CSV Export — #13) ==================== -->
     <template v-if="normalizedSubTab === 'query'">
-      <!-- Clean Filter Bar -->
       <section class="card filter-card">
         <div class="query-filters-row">
           <div class="form-field">
             <label>数据表</label>
-            <select class="select table-picker-select" v-model="queryForm.tableName" @change="executeNoCodeQuery">
-              <option v-for="t in store.nocodeTables" :key="t.tableName" :value="t.tableName">
+            <select class="select table-picker-select" v-model="queryForm.tableName" @change="onFilterCriteriaChanged">
+              <option v-for="t in queryableTables" :key="t.tableName" :value="t.tableName">
                 {{ cleanTableDisplayName(t) }}
               </option>
             </select>
@@ -32,7 +31,7 @@
 
           <div class="form-field">
             <label>所属项目</label>
-            <select class="select" v-model="queryForm.projectId">
+            <select class="select" v-model="queryForm.projectId" @change="onFilterCriteriaChanged">
               <option value="">全部项目</option>
               <option v-for="p in visibleProjects" :key="p.id" :value="String(p.id)">
                 {{ p.name }}
@@ -42,7 +41,7 @@
 
           <div class="form-field">
             <label>所属站点</label>
-            <select class="select" v-model="queryForm.siteId">
+            <select class="select" v-model="queryForm.siteId" @change="onFilterCriteriaChanged">
               <option value="">全部站点</option>
               <option v-for="s in visibleSites" :key="s.id" :value="String(s.id)">
                 {{ s.name }}
@@ -52,7 +51,7 @@
 
           <div class="form-field">
             <label>选择设备</label>
-            <select class="select" v-model="queryForm.deviceAddr">
+            <select class="select" v-model="queryForm.deviceAddr" @change="onFilterCriteriaChanged">
               <option value="">全部设备</option>
               <option v-for="t in visibleTerminals" :key="t.deviceAddr" :value="t.deviceAddr">
                 {{ t.name }}（{{ t.deviceAddr }}）
@@ -62,7 +61,7 @@
 
           <div class="form-field">
             <label>时间范围</label>
-            <select class="select" v-model="queryForm.timeRange" @change="applyTimeRangePreset">
+            <select class="select" v-model="queryForm.timeRange" @change="onTimePresetChanged">
               <option value="1h">最近 1 小时</option>
               <option value="24h">最近 24 小时</option>
               <option value="7d">最近 7 天</option>
@@ -71,38 +70,43 @@
           </div>
 
           <div class="query-action-btns">
-            <button type="button" class="btn btn-primary" :disabled="queryLoading" @click="executeNoCodeQuery">
+            <button type="button" class="btn btn-primary" :disabled="queryLoading" @click="onSearchBtnClick">
               {{ queryLoading ? '查询中...' : '查询' }}
             </button>
             <button type="button" class="btn btn-success" :disabled="exportLoading" @click="exportSameCriteriaCsv">
-              {{ exportLoading ? '正在导出...' : '导出 Excel (.csv)' }}
+              {{ exportLoading ? '正在导出全量...' : '导出 Excel (.csv)' }}
             </button>
           </div>
         </div>
       </section>
 
-      <!-- 3 Clean Summary Stat Cards -->
+      <!-- Explicit Error Banner on Query/Export Failure (Zero Fake Fallback Data! — #13) -->
+      <div v-if="queryError" class="query-error-banner" role="alert">
+        <span>⚠ 查询或导出失败：{{ queryError }}</span>
+        <button type="button" class="btn btn-xs" @click="executeNoCodeQuery">重试</button>
+      </div>
+
+      <!-- 3 Clean Summary Stat Cards (Uncapped Full-Match Totals) -->
       <section class="summary-3-grid">
         <div class="card stat-summary-card">
-          <div class="sum-label">查询记录总数</div>
+          <div class="sum-label">匹配记录总条数（全量不截断）</div>
           <div class="sum-val num-tabular">{{ querySummary.count }} <small>条</small></div>
-          <div class="sum-note">与导出表格条数严格一致</div>
+          <div class="sum-note">点击导出将流式下载全部 {{ querySummary.count }} 条记录</div>
         </div>
 
         <div class="card stat-summary-card">
           <div class="sum-top-inline">
-            <span class="sum-label">指标平均值</span>
-            <select class="select sum-metric-select" v-model="queryForm.aggField">
-              <option value="pressure">出水压力 (MPa)</option>
-              <option value="temperature">设备温度 (℃)</option>
-              <option value="flow_rate">瞬时流量 (m³/h)</option>
-              <option value="voltage">供电电压 (V)</option>
+            <span class="sum-label">全量指标平均值</span>
+            <select class="select sum-metric-select" v-model="queryForm.aggField" @change="executeNoCodeQuery">
+              <option v-for="mc in queryAggMetricOptions" :key="mc.key" :value="mc.key">
+                {{ mc.label }}{{ mc.unit ? ` (${mc.unit})` : '' }}
+              </option>
             </select>
           </div>
           <div class="sum-val text-primary num-tabular">
             {{ querySummary.avg }} <small>{{ aggUnit }}</small>
           </div>
-          <div class="sum-note">当前筛选范围内的算术均值</div>
+          <div class="sum-note">当前筛选范围内所有匹配记录的真实均值</div>
         </div>
 
         <div class="card stat-summary-card">
@@ -115,17 +119,27 @@
         </div>
       </section>
 
-      <!-- One Spacious Results Table -->
+      <!-- Spacious Paginated Results Table -->
       <section class="card">
         <div class="card-header">
           <div>
             <h2 class="card-title">历史监测数据明细</h2>
-            <div class="card-subtitle">按采集时间展示各项记录，点击上方「导出 Excel (.csv)」可下载相同筛选条件的表格文件</div>
+            <div class="card-subtitle">
+              共匹配 <strong>{{ queryTotal }}</strong> 条记录，当前展示第 {{ queryPage }} 页（每页 {{ queryPageSize }} 条）
+            </div>
           </div>
-          <select class="select" style="width: auto; min-width: 155px" v-model="queryForm.sortDir" @change="executeNoCodeQuery">
-            <option value="DESC">最新记录优先</option>
-            <option value="ASC">最早记录优先</option>
-          </select>
+
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+            <select class="select" style="width: auto; min-width: 135px" v-model.number="queryPageSize" @change="onFilterCriteriaChanged">
+              <option :value="20">每页 20 条</option>
+              <option :value="50">每页 50 条</option>
+              <option :value="100">每页 100 条</option>
+            </select>
+            <select class="select" style="width: auto; min-width: 155px" v-model="queryForm.sortDir" @change="onFilterCriteriaChanged">
+              <option value="DESC">最新记录优先</option>
+              <option value="ASC">最早记录优先</option>
+            </select>
+          </div>
         </div>
 
         <div class="table-wrap">
@@ -135,34 +149,35 @@
                 <th>记录时间</th>
                 <th>设备名称</th>
                 <th>所属站点</th>
-                <th>设备温度 (℃)</th>
+                <th>设备温度 (°C)</th>
                 <th>出水压力 (MPa)</th>
                 <th>瞬时流量 (m³/h)</th>
                 <th>水泵状态</th>
                 <th v-for="dc in extraDynamicQueryCols" :key="dc.colKey">
                   {{ dc.displayName }}<span v-if="dc.unit"> ({{ dc.unit }})</span>
                 </th>
-                <th>保存方式</th>
+                <th>保存触发方式</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="(row, idx) in pagedQueryRows" :key="idx">
+              <tr v-for="(row, idx) in queryRows" :key="row.id || idx">
                 <td class="num-tabular">{{ formatDateTime(row.recordedAt) }}</td>
                 <td>
                   <div class="cell-bold">{{ row.terminalName }}</div>
                   <div class="cell-sub code-text">{{ row.deviceAddr }}</div>
                 </td>
                 <td>{{ row.siteName }}</td>
-                <td class="num-tabular">{{ row.temperature }}</td>
-                <td class="num-tabular"><strong>{{ row.pressure }}</strong></td>
-                <td class="num-tabular">{{ row.flow_rate }}</td>
+                <td class="num-tabular">{{ formatMetricNumber(row.temperature) }}</td>
+                <td class="num-tabular"><strong>{{ formatMetricNumber(row.pressure) }}</strong></td>
+                <td class="num-tabular">{{ formatMetricNumber(row.flow_rate) }}</td>
                 <td>
-                  <span class="badge" :class="row.pump_running ? 'badge-online' : 'badge-offline'">
+                  <span v-if="row.pump_running === null || row.pump_running === undefined" class="text-muted">—</span>
+                  <span v-else class="badge" :class="row.pump_running ? 'badge-online' : 'badge-offline'">
                     {{ row.pump_running ? '运行中' : '已停机' }}
                   </span>
                 </td>
                 <td v-for="dc in extraDynamicQueryCols" :key="dc.colKey" class="num-tabular">
-                  {{ row.dynamicVals?.[dc.colKey] ?? '-' }}
+                  {{ formatMetricNumber(row.dynamicVals?.[dc.colKey]) }}
                 </td>
                 <td>
                   <span class="badge" :class="String(row.triggerReason).includes('alarm') ? 'badge-alarm' : 'badge-info'">
@@ -170,20 +185,33 @@
                   </span>
                 </td>
               </tr>
-              <tr v-if="pagedQueryRows.length === 0">
+              <tr v-if="!queryLoading && queryRows.length === 0">
                 <td :colspan="8 + extraDynamicQueryCols.length" class="empty-msg">
-                  当前筛选条件下暂无历史记录
+                  {{ queryError ? '查询请求未成功，请重试' : '当前筛选条件下暂无历史记录（0 条）' }}
                 </td>
               </tr>
             </tbody>
           </table>
         </div>
 
-        <div v-if="queryTotalPages > 1" class="pagination-row">
-          <span>第 {{ queryPage }} / {{ queryTotalPages }} 页（共 {{ queryRows.length }} 条）</span>
+        <!-- True Server-Side Pagination Controls -->
+        <div v-if="queryTotal > 0" class="pagination-row">
+          <span>
+            第 {{ queryPage }} / {{ queryTotalPages }} 页（共 {{ queryTotal }} 条匹配记录）
+          </span>
           <div class="page-btns">
-            <button type="button" class="btn btn-sm" :disabled="queryPage <= 1" @click="queryPage--">上一页</button>
-            <button type="button" class="btn btn-sm" :disabled="queryPage >= queryTotalPages" @click="queryPage++">下一页</button>
+            <button type="button" class="btn btn-sm" :disabled="queryPage <= 1 || queryLoading" @click="goToQueryPage(1)">
+              首页
+            </button>
+            <button type="button" class="btn btn-sm" :disabled="queryPage <= 1 || queryLoading" @click="goToQueryPage(queryPage - 1)">
+              上一页
+            </button>
+            <button type="button" class="btn btn-sm" :disabled="queryPage >= queryTotalPages || queryLoading" @click="goToQueryPage(queryPage + 1)">
+              下一页
+            </button>
+            <button type="button" class="btn btn-sm" :disabled="queryPage >= queryTotalPages || queryLoading" @click="goToQueryPage(queryTotalPages)">
+              末页
+            </button>
           </div>
         </div>
       </section>
@@ -228,7 +256,7 @@
           </div>
         </div>
 
-        <!-- 2A. 设备台账 (terminals) -->
+        <!-- 2A. 设备台账 (Nullable GPS + GPS自动定位 vs 人工锁定坐标 vs 位置未知 — #17) -->
         <div v-if="store.ledgerEntityTab === 'terminals'">
           <div class="table-wrap">
             <table class="data-table">
@@ -237,9 +265,10 @@
                   <th>设备名称</th>
                   <th>设备编号</th>
                   <th>所属站点</th>
+                  <th>协议体制</th>
                   <th>运行状态</th>
-                  <th>地理坐标（经度, 纬度）</th>
-                  <th>位置校准方式</th>
+                  <th>WGS-84 经纬度</th>
+                  <th>位置定位方式</th>
                   <th>最后上报时间</th>
                   <th style="text-align: right">操作</th>
                 </tr>
@@ -250,20 +279,33 @@
                   <td class="code-text">{{ t.deviceAddr }}</td>
                   <td>{{ findSiteName(t.siteId) }}</td>
                   <td>
+                    <span class="badge badge-offline" :title="t.templateId">
+                      {{ t.protocolVersion }}<template v-if="t.templateId && t.templateId !== 'tpl-14n-default' && t.templateId !== 'tpl-10n-legacy'"> · {{ findProtocolTemplateName(t.templateId) }}</template>
+                    </span>
+                  </td>
+                  <td>
                     <span class="badge" :class="t.onlineStatus !== 'online' ? 'badge-offline' : t.alarmActive ? 'badge-alarm' : 'badge-online'">
                       {{ t.onlineStatus !== 'online' ? '离线' : t.alarmActive ? '告警' : '正常' }}
                     </span>
                   </td>
-                  <td class="num-tabular">{{ t.lon?.toFixed(5) }}°, {{ t.lat?.toFixed(5) }}°</td>
+                  <td class="num-tabular">
+                    <template v-if="hasTerminalCoords(t)">
+                      {{ t.lon.toFixed(5) }}°, {{ t.lat.toFixed(5) }}°
+                    </template>
+                    <span v-else class="text-muted">位置未知</span>
+                  </td>
                   <td>
-                    <span class="badge" :class="t.manualCoordOverride ? 'badge-warn' : 'badge-online'">
-                      {{ t.manualCoordOverride ? '人工锁定坐标' : '设备自动定位' }}
+                    <span
+                      class="badge"
+                      :class="!hasTerminalCoords(t) ? 'badge-offline' : t.manualCoordOverride ? 'badge-warn' : 'badge-online'"
+                    >
+                      {{ getCoordSourceLabel(t) }}
                     </span>
                   </td>
                   <td class="num-tabular text-muted">{{ formatDateTime(t.lastSeenAt) }}</td>
                   <td style="text-align: right">
                     <div class="row-actions-right">
-                      <button type="button" class="btn btn-xs" @click="openTerminalEditModal(t)">编辑 / 校准位置</button>
+                      <button type="button" class="btn btn-xs" @click="openTerminalEditModal(t)">编辑 / 校准坐标</button>
                       <button type="button" class="btn btn-xs" @click="drillDownToTerminal(t.deviceAddr, 'gis')">地图查看</button>
                     </div>
                   </td>
@@ -281,7 +323,7 @@
           </div>
         </div>
 
-        <!-- 2B. 站点列表 (sites) -->
+        <!-- 2B. 站点列表 -->
         <div v-else-if="store.ledgerEntityTab === 'sites'" class="table-wrap">
           <table class="data-table">
             <thead>
@@ -320,7 +362,7 @@
           </table>
         </div>
 
-        <!-- 2C. 项目管理 (projects) -->
+        <!-- 2C. 项目管理 -->
         <div v-else-if="store.ledgerEntityTab === 'projects'" class="table-wrap">
           <table class="data-table">
             <thead>
@@ -353,7 +395,7 @@
           </table>
         </div>
 
-        <!-- 2D. 检修记录 (maintenance_records) -->
+        <!-- 2D. 检修记录 -->
         <div v-else class="table-wrap">
           <table class="data-table">
             <thead>
@@ -390,14 +432,23 @@
       </section>
     </template>
 
-    <!-- ==================== 3. 表结构与存储策略 ==================== -->
+    <!-- ==================== 3. 表结构、字段映射与存储策略 (#14, #32 item 3.5) ==================== -->
     <template v-else>
+      <div v-if="!canEditNocodeConfig" class="readonly-banner">
+        当前登录账号为只读查看权限；新增业务表、增改字段、绑定协议槽位与修改存储策略需管理员权限。
+      </div>
+
       <div class="schema-two-col">
         <!-- Left: Clean Table List -->
         <aside class="card table-list-sidebar">
           <div class="sidebar-top-head">
             <h2 class="card-title">数据表清单</h2>
-            <button type="button" class="btn btn-sm btn-primary" @click="showCreateTableModal = true">
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              :disabled="!canEditNocodeConfig"
+              @click="showCreateTableModal = true"
+            >
               + 新建表
             </button>
           </div>
@@ -420,7 +471,7 @@
           </div>
         </aside>
 
-        <!-- Right: Selected Table Columns, Protocol Field Bindings & Plain-Chinese Storage Rule -->
+        <!-- Right: Selected Table Columns, Full Multi-Template Mappings & Plain-Chinese Storage Rule -->
         <section v-if="activeTable" class="card table-detail-main">
           <div class="card-header">
             <div>
@@ -430,28 +481,52 @@
                   {{ activeTable.isSystem ? '核心数据表' : '自定义业务表' }}
                 </span>
               </h2>
-              <div class="card-subtitle">可随时新增或修改监测数据字段，调整过程不影响现场设备正常上报</div>
+              <div class="card-subtitle">支持为任意协议模板与任意命令码绑定字段入库映射，实时采集零中断</div>
             </div>
 
             <div class="detail-head-actions">
-              <button type="button" class="btn btn-sm" @click="openPolicyModal">修改存储规则</button>
-              <button type="button" class="btn btn-primary btn-sm" @click="openAddColumnModal">+ 新增字段</button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                :disabled="!canEditNocodeConfig"
+                @click="openMappingModal()"
+              >
+                + 绑定协议槽位映射
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                :disabled="!canEditNocodeConfig"
+                @click="showPolicyModal = true"
+              >
+                修改存储规则
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                :disabled="!canEditNocodeConfig"
+                @click="openAddColumnModal"
+              >
+                + 新增字段
+              </button>
             </div>
           </div>
 
-          <!-- Plain-Chinese Storage Rule Banner -->
+          <!-- Plain-Chinese Combined Storage Rule Banner -->
           <div class="storage-rule-banner">
-            <div class="rule-title">当前自动保存规则</div>
+            <div class="rule-title">当前自动保存与断网补传规则</div>
             <div class="rule-desc">
               每 <strong>{{ activeTable.storagePolicy?.periodicIntervalSec || 15 }} 秒</strong>自动保存一次；
-              <span v-if="activeTable.storagePolicy?.onChangeEnabled">数据大幅突变（超过 {{ activeTable.storagePolicy.deltaThreshold }}）时立即保存；</span>
-              <span v-if="activeTable.storagePolicy?.onAlarmImmediate">触发告警时立即保存；</span>
+              <span v-if="activeTable.storagePolicy?.onChangeEnabled">
+                同时开启<strong>变化超阈值立即补存</strong>（波动超过 {{ activeTable.storagePolicy.deltaThreshold }} 即存，绝不遗漏短时突刺）；
+              </span>
+              <span v-if="activeTable.storagePolicy?.onAlarmImmediate">触发或恢复告警时立即保存；</span>
               历史数据保留 <strong>{{ activeTable.storagePolicy?.retentionDays || 180 }} 天</strong>；
-              <span v-if="activeTable.storagePolicy?.offlineWalBackfill">网络或数据库临时中断时自动在本地缓存并在恢复后补传。</span>
+              <span v-if="activeTable.storagePolicy?.offlineWalBackfill">数据库临时中断时本地磁盘 WAL 缓存并在恢复后幂等补传。</span>
             </div>
           </div>
 
-          <!-- Clean Columns & Bindings Table -->
+          <!-- Clean Columns & Multi-Template Bindings Table -->
           <div class="table-wrap">
             <table class="data-table">
               <thead>
@@ -460,7 +535,7 @@
                   <th>内部标识</th>
                   <th>数据类型</th>
                   <th>单位</th>
-                  <th>关联设备上报项</th>
+                  <th>已绑定的协议模板与命令槽位</th>
                   <th style="text-align: right">操作</th>
                 </tr>
               </thead>
@@ -473,15 +548,46 @@
                   </td>
                   <td>{{ col.unit || '—' }}</td>
                   <td>
-                    <span v-if="findBindingForColumn(activeTable.tableName, col.colKey)" class="badge badge-online">
-                      已关联：{{ findBindingForColumn(activeTable.tableName, col.colKey) }}
-                    </span>
-                    <span v-else class="text-muted">未关联（人工或扩展字段）</span>
+                    <div v-if="getMappingsForColumn(activeTable.tableName, col.colKey).length" class="mapping-chips-wrap">
+                      <span
+                        v-for="mp in getMappingsForColumn(activeTable.tableName, col.colKey)"
+                        :key="mp.id"
+                        class="badge badge-online mapping-chip"
+                      >
+                        <span>{{ mp.templateId }} / 0x{{ mp.cmdHex }} → {{ mp.fieldKey }}</span>
+                        <span v-if="mp.syncToLedgerGps" title="自动同步更新终端台账经纬度">(GPS)</span>
+                        <button
+                          v-if="canEditNocodeConfig && mp.id"
+                          type="button"
+                          class="chip-del-btn"
+                          title="解除该映射"
+                          @click="handleDeleteMapping(mp.id)"
+                        >
+                          ✕
+                        </button>
+                      </span>
+                    </div>
+                    <span v-else class="text-muted">未绑定上报槽位</span>
                   </td>
-                  <td style="text-align: right">
-                    <button type="button" class="btn btn-xs" @click="openEditColumnModal(col)">
-                      修改名称 / 单位
-                    </button>
+                  <td style="text-align: right; white-space: nowrap">
+                    <div class="row-actions-right">
+                      <button
+                        type="button"
+                        class="btn btn-xs"
+                        :disabled="!canEditNocodeConfig"
+                        @click="openMappingModal(col.colKey)"
+                      >
+                        绑定槽位
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-xs"
+                        :disabled="!canEditNocodeConfig"
+                        @click="openEditColumnModal(col)"
+                      >
+                        修改字段
+                      </button>
+                    </div>
                   </td>
                 </tr>
               </tbody>
@@ -499,7 +605,7 @@
           <button type="button" class="btn btn-xs" @click="activeLedgerModal = ''">✕</button>
         </div>
 
-        <!-- 设备台账表单 -->
+        <!-- 设备台账表单 (支持留空经纬度代表位置未知 — #17) -->
         <div v-if="activeLedgerModal === 'terminals'" class="form-grid">
           <div class="form-field">
             <label>设备名称</label>
@@ -516,24 +622,38 @@
             </select>
           </div>
           <div class="form-field">
-            <label>通讯协议类型</label>
-            <select class="select" v-model="terminalForm.protocolVersion">
-              <option value="14+4N">新版标准协议（带回执确认）</option>
-              <option value="10+4N">老设备兼容协议</option>
+            <label>绑定协议模板</label>
+            <select class="select" v-model="terminalForm.templateId" @change="onTerminalTemplateChange">
+              <option v-for="tpl in store.protocols" :key="tpl.id" :value="tpl.id">
+                {{ tpl.name }}（{{ tpl.versionType || tpl.version_type || '14+4N' }} · {{ tpl.id }}）
+              </option>
+              <option
+                v-if="terminalForm.templateId && !store.protocols.some((p) => p.id === terminalForm.templateId)"
+                :value="terminalForm.templateId"
+              >
+                {{ terminalForm.templateId }}（{{ terminalForm.protocolVersion }}）
+              </option>
             </select>
           </div>
           <div class="form-field">
-            <label>经度坐标</label>
-            <input class="input num-tabular" type="number" step="0.000001" v-model.number="terminalForm.lon" />
+            <label>通讯协议体制（随模板自动同步）</label>
+            <select class="select" v-model="terminalForm.protocolVersion" @change="onTerminalVersionChange">
+              <option value="14+4N">新版标准协议 14+4N（带回执确认）</option>
+              <option value="10+4N">老设备兼容协议 10+4N</option>
+            </select>
           </div>
           <div class="form-field">
-            <label>纬度坐标</label>
-            <input class="input num-tabular" type="number" step="0.000001" v-model.number="terminalForm.lat" />
+            <label>WGS-84 经度（未知可留空）</label>
+            <input class="input num-tabular" type="text" v-model.trim="terminalForm.lonInput" placeholder="如 120.1551，未知留空" />
+          </div>
+          <div class="form-field">
+            <label>WGS-84 纬度（未知可留空）</label>
+            <input class="input num-tabular" type="text" v-model.trim="terminalForm.latInput" placeholder="如 30.2741，未知留空" />
           </div>
           <div class="form-field" style="grid-column: 1 / -1">
             <label class="checkbox-row">
               <input type="checkbox" v-model="terminalForm.manualCoordOverride" />
-              <span>锁定以上人工校准坐标（勾选后不再被设备自动上报位置覆盖，适合地下井室等弱信号场景）</span>
+              <span>锁定人工校准坐标（勾选后不再被设备自动上报 GPS 覆盖，适用于地下井室等无信号点位）</span>
             </label>
           </div>
         </div>
@@ -557,8 +677,8 @@
           <div class="form-field">
             <label>所属管理片区</label>
             <select class="select" v-model="siteForm.siteGroup">
-              <option value="SITE_GROUP_A">一区站点（浙北片区）</option>
-              <option value="SITE_GROUP_B">二区站点（皖南片区）</option>
+              <option value="SITE_GROUP_A">一区站点 (SITE_GROUP_A)</option>
+              <option value="SITE_GROUP_B">二区站点 (SITE_GROUP_B)</option>
             </select>
           </div>
           <div class="form-field">
@@ -644,7 +764,7 @@
             <input class="input" v-model="newTableForm.displayName" placeholder="例如：出厂水水质监测表" />
           </div>
           <div class="form-field" style="grid-column: 1 / -1">
-            <label>内部英文表名（小写字母与下划线，例如 water_quality_log）</label>
+            <label>内部英文表名（小写字母开头，仅含小写字母、数字与下划线）</label>
             <input class="input code-text" v-model="newTableForm.tableName" placeholder="例如：water_quality_log" />
           </div>
         </div>
@@ -657,7 +777,7 @@
       </div>
     </div>
 
-    <!-- ==================== MODAL 3: 新增 / 修改字段弹窗 ==================== -->
+    <!-- ==================== MODAL 3: 新增 / 修改字段弹窗 (支持任意协议模板与命令码映射!) ==================== -->
     <div v-if="showColumnModal" class="modal-backdrop" @click.self="showColumnModal = false">
       <div class="modal-card">
         <div class="modal-header">
@@ -690,17 +810,36 @@
           </div>
           <div class="form-field">
             <label>计量单位（选填）</label>
-            <input class="input" v-model="colModalForm.unit" placeholder="例如：mg/L、℃、MPa" />
+            <input class="input" v-model="colModalForm.unit" placeholder="例如：mg/L、°C、MPa" />
           </div>
-          <div v-if="!isEditingColumn" class="form-field" style="grid-column: 1 / -1">
-            <label>自动关联设备上报数据项（选填）</label>
-            <select class="select" v-model="colModalForm.bindFieldKey">
-              <option value="">不关联（仅作为扩展或人工录入字段）</option>
-              <option v-for="f in availableProtocolFields" :key="f.fieldKey" :value="f.fieldKey">
-                关联设备上报项：{{ f.label }} ({{ f.fieldKey }})
-              </option>
-            </select>
-          </div>
+
+          <template v-if="!isEditingColumn">
+            <div class="form-field">
+              <label>关联协议模板（选填）</label>
+              <select class="select" v-model="colModalForm.templateId" @change="onColModalTemplateChange">
+                <option value="">不自动绑定协议</option>
+                <option v-for="p in store.protocols" :key="p.id" :value="p.id">
+                  [{{ p.versionType }}] {{ p.name }}
+                </option>
+              </select>
+            </div>
+            <div v-if="colModalForm.templateId" class="form-field">
+              <label>关联上报命令码</label>
+              <select class="select" v-model="colModalForm.cmdHex" @change="onColModalCmdChange">
+                <option v-for="c in colModalCommands" :key="c.cmdHex" :value="c.cmdHex">
+                  0x{{ c.cmdHex }} · {{ c.name }}
+                </option>
+              </select>
+            </div>
+            <div v-if="colModalForm.templateId" class="form-field" style="grid-column: 1 / -1">
+              <label>关联报文数据槽位</label>
+              <select class="select" v-model="colModalForm.bindFieldKey">
+                <option v-for="s in colModalSlots" :key="s.fieldKey" :value="s.fieldKey">
+                  {{ s.label }} ({{ s.fieldKey }})
+                </option>
+              </select>
+            </div>
+          </template>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn" @click="showColumnModal = false">取消</button>
@@ -709,7 +848,67 @@
       </div>
     </div>
 
-    <!-- ==================== MODAL 4: 存储规则设置弹窗 ==================== -->
+    <!-- ==================== MODAL 4: 任意协议模板与命令槽位映射弹窗 (#14, #32 item 3.5) ==================== -->
+    <div v-if="showMappingModal && activeTable" class="modal-backdrop" @click.self="showMappingModal = false">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3>绑定协议槽位入库映射 · {{ cleanTableDisplayName(activeTable) }}</h3>
+          <button type="button" class="btn btn-xs" @click="showMappingModal = false">✕</button>
+        </div>
+
+        <div class="form-grid">
+          <div class="form-field" style="grid-column: 1 / -1">
+            <label>源协议模板（支持任意新老或自建模板）</label>
+            <select class="select" v-model="mappingForm.templateId" @change="onMapTemplateChange">
+              <option v-for="p in store.protocols" :key="p.id" :value="p.id">
+                [{{ p.versionType }}] {{ p.name }} ({{ p.id }})
+              </option>
+            </select>
+          </div>
+
+          <div class="form-field">
+            <label>源命令码</label>
+            <select class="select" v-model="mappingForm.cmdHex" @change="onMapCmdChange">
+              <option v-for="c in mappingModalCommands" :key="c.cmdHex" :value="c.cmdHex">
+                0x{{ c.cmdHex }} · {{ c.name }}
+              </option>
+            </select>
+          </div>
+
+          <div class="form-field">
+            <label>报文数据项标识 (fieldKey)</label>
+            <select class="select" v-model="mappingForm.fieldKey">
+              <option v-for="s in mappingModalSlots" :key="s.fieldKey" :value="s.fieldKey">
+                {{ s.label }} ({{ s.fieldKey }})
+              </option>
+            </select>
+          </div>
+
+          <div class="form-field" style="grid-column: 1 / -1">
+            <label>写入目标列 ({{ activeTable.tableName }})</label>
+            <select class="select" v-model="mappingForm.targetColumn">
+              <option v-for="col in activeTable.columns" :key="col.colKey" :value="col.colKey">
+                {{ col.displayName }} ({{ col.colKey }})
+              </option>
+            </select>
+          </div>
+
+          <div class="form-field" style="grid-column: 1 / -1">
+            <label class="checkbox-row">
+              <input type="checkbox" v-model="mappingForm.syncToLedgerGps" />
+              <span>同时将该经纬度字段自动同步更新至「设备台账」最新位置（若台账未开启人工坐标锁定）</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn" @click="showMappingModal = false">取消</button>
+          <button type="button" class="btn btn-primary" @click="submitMappingModal">保存映射绑定</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== MODAL 5: 存储规则设置弹窗 ==================== -->
     <div v-if="showPolicyModal && activeTable" class="modal-backdrop" @click.self="showPolicyModal = false">
       <div class="modal-card">
         <div class="modal-header">
@@ -731,11 +930,11 @@
 
           <label class="checkbox-row">
             <input type="checkbox" v-model="activeTable.storagePolicy.onChangeEnabled" />
-            <span>数据大幅波动时立即保存（不等待定时周期）</span>
+            <span>同时开启变化超阈值立即补存（定时周期内发生短时突刺立即落盘）</span>
           </label>
 
           <div v-if="activeTable.storagePolicy.onChangeEnabled" class="form-field">
-            <label>触发立即保存的最小波动幅度</label>
+            <label>触发立即补存的最小变化幅度</label>
             <input
               type="number"
               step="0.01"
@@ -746,11 +945,11 @@
 
           <label class="checkbox-row">
             <input type="checkbox" v-model="activeTable.storagePolicy.onAlarmImmediate" />
-            <span>设备触发超限告警时立即保存现场记录</span>
+            <span>设备触发或恢复告警时立即保存记录</span>
           </label>
 
           <div class="form-field">
-            <label>历史数据保留天数</label>
+            <label>历史分区保留天数（默认 180 天）</label>
             <input
               type="number"
               min="7"
@@ -762,7 +961,7 @@
 
           <label class="checkbox-row">
             <input type="checkbox" v-model="activeTable.storagePolicy.offlineWalBackfill" />
-            <span>启用断网本地缓存（数据库临时中断时缓存数据，恢复后自动补传）</span>
+            <span>启用本地磁盘 WAL 断网缓存与恢复后幂等自动补传</span>
           </label>
         </div>
 
@@ -780,6 +979,10 @@ import { ref, reactive, computed, onMounted, watch } from 'vue';
 import {
   store,
   normalizeAddr,
+  hasTerminalCoords,
+  getCoordSourceLabel,
+  canEditNocodeConfig,
+  dynamicNumericMetrics,
   visibleProjects,
   visibleSites,
   visibleTerminals,
@@ -791,6 +994,7 @@ import {
   loadMaintenanceRecords,
   drillDownToTerminal,
   pushToast,
+  formatMetricNumber,
   formatDateTime
 } from '../store/platformStore.js';
 
@@ -813,6 +1017,11 @@ const entityTabs = [
   { key: 'maintenance_records', label: '检修记录' }
 ];
 
+const queryableTables = computed(() => {
+  if (store.nocodeTables.length > 0) return store.nocodeTables;
+  return [{ tableName: 'telemetry_records', displayName: '终端综合遥测历史主表', columns: [] }];
+});
+
 function cleanTableDisplayName(tbl) {
   return String(tbl?.displayName || tbl?.tableName || '')
     .replace(/\s*\(PG16[^)]*\)/gi, '')
@@ -820,7 +1029,7 @@ function cleanTableDisplayName(tbl) {
     .trim();
 }
 
-/* ==================== 1. 历史数据查询与导出 ==================== */
+/* ==================== 1. 历史数据查询与全量流式导出 (#13 — Zero Fake Fallback!) ==================== */
 const queryForm = reactive({
   tableName: 'telemetry_records',
   projectId: '',
@@ -830,26 +1039,37 @@ const queryForm = reactive({
   startTime: '',
   endTime: '',
   aggField: 'pressure',
-  sortDir: 'DESC',
-  limit: 120
+  sortDir: 'DESC'
 });
 
+const queryPage = ref(1);
+const queryPageSize = ref(20);
+const queryTotal = ref(0);
 const queryLoading = ref(false);
 const exportLoading = ref(false);
+const queryError = ref('');
 const queryRows = ref([]);
-const queryPage = ref(1);
-const QUERY_PAGE_SIZE = 12;
 
 const querySummary = reactive({
   count: 0,
-  avg: '-',
-  max: '-',
-  min: '-'
+  avg: '—',
+  max: '—',
+  min: '—'
+});
+
+const queryAggMetricOptions = computed(() => {
+  const tbl = store.nocodeTables.find((t) => t.tableName === queryForm.tableName);
+  const cols = (tbl?.columns || []).filter(
+    (c) => c.dataType === '数值' && !['lon', 'lat', 'alarm_code'].includes(c.colKey)
+  );
+  if (cols.length > 0) {
+    return cols.map((c) => ({ key: c.colKey, label: c.displayName, unit: c.unit || '' }));
+  }
+  return dynamicNumericMetrics.value;
 });
 
 const aggUnit = computed(() => {
-  const units = { pressure: 'MPa', temperature: '℃', flow_rate: 'm³/h', voltage: 'V' };
-  return units[queryForm.aggField] || '';
+  return queryAggMetricOptions.value.find((m) => m.key === queryForm.aggField)?.unit || '';
 });
 
 const BUILTIN_BASE_KEYS = new Set([
@@ -869,16 +1089,12 @@ const extraDynamicQueryCols = computed(() => {
   return tbl.columns.filter((c) => !BUILTIN_BASE_KEYS.has(c.colKey));
 });
 
-const queryTotalPages = computed(() => Math.max(1, Math.ceil(queryRows.value.length / QUERY_PAGE_SIZE)));
-const pagedQueryRows = computed(() => {
-  const start = (queryPage.value - 1) * QUERY_PAGE_SIZE;
-  return queryRows.value.slice(start, start + QUERY_PAGE_SIZE);
-});
+const queryTotalPages = computed(() => Math.max(1, Math.ceil(queryTotal.value / queryPageSize.value)));
 
 function friendlyTriggerReason(raw) {
   const s = String(raw || '').toLowerCase();
   if (s.includes('alarm')) return '告警立即保存';
-  if (s.includes('delta') || s.includes('change')) return '波动突变保存';
+  if (s.includes('delta') || s.includes('change')) return '波动超阈值补存';
   if (s.includes('wire') || s.includes('realtime')) return '实时上报保存';
   return '定时自动保存';
 }
@@ -889,10 +1105,38 @@ function applyTimeRangePreset() {
   if (queryForm.timeRange === '1h') queryForm.startTime = new Date(now - 3600 * 1000).toISOString();
   else if (queryForm.timeRange === '24h') queryForm.startTime = new Date(now - 24 * 3600 * 1000).toISOString();
   else if (queryForm.timeRange === '7d') queryForm.startTime = new Date(now - 7 * 24 * 3600 * 1000).toISOString();
-  else queryForm.startTime = '';
+  else {
+    queryForm.startTime = '';
+    queryForm.endTime = '';
+  }
 }
 
-function buildSameCriteriaPayload() {
+function onTimePresetChanged() {
+  applyTimeRangePreset();
+  queryPage.value = 1;
+  executeNoCodeQuery();
+}
+
+function onFilterCriteriaChanged() {
+  queryPage.value = 1;
+  if (!queryAggMetricOptions.value.some((m) => m.key === queryForm.aggField)) {
+    queryForm.aggField = queryAggMetricOptions.value[0]?.key || 'pressure';
+  }
+  executeNoCodeQuery();
+}
+
+function onSearchBtnClick() {
+  if (queryForm.timeRange !== 'all') applyTimeRangePreset();
+  queryPage.value = 1;
+  executeNoCodeQuery();
+}
+
+function goToQueryPage(nextPage) {
+  queryPage.value = Math.max(1, Math.min(queryTotalPages.value, nextPage));
+  executeNoCodeQuery();
+}
+
+function buildFilterCriteriaOnly() {
   return {
     tableName: queryForm.tableName,
     table: queryForm.tableName,
@@ -903,64 +1147,34 @@ function buildSameCriteriaPayload() {
     endTime: queryForm.endTime || undefined,
     aggField: queryForm.aggField,
     sortBy: 'recorded_at',
-    sortDir: queryForm.sortDir,
-    limit: queryForm.limit
+    sortDir: queryForm.sortDir
   };
 }
 
-function buildLocalFallbackQueryRows() {
-  let list = visibleTerminals.value.slice();
-  if (queryForm.projectId) list = list.filter((t) => String(t.projectId) === String(queryForm.projectId));
-  if (queryForm.siteId) list = list.filter((t) => String(t.siteId) === String(queryForm.siteId));
-  if (queryForm.deviceAddr) list = list.filter((t) => t.deviceAddr === queryForm.deviceAddr);
-
-  const rows = [];
-  for (const t of list) {
-    const siteName = findSiteName(t.siteId);
-    for (let k = 0; k < 2; k++) {
-      const ts = new Date(new Date(t.lastSeenAt || Date.now()).getTime() - k * 15000).toISOString();
-      rows.push({
-        recordedAt: ts,
-        deviceAddr: t.deviceAddr,
-        terminalName: t.name,
-        siteName,
-        temperature: Number((Number(t.latestMetrics?.temperature ?? 24) - k * 0.1).toFixed(2)),
-        pressure: Number((Number(t.latestMetrics?.pressure ?? 0.42) - k * 0.004).toFixed(3)),
-        flow_rate: Number((Number(t.latestMetrics?.flow_rate ?? 100) - k * 1.2).toFixed(1)),
-        voltage: Number(t.latestMetrics?.voltage ?? 24.0),
-        pump_running: Number(t.latestMetrics?.pump_running ?? 1),
-        lon: t.lon,
-        lat: t.lat,
-        dynamicVals: {},
-        triggerReason: t.alarmActive && k === 0 ? 'on_alarm' : 'periodic_15s'
-      });
-    }
-  }
-  rows.sort((a, b) =>
-    queryForm.sortDir === 'ASC'
-      ? a.recordedAt.localeCompare(b.recordedAt)
-      : b.recordedAt.localeCompare(a.recordedAt)
-  );
-  return rows;
-}
-
-function recomputeSummary(rows, serverSummary = null) {
+function applyServerSummary(rows, serverSummary = null, totalCount = 0) {
   const field = queryForm.aggField;
   const metricEntry = serverSummary?.metrics?.[field];
-  const nums = rows
-    .map((r) => Number(r[field] ?? r.dynamicVals?.[field]))
-    .filter((n) => Number.isFinite(n));
-  querySummary.count = serverSummary?.count ?? rows.length;
+  querySummary.count = totalCount;
+
   if (metricEntry && metricEntry.count > 0 && metricEntry.avg !== null && metricEntry.avg !== undefined) {
     querySummary.avg = Number(metricEntry.avg).toFixed(2);
     querySummary.max = Number(metricEntry.max).toFixed(2);
     querySummary.min = Number(metricEntry.min).toFixed(2);
     return;
   }
+  if (serverSummary?.avg !== undefined && serverSummary?.avg !== null) {
+    querySummary.avg = Number(serverSummary.avg).toFixed(2);
+    querySummary.max = serverSummary.max !== undefined ? Number(serverSummary.max).toFixed(2) : '—';
+    querySummary.min = serverSummary.min !== undefined ? Number(serverSummary.min).toFixed(2) : '—';
+    return;
+  }
+  const nums = rows
+    .map((r) => Number(r[field] ?? r.dynamicVals?.[field]))
+    .filter((n) => Number.isFinite(n));
   if (nums.length === 0) {
-    querySummary.avg = '-';
-    querySummary.max = '-';
-    querySummary.min = '-';
+    querySummary.avg = '—';
+    querySummary.max = '—';
+    querySummary.min = '—';
     return;
   }
   const sum = nums.reduce((a, b) => a + b, 0);
@@ -971,54 +1185,62 @@ function recomputeSummary(rows, serverSummary = null) {
 
 async function executeNoCodeQuery() {
   queryLoading.value = true;
-  queryPage.value = 1;
+  queryError.value = '';
   try {
-    const criteria = buildSameCriteriaPayload();
-    if (store.apiConnected) {
-      const res = await apiRequest('/api/v1/query/execute', {
-        method: 'POST',
-        body: criteria
-      });
-      const rawRows = Array.isArray(res) ? res : res?.rows || res?.items || res?.data || [];
-      if (rawRows.length > 0) {
-        queryRows.value = rawRows.map((r) => {
-          const rawAddr = r.deviceAddr ?? r.device_addr;
-          const normAddr = rawAddr ? normalizeAddr(rawAddr) : '';
-          const term = normAddr ? store.terminals.find((t) => t.deviceAddr === normAddr) : null;
-          const dyn = {};
-          for (const dc of extraDynamicQueryCols.value) {
-            dyn[dc.colKey] = r[dc.colKey] ?? r.metrics?.[dc.colKey] ?? '-';
-          }
-          return {
-            recordedAt: r.recordedAt || r.recorded_at || r.timestamp || new Date().toISOString(),
-            deviceAddr: normAddr || term?.deviceAddr || '-',
-            terminalName: r.terminalName || r.terminal_name || term?.name || '-',
-            siteName: r.siteName || r.site_name || findSiteName(r.siteId ?? r.site_id ?? term?.siteId),
-            temperature: r.temperature ?? r.metrics?.temperature ?? '-',
-            pressure: r.pressure ?? r.metrics?.pressure ?? '-',
-            flow_rate: r.flow_rate ?? r.flowRate ?? r.metrics?.flow_rate ?? '-',
-            voltage: r.voltage ?? r.metrics?.voltage ?? 24.0,
-            pump_running: r.pump_running ?? r.pumpRunning ?? 1,
-            lon: r.lon ?? term?.lon ?? '-',
-            lat: r.lat ?? term?.lat ?? '-',
-            dynamicVals: dyn,
-            triggerReason: r.triggerReason || r.trigger_reason || 'periodic_15s'
-          };
-        });
-        recomputeSummary(queryRows.value, res?.summary || res?.aggregations || null);
-        return;
+    const criteria = {
+      ...buildFilterCriteriaOnly(),
+      page: queryPage.value,
+      pageSize: queryPageSize.value,
+      limit: queryPageSize.value,
+      offset: (queryPage.value - 1) * queryPageSize.value
+    };
+    const res = await apiRequest('/api/v1/query/execute', {
+      method: 'POST',
+      body: criteria
+    });
+    const rawRows = Array.isArray(res) ? res : res?.rows || res?.items || res?.data || [];
+    const total = Number(
+      res?.total ?? res?.summary?.totalCount ?? res?.aggregations?.count ?? rawRows.length
+    );
+    queryTotal.value = total;
+
+    queryRows.value = rawRows.map((r) => {
+      const rawAddr = r.deviceAddr ?? r.device_addr;
+      const normAddr = rawAddr ? normalizeAddr(rawAddr) : '';
+      const term = normAddr ? store.terminals.find((t) => t.deviceAddr === normAddr) : null;
+      const dyn = {};
+      for (const dc of extraDynamicQueryCols.value) {
+        dyn[dc.colKey] = r[dc.colKey] ?? r.metrics?.[dc.colKey] ?? '—';
       }
-      if (Array.isArray(rawRows) && rawRows.length === 0) {
-        queryRows.value = [];
-        recomputeSummary([], res?.summary || res?.aggregations || { count: 0 });
-        return;
-      }
-    }
-    queryRows.value = buildLocalFallbackQueryRows();
-    recomputeSummary(queryRows.value);
-  } catch {
-    queryRows.value = buildLocalFallbackQueryRows();
-    recomputeSummary(queryRows.value);
+      const rawPump = r.pump_running ?? r.pumpRunning ?? r.metrics?.pump_running;
+      return {
+        id: r.id,
+        recordedAt: r.recordedAt || r.recorded_at || r.timestamp || '',
+        deviceAddr: normAddr || term?.deviceAddr || '-',
+        terminalName: r.terminalName || r.terminal_name || term?.name || '-',
+        siteName: r.siteName || r.site_name || findSiteName(r.siteId ?? r.site_id ?? term?.siteId),
+        temperature: r.temperature ?? r.metrics?.temperature ?? null,
+        pressure: r.pressure ?? r.metrics?.pressure ?? null,
+        flow_rate: r.flow_rate ?? r.flowRate ?? r.metrics?.flow_rate ?? null,
+        voltage: r.voltage ?? r.metrics?.voltage ?? null,
+        pump_running: rawPump === null || rawPump === undefined ? null : Boolean(Number(rawPump)),
+        lon: r.lon ?? null,
+        lat: r.lat ?? null,
+        dynamicVals: dyn,
+        triggerReason: r.triggerReason || r.trigger_reason || 'periodic'
+      };
+    });
+
+    applyServerSummary(queryRows.value, res?.summary || res?.aggregations || null, total);
+  } catch (err) {
+    // ZERO synthetic fallback rows on error! (#13)
+    queryError.value = err.message || '历史数据查询失败';
+    queryRows.value = [];
+    queryTotal.value = 0;
+    querySummary.count = 0;
+    querySummary.avg = '—';
+    querySummary.max = '—';
+    querySummary.min = '—';
   } finally {
     queryLoading.value = false;
   }
@@ -1026,72 +1248,36 @@ async function executeNoCodeQuery() {
 
 async function exportSameCriteriaCsv() {
   exportLoading.value = true;
+  queryError.value = '';
   try {
-    const criteria = buildSameCriteriaPayload();
-    let blob = null;
-    if (store.apiConnected) {
-      blob = await apiRequest('/api/v1/query/export', {
-        method: 'POST',
-        body: criteria,
-        expectBlob: true
-      }).catch(() => null);
-    }
-
-    if (!blob) {
-      if (queryRows.value.length === 0) {
-        queryRows.value = buildLocalFallbackQueryRows();
-        recomputeSummary(queryRows.value);
-      }
-      const headers = [
-        '记录时间',
-        '设备编号',
-        '设备名称',
-        '所属站点',
-        '设备温度(℃)',
-        '出水压力(MPa)',
-        '瞬时流量(m3/h)',
-        '水泵状态',
-        '经度',
-        '纬度',
-        '保存方式'
-      ];
-      const lines = [headers.join(',')];
-      for (const r of queryRows.value) {
-        lines.push(
-          [
-            formatDateTime(r.recordedAt),
-            r.deviceAddr,
-            `"${String(r.terminalName).replace(/"/g, '""')}"`,
-            `"${String(r.siteName).replace(/"/g, '""')}"`,
-            r.temperature,
-            r.pressure,
-            r.flow_rate,
-            r.pump_running ? '运行中' : '已停机',
-            r.lon,
-            r.lat,
-            friendlyTriggerReason(r.triggerReason)
-          ].join(',')
-        );
-      }
-      blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
-    }
+    // Send filter criteria WITHOUT limit/offset/pageSize so backend streams ALL matching rows! (#13)
+    const criteria = buildFilterCriteriaOnly();
+    const blob = await apiRequest('/api/v1/query/export', {
+      method: 'POST',
+      body: criteria,
+      expectBlob: true
+    });
 
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
     a.href = url;
-    a.download = `历史监测数据_${stamp}.csv`;
+    a.download = `${queryForm.tableName}_${stamp}.csv`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-    pushToast(`已导出 ${querySummary.count} 条记录，可直接用 Excel 打开`, 'success');
+    pushToast(`同口径全量导出完成（共 ${queryTotal.value} 条匹配记录）`, 'success');
+  } catch (err) {
+    // ZERO synthetic CSV fallback on export failure! (#13)
+    queryError.value = `导出失败：${err.message}`;
+    pushToast(`导出失败：${err.message}`, 'error');
   } finally {
     exportLoading.value = false;
   }
 }
 
-/* ==================== 2. 项目与设备台账 (Modal CRUD) ==================== */
+/* ==================== 2. 项目与设备台账 (Modal CRUD + Nullable GPS) ==================== */
 const activeLedgerModal = ref('');
 const ledgerKeyword = ref('');
 const terminalPage = ref(1);
@@ -1103,14 +1289,15 @@ const terminalForm = reactive({
   id: null,
   deviceAddr: '',
   name: '',
-  siteId: 101,
+  siteId: 1,
+  templateId: 'tpl-14n-default',
   protocolVersion: '14+4N',
-  lon: 120.1551,
-  lat: 30.2741,
+  lonInput: '',
+  latInput: '',
   manualCoordOverride: false
 });
 const maintForm = reactive({
-  deviceAddr: visibleTerminals.value[0]?.deviceAddr || '0x0101',
+  deviceAddr: '',
   maintainer: '张工',
   recordType: '日常巡检',
   summary: ''
@@ -1176,6 +1363,32 @@ function findProjectName(pid) {
 function findSiteName(sid) {
   return store.sites.find((s) => Number(s.id) === Number(sid))?.name || `站点 #${sid}`;
 }
+function findProtocolTemplateName(tplId) {
+  return store.protocols.find((p) => p.id === tplId)?.name || tplId;
+}
+function onTerminalTemplateChange() {
+  const chosen = store.protocols.find((p) => p.id === terminalForm.templateId);
+  if (chosen) {
+    terminalForm.protocolVersion = chosen.versionType || chosen.version_type || '14+4N';
+  }
+}
+function onTerminalVersionChange() {
+  const currentTpl = store.protocols.find((p) => p.id === terminalForm.templateId);
+  const currentVer = currentTpl?.versionType || currentTpl?.version_type;
+  if (currentVer !== terminalForm.protocolVersion) {
+    const matched =
+      store.protocols.find(
+        (p) =>
+          (p.versionType || p.version_type) === terminalForm.protocolVersion &&
+          (p.id === 'tpl-14n-default' || p.id === 'tpl-10n-legacy')
+      ) || store.protocols.find((p) => (p.versionType || p.version_type) === terminalForm.protocolVersion);
+    if (matched) {
+      terminalForm.templateId = matched.id;
+    } else {
+      terminalForm.templateId = terminalForm.protocolVersion === '10+4N' ? 'tpl-10n-legacy' : 'tpl-14n-default';
+    }
+  }
+}
 function findTerminalAddr(tid) {
   return store.terminals.find((t) => Number(t.id) === Number(tid))?.deviceAddr || `#${tid}`;
 }
@@ -1198,14 +1411,16 @@ function countTerminalsForSite(sid) {
 function openLedgerCreateModal() {
   const tab = store.ledgerEntityTab;
   if (tab === 'terminals') {
+    const defaultTpl = store.protocols.find((p) => p.id === 'tpl-14n-default') || store.protocols[0];
     Object.assign(terminalForm, {
       id: null,
       deviceAddr: '',
       name: '',
-      siteId: visibleSites.value[0]?.id || 101,
-      protocolVersion: '14+4N',
-      lon: 120.1551,
-      lat: 30.2741,
+      siteId: visibleSites.value[0]?.id || 1,
+      templateId: defaultTpl?.id || 'tpl-14n-default',
+      protocolVersion: defaultTpl?.versionType || defaultTpl?.version_type || '14+4N',
+      lonInput: '',
+      latInput: '',
       manualCoordOverride: false
     });
   } else if (tab === 'sites') {
@@ -1222,8 +1437,8 @@ function openLedgerCreateModal() {
     Object.assign(projectForm, { id: null, code: '', name: '', region: '', ownerOrg: '', remark: '' });
   } else {
     Object.assign(maintForm, {
-      deviceAddr: visibleTerminals.value[0]?.deviceAddr || '0x0101',
-      maintainer: '张工',
+      deviceAddr: visibleTerminals.value[0]?.deviceAddr || '',
+      maintainer: store.authUser?.displayName || '张工',
       recordType: '日常巡检',
       summary: ''
     });
@@ -1232,14 +1447,17 @@ function openLedgerCreateModal() {
 }
 
 function openTerminalEditModal(t) {
+  const resolvedTplId = t.templateId || (t.protocolVersion === '10+4N' ? 'tpl-10n-legacy' : 'tpl-14n-default');
+  const chosenTpl = store.protocols.find((p) => p.id === resolvedTplId);
   Object.assign(terminalForm, {
     id: t.id,
     deviceAddr: t.deviceAddr,
     name: t.name,
     siteId: t.siteId,
-    protocolVersion: t.protocolVersion,
-    lon: t.lon,
-    lat: t.lat,
+    templateId: resolvedTplId,
+    protocolVersion: chosenTpl?.versionType || chosenTpl?.version_type || t.protocolVersion || '14+4N',
+    lonInput: hasTerminalCoords(t) ? String(t.lon) : '',
+    latInput: hasTerminalCoords(t) ? String(t.lat) : '',
     manualCoordOverride: t.manualCoordOverride
   });
   activeLedgerModal.value = 'terminals';
@@ -1268,21 +1486,12 @@ async function saveProject() {
     return;
   }
   try {
-    if (store.apiConnected) {
-      if (projectForm.id) {
-        await apiRequest(`/api/v1/ledgers/projects/${projectForm.id}`, { method: 'PUT', body: projectForm });
-      } else {
-        await apiRequest('/api/v1/ledgers/projects', { method: 'POST', body: projectForm });
-      }
-      await refreshAllData();
+    if (projectForm.id) {
+      await apiRequest(`/api/v1/ledgers/projects/${projectForm.id}`, { method: 'PUT', body: projectForm });
     } else {
-      if (projectForm.id) {
-        const idx = store.projects.findIndex((p) => p.id === projectForm.id);
-        if (idx >= 0) store.projects.splice(idx, 1, { ...projectForm });
-      } else {
-        store.projects.push({ ...projectForm, id: Date.now() % 10000 });
-      }
+      await apiRequest('/api/v1/ledgers/projects', { method: 'POST', body: projectForm });
     }
+    await refreshAllData();
     activeLedgerModal.value = '';
     pushToast('项目信息已保存', 'success');
   } catch (err) {
@@ -1296,21 +1505,12 @@ async function saveSite() {
     return;
   }
   try {
-    if (store.apiConnected) {
-      if (siteForm.id) {
-        await apiRequest(`/api/v1/ledgers/sites/${siteForm.id}`, { method: 'PUT', body: siteForm });
-      } else {
-        await apiRequest('/api/v1/ledgers/sites', { method: 'POST', body: siteForm });
-      }
-      await refreshAllData();
+    if (siteForm.id) {
+      await apiRequest(`/api/v1/ledgers/sites/${siteForm.id}`, { method: 'PUT', body: siteForm });
     } else {
-      if (siteForm.id) {
-        const idx = store.sites.findIndex((s) => s.id === siteForm.id);
-        if (idx >= 0) store.sites.splice(idx, 1, { ...siteForm });
-      } else {
-        store.sites.push({ ...siteForm, id: Date.now() % 10000 });
-      }
+      await apiRequest('/api/v1/ledgers/sites', { method: 'POST', body: siteForm });
     }
+    await refreshAllData();
     activeLedgerModal.value = '';
     pushToast('站点信息已保存', 'success');
   } catch (err) {
@@ -1323,59 +1523,52 @@ async function saveTerminal() {
     pushToast('请填写设备名称与设备编号', 'error');
     return;
   }
+  const hasLon = terminalForm.lonInput !== '';
+  const hasLat = terminalForm.latInput !== '';
+  if (hasLon !== hasLat) {
+    pushToast('经度与纬度须同时填写，或同时留空表示位置未知', 'error');
+    return;
+  }
+  const parsedLon = hasLon ? Number(terminalForm.lonInput) : null;
+  const parsedLat = hasLat ? Number(terminalForm.latInput) : null;
+  if (hasLon && (!Number.isFinite(parsedLon) || !Number.isFinite(parsedLat))) {
+    pushToast('请输入合法的经纬度数字', 'error');
+    return;
+  }
+
   const siteObj = store.sites.find((s) => Number(s.id) === Number(terminalForm.siteId)) || visibleSites.value[0];
+  const chosenTpl = store.protocols.find((p) => p.id === terminalForm.templateId);
+  const resolvedTemplateId =
+    terminalForm.templateId ||
+    (terminalForm.protocolVersion === '10+4N' ? 'tpl-10n-legacy' : 'tpl-14n-default');
+  const resolvedProtoVer =
+    chosenTpl?.versionType ||
+    chosenTpl?.version_type ||
+    terminalForm.protocolVersion ||
+    '14+4N';
   const payload = {
-    ...terminalForm,
+    id: terminalForm.id,
+    deviceAddr: normalizeAddr(terminalForm.deviceAddr),
+    name: terminalForm.name.trim(),
+    siteId: terminalForm.siteId,
     projectId: siteObj?.projectId ?? 1,
-    siteGroup: siteObj?.siteGroup ?? 'SITE_GROUP_A'
+    siteGroup: siteObj?.siteGroup ?? 'SITE_GROUP_A',
+    protocolVersion: resolvedProtoVer,
+    templateId: resolvedTemplateId,
+    lon: parsedLon,
+    lat: parsedLat,
+    manualCoordOverride: Boolean(hasLon && terminalForm.manualCoordOverride)
   };
   try {
-    if (store.apiConnected) {
-      if (terminalForm.id) {
-        await apiRequest(`/api/v1/ledgers/terminals/${encodeURIComponent(terminalForm.id)}`, {
-          method: 'PUT',
-          body: payload
-        });
-      } else {
-        await apiRequest('/api/v1/ledgers/terminals', { method: 'POST', body: payload });
-      }
-      await refreshAllData();
+    if (terminalForm.id) {
+      await apiRequest(`/api/v1/ledgers/terminals/${encodeURIComponent(terminalForm.id)}`, {
+        method: 'PUT',
+        body: payload
+      });
     } else {
-      const existing = store.terminals.find(
-        (t) => t.id === terminalForm.id || t.deviceAddr === normalizeAddr(terminalForm.deviceAddr)
-      );
-      if (existing) {
-        Object.assign(existing, {
-          name: terminalForm.name,
-          siteId: terminalForm.siteId,
-          siteGroup: payload.siteGroup,
-          protocolVersion: terminalForm.protocolVersion,
-          lon: Number(terminalForm.lon),
-          lat: Number(terminalForm.lat),
-          manualCoordOverride: terminalForm.manualCoordOverride,
-          locationUpdatedAt: new Date().toISOString()
-        });
-      } else {
-        store.terminals.unshift({
-          id: Date.now() % 100000,
-          deviceAddr: normalizeAddr(terminalForm.deviceAddr),
-          name: terminalForm.name.trim(),
-          projectId: payload.projectId,
-          siteId: payload.siteId,
-          siteGroup: payload.siteGroup,
-          protocolVersion: terminalForm.protocolVersion,
-          lon: Number(terminalForm.lon),
-          lat: Number(terminalForm.lat),
-          coordSystem: 'WGS84',
-          manualCoordOverride: terminalForm.manualCoordOverride,
-          locationUpdatedAt: new Date().toISOString(),
-          onlineStatus: 'online',
-          alarmActive: false,
-          lastSeenAt: new Date().toISOString(),
-          latestMetrics: { temperature: 24.1, pressure: 0.41, flow_rate: 105, voltage: 24.0, pump_running: 1 }
-        });
-      }
+      await apiRequest('/api/v1/ledgers/terminals', { method: 'POST', body: payload });
     }
+    await refreshAllData();
     activeLedgerModal.value = '';
     pushToast('设备台账及位置信息已保存', 'success');
   } catch (err) {
@@ -1389,26 +1582,20 @@ async function saveMaintenanceRecord() {
     return;
   }
   const term = visibleTerminals.value.find((t) => t.deviceAddr === maintForm.deviceAddr) || visibleTerminals.value[0];
-  const payload = {
-    terminalId: term?.id,
-    deviceAddr: term?.deviceAddr,
-    siteId: term?.siteId,
-    maintainer: maintForm.maintainer.trim() || store.currentAccount,
-    recordType: maintForm.recordType,
-    summary: maintForm.summary.trim(),
-    handledAt: new Date().toISOString()
-  };
   try {
-    if (store.apiConnected) {
-      await apiRequest('/api/v1/ledgers/maintenance_records', { method: 'POST', body: payload });
-      await loadMaintenanceRecords();
-    } else {
-      store.maintenanceRecords.unshift({
-        id: Date.now() % 100000,
-        ...payload,
-        siteGroup: term?.siteGroup || 'SITE_GROUP_A'
-      });
-    }
+    await apiRequest('/api/v1/ledgers/maintenance_records', {
+      method: 'POST',
+      body: {
+        terminalId: term?.id,
+        deviceAddr: term?.deviceAddr,
+        siteId: term?.siteId,
+        maintainer: maintForm.maintainer.trim() || store.authUser?.displayName || '值班员',
+        recordType: maintForm.recordType,
+        summary: maintForm.summary.trim(),
+        handledAt: new Date().toISOString()
+      }
+    });
+    await loadMaintenanceRecords();
     activeLedgerModal.value = '';
     pushToast('检修记录已登记保存', 'success');
   } catch (err) {
@@ -1418,30 +1605,19 @@ async function saveMaintenanceRecord() {
 
 async function deleteEntity(entity, id) {
   try {
-    if (store.apiConnected) {
-      await apiRequest(`/api/v1/ledgers/${entity}/${encodeURIComponent(id)}`, { method: 'DELETE' });
-      await refreshAllData();
-    } else {
-      const targetMap = {
-        projects: store.projects,
-        sites: store.sites,
-        terminals: store.terminals,
-        maintenance_records: store.maintenanceRecords
-      };
-      const arr = targetMap[entity];
-      const idx = arr?.findIndex((x) => x.id === id);
-      if (idx >= 0) arr.splice(idx, 1);
-    }
+    await apiRequest(`/api/v1/ledgers/${entity}/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await refreshAllData();
     pushToast('记录已删除', 'info');
   } catch (err) {
     pushToast(`删除失败：${err.message}`, 'error');
   }
 }
 
-/* ==================== 3. 表结构与存储策略 (Modals) ==================== */
+/* ==================== 3. 表结构、多模板槽位映射与存储策略 (#14, #32 item 3.5) ==================== */
 const activeTableName = ref(store.nocodeTables[0]?.tableName || 'telemetry_records');
 const showCreateTableModal = ref(false);
 const showColumnModal = ref(false);
+const showMappingModal = ref(false);
 const showPolicyModal = ref(false);
 const isEditingColumn = ref(false);
 const creatingTable = ref(false);
@@ -1452,25 +1628,71 @@ const colModalForm = reactive({
   displayName: '',
   dataType: '数值',
   unit: '',
+  templateId: '',
+  cmdHex: '',
   bindFieldKey: ''
+});
+
+const mappingForm = reactive({
+  templateId: '',
+  cmdHex: '',
+  fieldKey: '',
+  targetColumn: '',
+  syncToLedgerGps: false
 });
 
 const activeTable = computed(() => {
   return store.nocodeTables.find((t) => t.tableName === activeTableName.value) || store.nocodeTables[0] || null;
 });
 
-const availableProtocolFields = computed(() => {
-  const tpl = store.protocols[0];
-  const slots = [];
-  for (const cmd of tpl?.commands || []) {
-    if (cmd.direction === 'uplink') {
-      for (const s of cmd.slots || []) {
-        slots.push({ fieldKey: s.fieldKey, label: s.label, cmdHex: cmd.cmdHex, templateId: tpl.id });
-      }
+watch(
+  () => store.nocodeTables,
+  (tbls) => {
+    if (tbls.length > 0 && !tbls.some((t) => t.tableName === activeTableName.value)) {
+      activeTableName.value = tbls[0].tableName;
     }
   }
-  return slots;
+);
+
+/* Dynamic template -> command -> slot selectors (supports ALL templates & commands!) */
+const colModalCommands = computed(() => {
+  const tpl = store.protocols.find((p) => p.id === colModalForm.templateId);
+  return tpl?.commands || [];
 });
+
+const colModalSlots = computed(() => {
+  const cmd = colModalCommands.value.find((c) => c.cmdHex === colModalForm.cmdHex) || colModalCommands.value[0];
+  return cmd?.slots || [];
+});
+
+function onColModalTemplateChange() {
+  const cmds = colModalCommands.value;
+  colModalForm.cmdHex = cmds[0]?.cmdHex || '';
+  onColModalCmdChange();
+}
+
+function onColModalCmdChange() {
+  colModalForm.bindFieldKey = colModalSlots.value[0]?.fieldKey || '';
+}
+
+const mappingModalCommands = computed(() => {
+  const tpl = store.protocols.find((p) => p.id === mappingForm.templateId);
+  return tpl?.commands || [];
+});
+
+const mappingModalSlots = computed(() => {
+  const cmd = mappingModalCommands.value.find((c) => c.cmdHex === mappingForm.cmdHex) || mappingModalCommands.value[0];
+  return cmd?.slots || [];
+});
+
+function onMapTemplateChange() {
+  mappingForm.cmdHex = mappingModalCommands.value[0]?.cmdHex || '';
+  onMapCmdChange();
+}
+
+function onMapCmdChange() {
+  mappingForm.fieldKey = mappingModalSlots.value[0]?.fieldKey || '';
+}
 
 function friendlyDataType(dt) {
   const map = {
@@ -1483,43 +1705,91 @@ function friendlyDataType(dt) {
   return map[dt] || dt || '小数 / 数值';
 }
 
-function findBindingForColumn(tableName, colKey) {
-  const found = store.mappings.find((m) => m.targetTable === tableName && m.targetColumn === colKey);
-  return found ? found.fieldKey : '';
+function getMappingsForColumn(tableName, colKey) {
+  return store.mappings.filter((m) => m.targetTable === tableName && m.targetColumn === colKey);
 }
 
 function openAddColumnModal() {
+  if (!canEditNocodeConfig.value) return;
   isEditingColumn.value = false;
   Object.assign(colModalForm, {
     colKey: '',
     displayName: '',
     dataType: '数值',
     unit: '',
+    templateId: '',
+    cmdHex: '',
     bindFieldKey: ''
   });
   showColumnModal.value = true;
 }
 
 function openEditColumnModal(col) {
+  if (!canEditNocodeConfig.value) return;
   isEditingColumn.value = true;
   Object.assign(colModalForm, {
     colKey: col.colKey,
     displayName: col.displayName,
     dataType: col.dataType || '数值',
     unit: col.unit || '',
+    templateId: '',
+    cmdHex: '',
     bindFieldKey: ''
   });
   showColumnModal.value = true;
 }
 
-function openPolicyModal() {
-  showPolicyModal.value = true;
+function openMappingModal(preselectedColKey = '') {
+  if (!canEditNocodeConfig.value || !activeTable.value) return;
+  const firstTpl = store.protocols[0];
+  mappingForm.templateId = firstTpl?.id || 'tpl-14n-default';
+  mappingForm.cmdHex = firstTpl?.commands?.[0]?.cmdHex || '0001';
+  mappingForm.fieldKey = firstTpl?.commands?.[0]?.slots?.[0]?.fieldKey || 'temperature';
+  mappingForm.targetColumn = preselectedColKey || activeTable.value.columns?.[0]?.colKey || '';
+  mappingForm.syncToLedgerGps = mappingForm.targetColumn === 'lon' || mappingForm.targetColumn === 'lat';
+  showMappingModal.value = true;
+}
+
+async function submitMappingModal() {
+  if (!activeTable.value || !mappingForm.templateId || !mappingForm.cmdHex || !mappingForm.fieldKey || !mappingForm.targetColumn) {
+    pushToast('请完整选择源协议模板、命令码、槽位与目标字段列', 'error');
+    return;
+  }
+  try {
+    await apiRequest('/api/v1/mappings', {
+      method: 'POST',
+      body: {
+        templateId: mappingForm.templateId,
+        cmdHex: mappingForm.cmdHex.replace(/^0x/i, ''),
+        fieldKey: mappingForm.fieldKey,
+        targetTable: activeTable.value.tableName,
+        targetColumn: mappingForm.targetColumn,
+        syncToLedgerGps: Boolean(mappingForm.syncToLedgerGps)
+      }
+    });
+    await loadNocodeTablesAndMappings();
+    showMappingModal.value = false;
+    pushToast(`已绑定映射：${mappingForm.templateId}/0x${mappingForm.cmdHex}.${mappingForm.fieldKey} → ${activeTable.value.tableName}.${mappingForm.targetColumn}`, 'success');
+  } catch (err) {
+    pushToast(`绑定映射失败：${err.message}`, 'error');
+  }
+}
+
+async function handleDeleteMapping(mappingId) {
+  if (!canEditNocodeConfig.value) return;
+  try {
+    await apiRequest(`/api/v1/mappings/${encodeURIComponent(mappingId)}`, { method: 'DELETE' });
+    await loadNocodeTablesAndMappings();
+    pushToast('已解除字段映射', 'info');
+  } catch (err) {
+    pushToast(`解除映射失败：${err.message}`, 'error');
+  }
 }
 
 async function handleCreateTable() {
   const cleanName = newTableForm.tableName.trim().toLowerCase();
-  if (!/^[a-z][a-z0-9_]{2,40}$/.test(cleanName)) {
-    pushToast('内部英文表名须以小写字母开头，仅含小写字母、数字与下划线', 'error');
+  if (!/^[a-z][a-z0-9_]{1,47}$/.test(cleanName)) {
+    pushToast('内部英文表名须以小写字母开头，仅含小写字母、数字与下划线 (2~48位)', 'error');
     return;
   }
   if (!newTableForm.displayName.trim()) {
@@ -1534,25 +1804,19 @@ async function handleCreateTable() {
       storagePolicy: {
         mode: 'periodic',
         periodicIntervalSec: 15,
+        intervalSec: 15,
         onChangeEnabled: true,
         deltaThreshold: 0.05,
+        defaultDeltaThreshold: 0.05,
         onAlarmImmediate: true,
+        alarmImmediate: true,
         retentionDays: 180,
-        offlineWalBackfill: true
+        offlineWalBackfill: true,
+        walEnabled: true
       }
     };
-    if (store.apiConnected) {
-      await apiRequest('/api/v1/nocode/tables', { method: 'POST', body: payload });
-      await loadNocodeTablesAndMappings();
-    } else {
-      store.nocodeTables.push({
-        tableName: cleanName,
-        displayName: newTableForm.displayName.trim(),
-        isSystem: false,
-        storagePolicy: payload.storagePolicy,
-        columns: [{ colKey: 'metric_value', displayName: '默认监测值', dataType: '数值', unit: '', sortOrder: 1 }]
-      });
-    }
+    await apiRequest('/api/v1/nocode/tables', { method: 'POST', body: payload });
+    await loadNocodeTablesAndMappings();
     activeTableName.value = cleanName;
     newTableForm.tableName = '';
     newTableForm.displayName = '';
@@ -1574,27 +1838,18 @@ async function submitColumnModal() {
 
   if (isEditingColumn.value) {
     try {
-      if (store.apiConnected) {
-        await apiRequest(
-          `/api/v1/nocode/tables/${encodeURIComponent(activeTable.value.tableName)}/columns/${encodeURIComponent(colModalForm.colKey)}`,
-          {
-            method: 'PATCH',
-            body: {
-              displayName: colModalForm.displayName.trim(),
-              dataType: businessTypeToBackendType(colModalForm.dataType),
-              unit: colModalForm.unit.trim()
-            }
+      await apiRequest(
+        `/api/v1/nocode/tables/${encodeURIComponent(activeTable.value.tableName)}/columns/${encodeURIComponent(colModalForm.colKey)}`,
+        {
+          method: 'PATCH',
+          body: {
+            displayName: colModalForm.displayName.trim(),
+            dataType: businessTypeToBackendType(colModalForm.dataType),
+            unit: colModalForm.unit.trim()
           }
-        );
-        await loadNocodeTablesAndMappings();
-      } else {
-        const target = activeTable.value.columns.find((c) => c.colKey === colModalForm.colKey);
-        if (target) {
-          target.displayName = colModalForm.displayName.trim();
-          target.dataType = colModalForm.dataType;
-          target.unit = colModalForm.unit.trim();
         }
-      }
+      );
+      await loadNocodeTablesAndMappings();
       showColumnModal.value = false;
       pushToast('字段信息已更新', 'success');
     } catch (err) {
@@ -1604,58 +1859,37 @@ async function submitColumnModal() {
   }
 
   const colKey = colModalForm.colKey.trim().toLowerCase();
-  if (!/^[a-z][a-z0-9_]{1,40}$/.test(colKey)) {
+  if (!/^[a-z][a-z0-9_]{1,47}$/.test(colKey)) {
     pushToast('内部英文标识须以小写字母开头，仅含小写字母、数字与下划线', 'error');
     return;
   }
   try {
-    const payload = {
-      colKey,
-      displayName: colModalForm.displayName.trim(),
-      dataType: businessTypeToBackendType(colModalForm.dataType),
-      unit: colModalForm.unit.trim(),
-      bindFieldKey: colModalForm.bindFieldKey || undefined
-    };
-    if (store.apiConnected) {
-      await apiRequest(`/api/v1/nocode/tables/${encodeURIComponent(activeTable.value.tableName)}/columns`, {
-        method: 'POST',
-        body: payload
-      });
-      if (colModalForm.bindFieldKey) {
-        const refField = availableProtocolFields.value.find((f) => f.fieldKey === colModalForm.bindFieldKey);
-        await apiRequest('/api/v1/mappings', {
-          method: 'POST',
-          body: {
-            templateId: refField?.templateId || 'tpl-14n-default',
-            cmdHex: refField?.cmdHex || '0001',
-            fieldKey: colModalForm.bindFieldKey,
-            targetTable: activeTable.value.tableName,
-            targetColumn: colKey,
-            syncToLedgerGps: colKey === 'lon' || colKey === 'lat'
-          }
-        }).catch(() => {});
-      }
-      await loadNocodeTablesAndMappings();
-    } else {
-      activeTable.value.columns.push({
+    await apiRequest(`/api/v1/nocode/tables/${encodeURIComponent(activeTable.value.tableName)}/columns`, {
+      method: 'POST',
+      body: {
         colKey,
         displayName: colModalForm.displayName.trim(),
-        dataType: colModalForm.dataType,
+        dataType: businessTypeToBackendType(colModalForm.dataType),
         unit: colModalForm.unit.trim(),
-        sortOrder: activeTable.value.columns.length + 1
-      });
-      if (colModalForm.bindFieldKey) {
-        store.mappings.push({
-          id: Date.now(),
-          templateId: 'tpl-14n-default',
-          cmdHex: '0001',
+        templateId: colModalForm.templateId || undefined,
+        cmdHex: colModalForm.cmdHex || undefined,
+        bindFieldKey: colModalForm.bindFieldKey || undefined
+      }
+    });
+    if (colModalForm.templateId && colModalForm.cmdHex && colModalForm.bindFieldKey) {
+      await apiRequest('/api/v1/mappings', {
+        method: 'POST',
+        body: {
+          templateId: colModalForm.templateId,
+          cmdHex: colModalForm.cmdHex.replace(/^0x/i, ''),
           fieldKey: colModalForm.bindFieldKey,
           targetTable: activeTable.value.tableName,
           targetColumn: colKey,
-          syncToLedgerGps: false
-        });
-      }
+          syncToLedgerGps: colKey === 'lon' || colKey === 'lat'
+        }
+      }).catch(() => {});
     }
+    await loadNocodeTablesAndMappings();
     showColumnModal.value = false;
     pushToast(`已新增字段「${colModalForm.displayName}」`, 'success');
   } catch (err) {
@@ -1669,36 +1903,38 @@ async function saveStoragePolicy() {
     const sp = activeTable.value.storagePolicy;
     const dualCompatPolicy = {
       ...sp,
+      mode: 'periodic',
+      periodicIntervalSec: Number(sp.periodicIntervalSec ?? 15),
       intervalSec: Number(sp.periodicIntervalSec ?? 15),
+      onChangeEnabled: Boolean(sp.onChangeEnabled),
+      deltaThreshold: Number(sp.deltaThreshold ?? 0.05),
       defaultDeltaThreshold: Number(sp.deltaThreshold ?? 0.05),
+      onAlarmImmediate: Boolean(sp.onAlarmImmediate),
       alarmImmediate: Boolean(sp.onAlarmImmediate),
+      retentionDays: Number(sp.retentionDays ?? 180),
+      offlineWalBackfill: Boolean(sp.offlineWalBackfill),
       walEnabled: Boolean(sp.offlineWalBackfill)
     };
-    if (store.apiConnected) {
-      await apiRequest(`/api/v1/nocode/tables/${encodeURIComponent(activeTable.value.tableName)}/policy`, {
-        method: 'PUT',
-        body: dualCompatPolicy
-      });
-    }
+    await apiRequest(`/api/v1/nocode/tables/${encodeURIComponent(activeTable.value.tableName)}/policy`, {
+      method: 'PUT',
+      body: dualCompatPolicy
+    });
+    await loadNocodeTablesAndMappings();
     showPolicyModal.value = false;
-    pushToast('自动保存规则已更新', 'success');
+    pushToast('自动保存与变化补存规则已更新', 'success');
   } catch (err) {
     pushToast(`保存失败：${err.message}`, 'error');
   }
 }
 
 watch(
-  () => store.currentAccount,
-  () => {
-    executeNoCodeQuery();
-    terminalPage.value = 1;
-  }
-);
-
-watch(
-  () => queryForm.aggField,
-  () => {
-    recomputeSummary(queryRows.value);
+  () => store.authUser?.account,
+  (acc) => {
+    if (acc) {
+      queryPage.value = 1;
+      terminalPage.value = 1;
+      executeNoCodeQuery();
+    }
   }
 );
 
@@ -1725,7 +1961,29 @@ onMounted(() => {
   max-width: 100%;
 }
 
-/* 1. Query Filter Bar */
+.readonly-banner {
+  padding: 10px 16px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-light);
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.query-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: var(--radius-sm);
+  background: var(--red-bg);
+  border: 1px solid var(--red-border);
+  color: var(--red-text);
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
 .filter-card {
   padding: 18px 22px;
 }
@@ -1746,7 +2004,6 @@ onMounted(() => {
   gap: 10px;
 }
 
-/* 3 Summary Cards */
 .summary-3-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1793,13 +2050,8 @@ onMounted(() => {
   color: var(--text-muted);
 }
 
-.text-primary {
-  color: var(--primary);
-}
-
-.text-muted {
-  color: var(--text-muted);
-}
+.text-primary { color: var(--primary); }
+.text-muted { color: var(--text-muted); }
 
 .range-sep {
   font-weight: 400;
@@ -1844,7 +2096,6 @@ onMounted(() => {
   gap: 8px;
 }
 
-/* 2. Ledgers */
 .entity-switch-bar {
   display: inline-flex;
   background: var(--bg-muted);
@@ -1886,7 +2137,6 @@ onMounted(() => {
   gap: 6px;
 }
 
-/* 3. Schema & Storage Policy */
 .schema-two-col {
   display: grid;
   grid-template-columns: 300px 1fr;
@@ -1944,7 +2194,8 @@ onMounted(() => {
 
 .detail-head-actions {
   display: flex;
-  gap: 10px;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .storage-rule-banner {
@@ -1968,6 +2219,27 @@ onMounted(() => {
   line-height: 1.6;
 }
 
+.mapping-chips-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mapping-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.chip-del-btn {
+  border: none;
+  background: transparent;
+  color: var(--green-text);
+  cursor: pointer;
+  font-size: 11px;
+  padding: 0 2px;
+}
+
 .checkbox-row {
   display: flex;
   align-items: flex-start;
@@ -1988,23 +2260,13 @@ onMounted(() => {
 }
 
 @media (max-width: 1150px) {
-  .query-filters-row {
-    grid-template-columns: repeat(2, 1fr);
-  }
-  .summary-3-grid {
-    grid-template-columns: 1fr;
-  }
-  .schema-two-col {
-    grid-template-columns: 1fr;
-  }
+  .query-filters-row { grid-template-columns: repeat(2, 1fr); }
+  .summary-3-grid { grid-template-columns: 1fr; }
+  .schema-two-col { grid-template-columns: 1fr; }
 }
 
 @media (max-width: 640px) {
-  .query-filters-row {
-    grid-template-columns: 1fr;
-  }
-  .table-picker-select {
-    min-width: 0;
-  }
+  .query-filters-row { grid-template-columns: 1fr; }
+  .table-picker-select { min-width: 0; }
 }
 </style>
