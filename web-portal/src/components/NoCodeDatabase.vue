@@ -800,13 +800,16 @@
           </div>
           <div class="form-field">
             <label>数据类型</label>
-            <select class="select" v-model="colModalForm.dataType">
+            <select class="select" v-model="colModalForm.dataType" :disabled="isEditingColumn">
               <option value="数值">小数 / 数值</option>
               <option value="文本">文字说明</option>
               <option value="开关">开关状态（是/否）</option>
               <option value="时间">日期时间</option>
               <option value="经纬度">地理经纬度</option>
             </select>
+            <span v-if="isEditingColumn" class="field-immutable-hint">
+              已有列不支持直接改数据类型，请新增列
+            </span>
           </div>
           <div class="form-field">
             <label>计量单位（选填）</label>
@@ -1844,7 +1847,6 @@ async function submitColumnModal() {
           method: 'PATCH',
           body: {
             displayName: colModalForm.displayName.trim(),
-            dataType: businessTypeToBackendType(colModalForm.dataType),
             unit: colModalForm.unit.trim()
           }
         }
@@ -2251,6 +2253,12 @@ onMounted(() => {
 
 .checkbox-row input {
   margin-top: 3px;
+}
+
+.field-immutable-hint {
+  font-size: 11.5px;
+  color: var(--amber-text);
+  margin-top: 2px;
 }
 
 .policy-modal-fields {

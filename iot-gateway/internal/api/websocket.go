@@ -222,11 +222,29 @@ func (c *WSConn) ReadMessage() (byte, []byte, error) {
 
 // Close sends a best-effort close frame and closes the underlying TCP socket.
 func (c *WSConn) Close() error {
+	return c.CloseWithCode(1000, "")
+}
+
+// CloseWithCode sends a best-effort RFC 6455 close frame carrying a status code (e.g. 4401) and closes the socket immediately.
+func (c *WSConn) CloseWithCode(code uint16, reason string) error {
 	c.writeMu.Lock()
 	if !c.closed {
 		c.closed = true
-		_ = c.conn.SetWriteDeadline(time.Now().Add(1 * time.Second))
-		_, _ = c.rw.Write([]byte{0x88, 0x00})
+		_ = c.conn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+		if code > 0 {
+			if len(reason) > 120 {
+				reason = reason[:120]
+			}
+			payloadLen := 2 + len(reason)
+			frame := make([]byte, 2+payloadLen)
+			frame[0] = 0x88
+			frame[1] = byte(payloadLen)
+			binary.BigEndian.PutUint16(frame[2:4], code)
+			copy(frame[4:], reason)
+			_, _ = c.rw.Write(frame)
+		} else {
+			_, _ = c.rw.Write([]byte{0x88, 0x00})
+		}
 		_ = c.rw.Flush()
 	}
 	c.writeMu.Unlock()

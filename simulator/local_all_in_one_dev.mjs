@@ -28,6 +28,7 @@ import {
   cleanHex,
   bufferToHex,
   normalizeDeviceAddr,
+  normalizeCommandDirection,
   encodeFrame,
   createDefaultProtocolTemplates,
   ProtocolStreamAssembler,
@@ -133,6 +134,22 @@ function encodeWsTextFrame(str) {
 function encodeWsControlFrame(opcode, payload = Buffer.alloc(0)) {
   const len = Math.min(125, payload.length);
   return Buffer.concat([Buffer.from([0x80 | (opcode & 0x0f), len]), payload.subarray(0, len)]);
+}
+
+function encodeWsCloseFrame(statusCode = 4401, reason = '') {
+  const reasonBuf = Buffer.from(String(reason || ''), 'utf8').subarray(0, 120);
+  const payload = Buffer.alloc(2 + reasonBuf.length);
+  payload.writeUInt16BE(statusCode & 0xffff, 0);
+  reasonBuf.copy(payload, 2);
+  return encodeWsControlFrame(0x08, payload);
+}
+
+function snakeToCamel(key) {
+  return String(key || '').replace(/_([a-z0-9])/g, (_, ch) => ch.toUpperCase());
+}
+
+function isTerminalReceiptStatus(status) {
+  return Boolean(status && status !== 'pending');
 }
 
 function attachWsFrameReader(socket, onClose) {
@@ -650,6 +667,13 @@ function createInitialState({ terminalCount = 200, walFilePath, walQuarantinePat
       duplicateRetriesDeduplicated: 0,
       walReplayedTotal: 0,
     },
+    ingestStats: {
+      framesReceivedTotal: 0,
+      framesPersistedTotal: 0,
+      framesThrottledByPolicyTotal: 0,
+      framesWalQueuedTotal: 0,
+      framesFailedTotal: 0,
+    },
   };
 }
 
@@ -771,7 +795,34 @@ export async function startAllInOneServer(options = {}) {
     }
   }
 
-  // ---------- WebSocket 广播 ----------
+  // ---------- WebSocket 广播与会话吊销即时踢线 (V2.0.1) ----------
+  function revokeWsClients({ token = null, account = null, code = 4401, reason = 'session_revoked' } = {}) {
+    let closedCount = 0;
+    for (const client of Array.from(wsClients)) {
+      const matchToken = token && client.token === token;
+      const matchAccount = account && client.account === account;
+      if (!matchToken && !matchAccount) continue;
+      wsClients.delete(client);
+      closedCount++;
+      try {
+        if (!client.socket.destroyed) {
+          client.socket.write(encodeWsTextFrame(JSON.stringify({ type: 'session_revoked', reason })));
+          client.socket.end(encodeWsCloseFrame(code, reason));
+          setTimeout(() => {
+            try {
+              if (!client.socket.destroyed) client.socket.destroy();
+            } catch {}
+          }, 30);
+        }
+      } catch {
+        try {
+          client.socket.destroy();
+        } catch {}
+      }
+    }
+    return closedCount;
+  }
+
   function broadcastWs(payloadBuilder) {
     for (const client of wsClients) {
       if (client.socket.destroyed) {
@@ -912,21 +963,21 @@ export async function startAllInOneServer(options = {}) {
     term.onlineStatus = 'online';
     term.lastSeenAt = nowIso;
 
-    // 1. 严格回执判定 (#4 & Addendum)：仅当 direction === 'ack' 时进入回执状态机
+    // 1. 严格回执判定 (V2.0.1 单调终态锁 + 模板驱动通用容差核对)：仅当 direction === 'ack' 时进入回执状态机
     if (frame.protocolVersion === '14+4N' && frame.direction === 'ack') {
       const activeCmd = state.activeCommandsByDevice.get(addr);
       const staleSet = state.staleOrFinishedSeqByDevice.get(addr);
 
       // 必须同时满足：存在 pending 指令 + SeqID 一致 + 配对 ACK 命令字一致 + 同一连接 sessionId！
-      const expectedAckCmd = cleanHex(activeCmd?.pairedAckCmdHex || '8101');
+      const expectedAckCmd = cleanHex(activeCmd?.pairedAckCmdHex || '');
       const actualAckCmd = cleanHex(frame.cmdCode);
       const sameSession = !activeCmd?.sessionId || !sessionId || activeCmd.sessionId === sessionId;
 
       if (
         !activeCmd ||
-        activeCmd.receiptStatus !== 'pending' ||
+        isTerminalReceiptStatus(activeCmd.receiptStatus) ||
         activeCmd.seqId !== frame.seqId ||
-        actualAckCmd !== expectedAckCmd ||
+        (expectedAckCmd && actualAckCmd !== expectedAckCmd) ||
         !sameSession
       ) {
         state.metrics.staleReceiptsDiscarded++;
@@ -948,29 +999,60 @@ export async function startAllInOneServer(options = {}) {
 
       // #4 修复 A：缺少 exec_code 槽位 (如 0 槽位 14B 帧) -> invalid_receipt (回执格式异常)
       const hasExecCode = Object.prototype.hasOwnProperty.call(frame.values, 'exec_code');
+      let mismatchDetail = null;
+      if (hasExecCode && Number(frame.values.exec_code) === 1) {
+        // 模板驱动通用容差校验（支持 target_pressure -> applied_pressure、target_temp -> applied_temp 及任意自定义数值槽位）
+        const slotDefs = Array.isArray(activeCmd._slotDefs) ? activeCmd._slotDefs : [];
+        const sentSlotParams = activeCmd.slotParams || {};
+        for (const sDef of slotDefs) {
+          const tol = Number(sDef.tolerance ?? 0);
+          if (!(tol > 0)) continue;
+          const fk = sDef.fieldKey || sDef.key;
+          if (!fk || sentSlotParams[fk] === undefined || sentSlotParams[fk] === null) continue;
+          const expectedVal = Number(sentSlotParams[fk]);
+          const suffix = fk.replace(/^target_/, '');
+          const appliedKey = `applied_${suffix}`;
+          let actualVal;
+          if (Object.prototype.hasOwnProperty.call(frame.values, appliedKey)) {
+            actualVal = Number(frame.values[appliedKey]);
+          } else if (Object.prototype.hasOwnProperty.call(frame.values, fk)) {
+            actualVal = Number(frame.values[fk]);
+          } else if (frame.decodedFields && frame.decodedFields.length >= 2) {
+            const idx = Number(sDef.slotIndex ?? 0);
+            const fallbackField =
+              frame.decodedFields.length === slotDefs.length + 1
+                ? frame.decodedFields[idx + 1]
+                : frame.decodedFields[idx];
+            if (fallbackField) actualVal = Number(fallbackField.value);
+          }
+          if (!Number.isFinite(actualVal) || Math.abs(actualVal - expectedVal) > tol) {
+            mismatchDetail = `${RECEIPT_LABELS.readback_mismatch} (${fk} 设定=${expectedVal}, 实回=${actualVal ?? '无'}, 容差=±${tol})`;
+            break;
+          }
+        }
+      }
+
       if (!hasExecCode || frame.slotCount < 1) {
         activeCmd.receiptStatus = 'invalid_receipt';
         activeCmd.receiptLabel = RECEIPT_LABELS.invalid_receipt;
         activeCmd.confirmedAt = nowIso;
         activeCmd.receiptRawHex = frame.rawHex;
+        activeCmd.stateVersion = (activeCmd.stateVersion || 1) + 1;
       } else if (Number(frame.values.exec_code) !== 1) {
         // #4 修复 B：exec_code !== 1 (0=拒绝, >=2=硬件故障) -> exec_failed (设备执行失败)
         activeCmd.receiptStatus = 'exec_failed';
         activeCmd.receiptLabel = `${RECEIPT_LABELS.exec_failed} (code=${frame.values.exec_code})`;
         activeCmd.confirmedAt = nowIso;
         activeCmd.receiptRawHex = frame.rawHex;
-      } else if (
-        activeCmd.params?.targetPressure !== undefined &&
-        activeCmd.params?.targetPressure !== null &&
-        (!Number.isFinite(Number(frame.values.applied_pressure)) ||
-          Math.abs(Number(frame.values.applied_pressure) - Number(activeCmd.params.targetPressure)) > PRESSURE_TOLERANCE)
-      ) {
-        // #4 修复 C：下发 0.48 MPa 但回读 0.15 MPa 超出 ±0.02 容差 -> readback_mismatch (回读值不符)，严禁标已生效！
+        activeCmd.stateVersion = (activeCmd.stateVersion || 1) + 1;
+      } else if (mismatchDetail) {
+        // #4 修复 C：超出设定容差 -> readback_mismatch (回读值不符)，严禁标已生效！
         activeCmd.receiptStatus = 'readback_mismatch';
-        activeCmd.receiptLabel = `${RECEIPT_LABELS.readback_mismatch} (设定=${activeCmd.params.targetPressure}, 实回=${frame.values.applied_pressure ?? '无'})`;
+        activeCmd.receiptLabel = mismatchDetail;
         activeCmd.confirmedAt = nowIso;
         activeCmd.receiptRawHex = frame.rawHex;
         activeCmd.receiptValues = frame.values;
+        activeCmd.stateVersion = (activeCmd.stateVersion || 1) + 1;
         if (Number.isFinite(Number(frame.values.applied_pressure))) {
           term.latestMetrics.pressure = Number(frame.values.applied_pressure);
         }
@@ -981,10 +1063,16 @@ export async function startAllInOneServer(options = {}) {
         activeCmd.confirmedAt = nowIso;
         activeCmd.receiptRawHex = frame.rawHex;
         activeCmd.receiptValues = frame.values;
+        activeCmd.stateVersion = (activeCmd.stateVersion || 1) + 1;
         if (Number.isFinite(Number(frame.values.applied_pressure))) {
           term.latestMetrics.pressure = Number(frame.values.applied_pressure);
         }
-        if (activeCmd.params?.pumpSwitch !== undefined) {
+        if (Number.isFinite(Number(frame.values.applied_temp))) {
+          term.latestMetrics.temperature = Number(frame.values.applied_temp);
+        }
+        if (activeCmd.slotParams?.pump_switch !== undefined) {
+          term.latestMetrics.pump_running = Number(activeCmd.slotParams.pump_switch);
+        } else if (activeCmd.params?.pumpSwitch !== undefined) {
           term.latestMetrics.pump_running = Number(activeCmd.params.pumpSwitch);
         }
       }
@@ -1057,7 +1145,11 @@ export async function startAllInOneServer(options = {}) {
       }
     }
 
-    // 3. 动态无代码字段映射 + 组合入库策略 (periodic || on_change || on_alarm 含告警恢复, #9 & #14)
+    // 3. 动态无代码字段映射 + 映射目标列名实时投影 + 组合入库策略 (periodic || on_change || on_alarm 含告警恢复) + 逐帧精确记账 (V2.0.1)
+    if (isExternalWire) {
+      state.ingestStats.framesReceivedTotal++;
+    }
+
     const cmdCodeClean = cleanHex(frame.cmdCode);
     const activeMappings = state.mappings.filter(
       (m) =>
@@ -1069,7 +1161,12 @@ export async function startAllInOneServer(options = {}) {
     for (const m of activeMappings) {
       if (!Object.prototype.hasOwnProperty.call(frame.values, m.fieldKey)) continue;
       if (!rowsByTable.has(m.targetTable)) rowsByTable.set(m.targetTable, {});
-      rowsByTable.get(m.targetTable)[m.targetColumn] = frame.values[m.fieldKey];
+      const mappedVal = frame.values[m.fieldKey];
+      rowsByTable.get(m.targetTable)[m.targetColumn] = mappedVal;
+      // V2.0.1: 将映射后的业务目标列名（如 oxygen_raw -> oxygen_percent）实时投影到 term.latestMetrics，确保快照与前端读数 100% 同步！
+      if (m.targetColumn && m.targetColumn !== 'lon' && m.targetColumn !== 'lat') {
+        term.latestMetrics[m.targetColumn] = mappedVal;
+      }
       if (m.syncToLedgerGps && !term.manualCoordOverride && frame.wgs84) {
         if (m.fieldKey === 'lon') {
           term.lon = frame.wgs84.lon;
@@ -1085,6 +1182,10 @@ export async function startAllInOneServer(options = {}) {
     if (rowsByTable.size === 0 && isExternalWire) {
       rowsByTable.set('telemetry_records', { ...frame.values });
     }
+
+    let framePersisted = false;
+    let frameWalQueued = false;
+    let frameFailed = false;
 
     for (const [tableName, mappedCols] of rowsByTable.entries()) {
       const tblMeta = state.nocodeTables.find((t) => t.tableName === tableName);
@@ -1103,10 +1204,8 @@ export async function startAllInOneServer(options = {}) {
 
       // #14 修复：periodic 与 on_change / on_alarm(含告警触发与恢复 >0 -> 0) 并联协同触发！
       let triggerReason = null;
-      if (isExternalWire) {
-        triggerReason = 'realtime_wire';
-      } else if (!prevSaved || policy.mode === 'high_freq' || nowMs - prevSaved.tsMs >= intervalMs) {
-        triggerReason = `periodic_${Math.round(intervalMs / 1000)}s`;
+      if (!prevSaved || policy.mode === 'high_freq' || nowMs - prevSaved.tsMs >= intervalMs) {
+        triggerReason = isExternalWire && !prevSaved ? 'realtime_first' : `periodic_${Math.round(intervalMs / 1000)}s`;
       } else if (policy.onAlarmImmediate !== false && Boolean(term.alarmActive) !== Boolean(prevSaved.alarmActive)) {
         triggerReason = term.alarmActive ? 'on_alarm_trigger' : 'on_alarm_recovery';
       } else if (policy.onChangeEnabled !== false || policy.mode === 'on_change') {
@@ -1149,13 +1248,26 @@ export async function startAllInOneServer(options = {}) {
           ...nullFilledCols,
           ...mappedCols,
         };
-        persistRowToTable(tableName, record);
-        state.lastSavedStateByTableAddr.set(stateKey, {
-          tsMs: nowMs,
-          metrics: { ...mappedCols },
-          alarmActive: Boolean(term.alarmActive),
-        });
+        try {
+          const savedDirect = persistRowToTable(tableName, record);
+          if (savedDirect) framePersisted = true;
+          else frameWalQueued = true;
+          state.lastSavedStateByTableAddr.set(stateKey, {
+            tsMs: nowMs,
+            metrics: { ...mappedCols },
+            alarmActive: Boolean(term.alarmActive),
+          });
+        } catch {
+          frameFailed = true;
+        }
       }
+    }
+
+    if (isExternalWire) {
+      if (frameFailed) state.ingestStats.framesFailedTotal++;
+      else if (framePersisted) state.ingestStats.framesPersistedTotal++;
+      else if (frameWalQueued) state.ingestStats.framesWalQueuedTotal++;
+      else state.ingestStats.framesThrottledByPolicyTotal++;
     }
   }
 
@@ -1592,14 +1704,22 @@ export async function startAllInOneServer(options = {}) {
     const pathname = decodeURIComponent(urlObj.pathname);
 
     try {
-      // ---------- 公开健康探针 (含 WAL 队列与隔离指标 #12) ----------
+      // ---------- 公开健康探针 (含 WAL 队列、隔离指标与逐帧精确记账 ingestStats) ----------
       if (pathname === '/healthz' || pathname === '/api/v1/health') {
         const onlineCount = state.terminals.filter((t) => t.onlineStatus === 'online').length;
         const alarmCount = state.terminals.filter((t) => t.onlineStatus === 'online' && t.alarmActive).length;
+        const ingestStats = {
+          received: state.ingestStats.framesReceivedTotal,
+          persisted: state.ingestStats.framesPersistedTotal,
+          throttled: state.ingestStats.framesThrottledByPolicyTotal,
+          walQueued: state.ingestStats.framesWalQueuedTotal,
+          failed: state.ingestStats.framesFailedTotal,
+          ...state.ingestStats,
+        };
         return sendJson(res, 200, {
           status: 'ok',
           service: 'iot-platform-local-all-in-one',
-          version: '2.0.0',
+          version: '2.0.1',
           specStatus: 'pending_board_lock',
           uptimeSec: Math.round((Date.now() - state.startedAt) / 1000),
           ports: { http: httpPort, tcp: tcpPort, udp: udpPort },
@@ -1617,6 +1737,12 @@ export async function startAllInOneServer(options = {}) {
           },
           walPendingCount: state.walPendingQueue.length,
           dbOutageSimulated: state.dbOutageSimulated,
+          ingestStats,
+          framesReceivedTotal: ingestStats.framesReceivedTotal,
+          framesPersistedTotal: ingestStats.framesPersistedTotal,
+          framesThrottledByPolicyTotal: ingestStats.framesThrottledByPolicyTotal,
+          framesWalQueuedTotal: ingestStats.framesWalQueuedTotal,
+          framesFailedTotal: ingestStats.framesFailedTotal,
           metrics: state.metrics,
         });
       }
@@ -1652,12 +1778,19 @@ export async function startAllInOneServer(options = {}) {
       }
 
       if (pathname === '/nocobase' || pathname.startsWith('/nocobase/')) {
+        const nbAuth = authenticateRequest(req, urlObj, false);
+        if (!nbAuth) {
+          return sendJson(res, 401, { error: 'UNAUTHORIZED', message: '访问 NocoBase 数据后台前请先登录管理员账号' });
+        }
+        if (nbAuth.user.role !== 'global_admin' && nbAuth.user.role !== 'admin') {
+          return sendJson(res, 403, { error: 'FORBIDDEN_ADMIN_ONLY', message: '仅全局管理员可访问 NocoBase 后台' });
+        }
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>NocoBase 1.6.15 (AGPL-3.0) 数据后台说明</title></head>
 <body style="background:#f4f6f9;color:#0f172a;font-family:system-ui,sans-serif;padding:40px">
 <div style="max-width:720px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:28px">
-<h2>NocoBase 社区版 (v1.6.15 · AGPL-3.0) 数据后台入口</h2>
-<p>当前为本地一体化运行模式，所有数据查询、导出、台账维护与无代码表结构管理均已在主工作台提供。在四容器 Docker Compose 环境下，本路径由 Nginx 代理至 <code>nocobase-app:80</code>（以独立 <code>nocobase_user</code> 角色连接同一 PostgreSQL 16 主库）。</p>
+<h2>NocoBase 社区版 (v1.6.15 · AGPL-3.0) 数据后台入口（管理员专属鉴权通过）</h2>
+<p>当前为本地一体化运行模式，所有数据查询、导出、台账维护与无代码表结构管理均已在主工作台提供。在四容器 Docker Compose 环境下，本路径由 Nginx <code>auth_request /api/v1/auth/verify-admin</code> 鉴权通过后代理至 <code>nocobase-app:80</code>（以独立 <code>nocobase_user</code> 角色连接同一 PostgreSQL 16 主库）。</p>
 <p><a href="/" style="color:#2563eb">← 返回运行监控工作台</a></p></div></body></html>`);
         return;
       }
@@ -1688,7 +1821,10 @@ export async function startAllInOneServer(options = {}) {
 
       if (pathname === '/api/v1/auth/logout' && req.method === 'POST') {
         const token = extractSessionToken(req, urlObj, false);
-        if (token) state.sessions.delete(token);
+        if (token) {
+          state.sessions.delete(token);
+          revokeWsClients({ token, code: 4401, reason: 'logout' });
+        }
         return sendJson(
           res,
           200,
@@ -1707,6 +1843,19 @@ export async function startAllInOneServer(options = {}) {
 
         if (pathname === '/api/v1/auth/me' && req.method === 'GET') {
           return sendJson(res, 200, { authenticated: true, user: toPublicUser(currentUser) });
+        }
+
+        // V2.0.1: 供 Nginx auth_request / Caddy forward_auth 保护 /nocobase/ 入口的管理员鉴权端点
+        if (pathname === '/api/v1/auth/verify-admin' && req.method === 'GET') {
+          if (currentUser.role !== 'global_admin' && currentUser.role !== 'admin') {
+            return sendJson(res, 403, { error: 'FORBIDDEN_ADMIN_ONLY', message: '仅全局管理员可访问 NocoBase 后台' });
+          }
+          return sendJson(
+            res,
+            200,
+            { ok: true, admin: true, account: currentUser.account, role: currentUser.role },
+            { 'X-Auth-Admin-Account': currentUser.account }
+          );
         }
 
         if (pathname === '/api/v1/auth/users') {
@@ -1753,18 +1902,40 @@ export async function startAllInOneServer(options = {}) {
           const targetUser = state.users.get(targetAcct);
           if (!targetUser) return sendJson(res, 404, { error: 'USER_NOT_FOUND' });
           const body = await readJsonBody(req);
+          let shouldRevoke = false;
           if (body.displayName !== undefined) targetUser.displayName = body.displayName;
           if (body.password && String(body.password).length >= 8) {
             targetUser.passwordHash = hashPasswordPbkdf2(String(body.password));
+            shouldRevoke = true;
           }
-          if (body.allowedSiteGroup) {
+          if (body.role !== undefined && body.role !== targetUser.role) {
+            targetUser.role = String(body.role);
+            shouldRevoke = true;
+          }
+          if (body.allowedSiteGroup && body.allowedSiteGroup !== targetUser.allowedSiteGroup) {
             targetUser.allowedSiteGroup = body.allowedSiteGroup;
             targetUser.allowedSiteGroups =
               body.allowedSiteGroup === 'ALL' ? ['SITE_GROUP_A', 'SITE_GROUP_B'] : [body.allowedSiteGroup];
+            shouldRevoke = true;
           }
-          if (body.canControl !== undefined) targetUser.canControl = Boolean(body.canControl);
-          if (body.canEditNocode !== undefined) targetUser.canEditNocode = Boolean(body.canEditNocode);
-          if (body.isActive !== undefined) targetUser.isActive = Boolean(body.isActive);
+          if (body.canControl !== undefined && Boolean(body.canControl) !== targetUser.canControl) {
+            targetUser.canControl = Boolean(body.canControl);
+            shouldRevoke = true;
+          }
+          if (body.canEditNocode !== undefined && Boolean(body.canEditNocode) !== targetUser.canEditNocode) {
+            targetUser.canEditNocode = Boolean(body.canEditNocode);
+            shouldRevoke = true;
+          }
+          if (body.isActive !== undefined && Boolean(body.isActive) !== targetUser.isActive) {
+            targetUser.isActive = Boolean(body.isActive);
+            if (!targetUser.isActive) shouldRevoke = true;
+          }
+          if (shouldRevoke) {
+            for (const [tok, sess] of state.sessions.entries()) {
+              if (sess.user?.account === targetAcct) state.sessions.delete(tok);
+            }
+            revokeWsClients({ account: targetAcct, code: 4401, reason: 'user_permissions_or_status_changed' });
+          }
           return sendJson(res, 200, { ok: true, user: toPublicUser(targetUser) });
         }
 
@@ -1935,8 +2106,17 @@ export async function startAllInOneServer(options = {}) {
             if (body.displayName !== undefined || body.display_name !== undefined) {
               col.displayName = body.displayName ?? body.display_name;
             }
-            if (body.dataType !== undefined || body.data_type !== undefined) {
-              col.dataType = body.dataType ?? body.data_type;
+            const reqDataType = body.dataType ?? body.data_type;
+            if (reqDataType !== undefined && String(reqDataType).trim() !== '') {
+              const normReqType = String(reqDataType).trim().toLowerCase();
+              const normCurType = String(col.dataType || 'number').trim().toLowerCase();
+              if (normReqType !== normCurType) {
+                return sendJson(res, 400, {
+                  error: 'UNSUPPORTED_COLUMN_TYPE_CHANGE',
+                  code: 'UNSUPPORTED_COLUMN_TYPE_CHANGE',
+                  message: `已有物理列 ${targetColKey} 不支持直接修改数据类型 (${col.dataType} -> ${reqDataType})，请新增列并重新配置映射`,
+                });
+              }
             }
             if (body.unit !== undefined) col.unit = body.unit;
             return sendJson(res, 200, { ok: true, column: col, table: tbl });
@@ -2279,20 +2459,70 @@ export async function startAllInOneServer(options = {}) {
             });
           }
 
-          // #7 修复：校验终端绑定协议模板的控制能力（10+4N 仅支持 pump_switch，严禁下发 set_pressure！）
-          const boundTpl = state.protocols.find((p) => p.id === term.templateId) ||
+          // V2.0.1: 100% 模板驱动控制校验 — 严禁任何硬编码设备能力假设、严禁隐式补填任何控制槽位！
+          const boundTpl =
+            state.protocols.find((p) => p.id === term.templateId) ||
             state.protocols.find((p) => p.versionType === term.protocolVersion);
           const is14 = term.protocolVersion === '14+4N';
-          const downCmdDef = (boundTpl?.commands || []).find((c) => c.direction === 'downlink');
-          const capabilities = downCmdDef?.capabilities || (is14 ? ['pump_switch', 'set_pressure'] : ['pump_switch']);
+          const downlinkCmds = (boundTpl?.commands || []).filter((c) => {
+            const cNum = parseInt(cleanHex(c.cmdHex || c.cmd_hex || '0') || '0', 16);
+            return normalizeCommandDirection(c.direction, cNum, Boolean(c.isReceipt), Boolean(c.isControl)) === 'downlink';
+          });
 
+          if (downlinkCmds.length === 0) {
+            return sendJson(res, 400, {
+              error: 'NO_CONTROL_COMMANDS_DECLARED',
+              code: 'NO_CONTROL_COMMANDS_DECLARED',
+              message: `终端 ${addr} 绑定的协议模板 (${boundTpl?.id || term.templateId}) 未声明任何下行控制命令（纯监测只读设备禁止下发控制）`,
+            });
+          }
+
+          let downCmdDef = null;
+          const reqCmdClean = cleanHex(body.cmdHex || body.cmd_hex || '');
+          if (reqCmdClean) {
+            downCmdDef = downlinkCmds.find((c) => cleanHex(c.cmdHex || c.cmd_hex) === reqCmdClean) || null;
+            if (!downCmdDef) {
+              return sendJson(res, 400, {
+                error: 'COMMAND_NOT_DECLARED',
+                code: 'COMMAND_NOT_DECLARED',
+                message: `命令 0x${reqCmdClean} 未在终端 ${addr} 绑定的协议模板 (${boundTpl.id}) 中声明为下行控制命令`,
+              });
+            }
+          } else if (downlinkCmds.length === 1) {
+            downCmdDef = downlinkCmds[0];
+          } else if (body.action) {
+            downCmdDef = downlinkCmds.find((c) => Array.isArray(c.capabilities) && c.capabilities.includes(body.action)) || null;
+            if (!downCmdDef) {
+              return sendJson(res, 400, {
+                error: 'CAPABILITY_UNSUPPORTED',
+                code: 'CAPABILITY_UNSUPPORTED',
+                message: `终端 ${addr} 绑定模板不支持动作 ${body.action}`,
+              });
+            }
+          } else {
+            return sendJson(res, 400, {
+              error: 'COMMAND_CMD_HEX_REQUIRED',
+              code: 'COMMAND_CMD_HEX_REQUIRED',
+              message: `终端 ${addr} 绑定模板包含多条下行控制命令，请明确指定 cmdHex`,
+            });
+          }
+
+          const declaredSlots = [...(downCmdDef.slots || downCmdDef.fields || [])].sort(
+            (a, b) => Number(a.slotIndex ?? 0) - Number(b.slotIndex ?? 0)
+          );
+          const capabilities = Array.isArray(downCmdDef.capabilities) ? downCmdDef.capabilities : [];
+          const hasPressureSlot = declaredSlots.some((s) => (s.fieldKey || s.key) === 'target_pressure');
           const wantsSetPressure =
             body.action === 'set_pressure' ||
-            (!is14 && (body.targetPressure !== undefined || body.params?.targetPressure !== undefined));
-          if (wantsSetPressure && !capabilities.includes('set_pressure')) {
+            (!hasPressureSlot &&
+              (body.targetPressure !== undefined ||
+                body.params?.targetPressure !== undefined ||
+                body.params?.target_pressure !== undefined));
+          if (wantsSetPressure && !hasPressureSlot && !capabilities.includes('set_pressure')) {
             return sendJson(res, 400, {
               error: 'CAPABILITY_UNSUPPORTED',
-              message: `终端 ${addr} (${term.protocolVersion}) 仅支持开关启停控制，不支持远程设定压力`,
+              code: 'CAPABILITY_UNSUPPORTED',
+              message: `终端 ${addr} (${term.protocolVersion}) 命令 0x${cleanHex(downCmdDef.cmdHex || downCmdDef.cmd_hex)} 不支持远程设定压力`,
             });
           }
 
@@ -2304,7 +2534,7 @@ export async function startAllInOneServer(options = {}) {
               commandUid: `CMD-REJ-${state.commandLogIdCounter}`,
               deviceAddr: addr,
               protocolVersion: term.protocolVersion,
-              cmdHex: '0x' + cleanHex(downCmdDef?.cmdHex || (is14 ? '0101' : '0102')),
+              cmdHex: '0x' + cleanHex(downCmdDef.cmdHex || downCmdDef.cmd_hex).padStart(4, '0'),
               seqId: 0,
               sessionId: null,
               actionLabel: body.actionLabel || '离线控制拦截',
@@ -2326,41 +2556,143 @@ export async function startAllInOneServer(options = {}) {
             });
           }
 
-          const cmdCodeClean = cleanHex(downCmdDef?.cmdHex || (is14 ? '0101' : '0102')).padStart(4, '0');
-          const rawPump = body.params?.pumpSwitch ?? body.pumpSwitch;
-          const rawPress = body.params?.targetPressure ?? body.targetPressure;
-          if (rawPump === undefined && rawPress === undefined && !Array.isArray(body.slots)) {
-            return sendJson(res, 400, { error: 'MISSING_COMMAND_PARAMS', message: '必须明确提供控制参数 pumpSwitch 或 targetPressure' });
-          }
-
-          const pumpSwitch = Number(rawPump ?? term.latestMetrics.pump_running ?? 1);
-          const targetPressure = is14 ? Number(rawPress ?? term.latestMetrics.pressure ?? 0.48) : null;
-          const slots = Array.isArray(body.slots)
-            ? body.slots
-            : is14
-              ? [
-                  { type: 'uint32', value: pumpSwitch },
-                  { type: 'float32', value: targetPressure },
-                ]
-              : [{ type: 'uint32', value: pumpSwitch }];
-
-          // 同会话下的同号重试校验 (#5：跨重连禁止复用旧命令重试！)
+          // 严格逐槽位校验：所有模板声明槽位必须显式传入且符合数据类型与 [min, max] / switch 范围，严禁隐式补全默认值！
+          const isRetryReq = is14 && Boolean(body.retryCommandUid || body.retryOfCommandUid || body.seqId);
           let cmdRecord = null;
-          if (is14 && (body.retryCommandUid || body.seqId)) {
+          if (isRetryReq) {
+            const retryUid = body.retryCommandUid || body.retryOfCommandUid;
             const existing = state.commandLogs.find(
               (c) =>
-                (body.retryCommandUid && c.commandUid === body.retryCommandUid) ||
+                (retryUid && c.commandUid === retryUid) ||
                 (body.seqId && c.deviceAddr === addr && c.seqId === Number(body.seqId))
             );
             if (existing) {
               if (existing.sessionId && existing.sessionId !== activeSessionId) {
                 return sendJson(res, 409, {
                   error: 'SESSION_CHANGED_RETRY_FORBIDDEN',
+                  code: 'SESSION_CHANGED_RETRY_FORBIDDEN',
                   message: '设备连接已重连产生新会话，严禁将旧连接上的控制指令跨会话重发',
                 });
               }
               existing.retryCount = (existing.retryCount || 0) + 1;
               cmdRecord = existing;
+            }
+          }
+
+          const cmdCodeClean = cleanHex(downCmdDef.cmdHex || downCmdDef.cmd_hex).padStart(4, '0');
+          let slots = [];
+          const resolvedSlotParams = {};
+
+          if (!cmdRecord) {
+            if (Array.isArray(body.slotValues) && body.slotValues.length !== declaredSlots.length) {
+              return sendJson(res, 400, {
+                error: 'MISSING_REQUIRED_SLOTS',
+                code: 'MISSING_REQUIRED_SLOTS',
+                message: `命令 0x${cmdCodeClean} 要求精确传入 ${declaredSlots.length} 个控制槽位，实际收到 ${body.slotValues.length} 个`,
+              });
+            }
+            if (Array.isArray(body.slots) && body.slots.length !== declaredSlots.length) {
+              return sendJson(res, 400, {
+                error: 'MISSING_REQUIRED_SLOTS',
+                code: 'MISSING_REQUIRED_SLOTS',
+                message: `命令 0x${cmdCodeClean} 要求精确传入 ${declaredSlots.length} 个控制槽位，实际收到 ${body.slots.length} 个`,
+              });
+            }
+
+            const paramsBag = {
+              ...(body.payload && typeof body.payload === 'object' ? body.payload : {}),
+              ...(body.params && typeof body.params === 'object' ? body.params : {}),
+              ...(body.slotValues && !Array.isArray(body.slotValues) && typeof body.slotValues === 'object' ? body.slotValues : {}),
+            };
+
+            const lookupSlotValue = (slotDef, idx) => {
+              if (Array.isArray(body.slotValues)) return body.slotValues[idx];
+              if (Array.isArray(body.slots)) {
+                const sObj = body.slots[idx];
+                return sObj && typeof sObj === 'object' ? sObj.value : sObj;
+              }
+              const fk = slotDef.fieldKey || slotDef.key;
+              const camel = snakeToCamel(fk);
+              const keysToTry = [fk, camel];
+              for (const k of keysToTry) {
+                if (!k) continue;
+                if (paramsBag[k] !== undefined && paramsBag[k] !== null && paramsBag[k] !== '') return paramsBag[k];
+                if (body[k] !== undefined && body[k] !== null && body[k] !== '') return body[k];
+              }
+              return undefined;
+            };
+
+            for (let i = 0; i < declaredSlots.length; i++) {
+              const sDef = declaredSlots[i];
+              const fk = sDef.fieldKey || sDef.key || `slot_${i}`;
+              const label = sDef.label || sDef.name || fk;
+              const rawVal = lookupSlotValue(sDef, i);
+              if (rawVal === undefined || rawVal === null || rawVal === '') {
+                return sendJson(res, 400, {
+                  error: 'MISSING_REQUIRED_SLOTS',
+                  code: 'MISSING_REQUIRED_SLOTS',
+                  message: `命令 0x${cmdCodeClean} 缺少必填槽位 [${i}] ${fk} (${label})，严禁隐式补填默认值`,
+                });
+              }
+              const numVal = Number(rawVal);
+              if (!Number.isFinite(numVal)) {
+                return sendJson(res, 400, {
+                  error: 'INVALID_COMMAND_PARAMS',
+                  code: 'INVALID_COMMAND_PARAMS',
+                  message: `槽位 [${i}] ${fk} (${label}) 含非法非有限数值`,
+                });
+              }
+              const dt = sDef.dataType || sDef.data_type || 'float32';
+              const widget = sDef.controlWidget || sDef.controlKind || '';
+              if (widget === 'switch') {
+                const enumKeys = sDef.enumLabels && typeof sDef.enumLabels === 'object' ? Object.keys(sDef.enumLabels) : ['0', '1'];
+                if (!Number.isInteger(numVal) || !enumKeys.includes(String(numVal))) {
+                  return sendJson(res, 400, {
+                    error: 'PARAM_OUT_OF_RANGE',
+                    code: 'PARAM_OUT_OF_RANGE',
+                    message: `开关槽位 [${i}] ${fk} (${label}) 仅允许枚举值 [${enumKeys.join(', ')}]，收到 ${numVal}`,
+                  });
+                }
+              } else if (sDef.enumLabels && typeof sDef.enumLabels === 'object' && Object.keys(sDef.enumLabels).length > 0) {
+                const enumKeys = Object.keys(sDef.enumLabels);
+                if (!enumKeys.includes(String(numVal))) {
+                  return sendJson(res, 400, {
+                    error: 'PARAM_OUT_OF_RANGE',
+                    code: 'PARAM_OUT_OF_RANGE',
+                    message: `枚举槽位 [${i}] ${fk} (${label}) 允许值 [${enumKeys.join(', ')}]，收到 ${numVal}`,
+                  });
+                }
+              }
+              if (dt === 'uint32' && (!Number.isInteger(numVal) || numVal < 0 || numVal > 0xffffffff)) {
+                return sendJson(res, 400, {
+                  error: 'PARAM_OUT_OF_RANGE',
+                  code: 'PARAM_OUT_OF_RANGE',
+                  message: `无符号整型槽位 [${i}] ${fk} 数值越界: ${numVal}`,
+                });
+              }
+              if (dt === 'int32' && (!Number.isInteger(numVal) || numVal < -2147483648 || numVal > 2147483647)) {
+                return sendJson(res, 400, {
+                  error: 'PARAM_OUT_OF_RANGE',
+                  code: 'PARAM_OUT_OF_RANGE',
+                  message: `有符号整型槽位 [${i}] ${fk} 数值越界: ${numVal}`,
+                });
+              }
+              if (sDef.min !== undefined && sDef.min !== null && numVal < Number(sDef.min)) {
+                return sendJson(res, 400, {
+                  error: 'PARAM_OUT_OF_RANGE',
+                  code: 'PARAM_OUT_OF_RANGE',
+                  message: `槽位 [${i}] ${fk} (${label}) 数值 ${numVal} 小于下限 ${sDef.min}`,
+                });
+              }
+              if (sDef.max !== undefined && sDef.max !== null && numVal > Number(sDef.max)) {
+                return sendJson(res, 400, {
+                  error: 'PARAM_OUT_OF_RANGE',
+                  code: 'PARAM_OUT_OF_RANGE',
+                  message: `槽位 [${i}] ${fk} (${label}) 数值 ${numVal} 大于上限 ${sDef.max}`,
+                });
+              }
+              resolvedSlotParams[fk] = numVal;
+              slots.push({ type: dt, value: numVal });
             }
           }
 
@@ -2375,13 +2707,19 @@ export async function startAllInOneServer(options = {}) {
             }
           }
 
-          const downlinkBuf = encodeFrame({
-            versionType: is14 ? '14+4N' : '10+4N',
-            deviceAddr: addr,
-            cmd: parseInt(cmdCodeClean, 16),
-            seqId,
-            slots,
-          });
+          const downlinkBuf = cmdRecord
+            ? Buffer.from(cleanHex(cmdRecord.rawHex), 'hex')
+            : encodeFrame({
+                versionType: is14 ? '14+4N' : '10+4N',
+                headerHex: boundTpl?.headerHex || 'AA55',
+                tailHex: boundTpl?.tailHex || '55AA',
+                endianness: boundTpl?.endianness || 'little',
+                checksumAlgo: boundTpl?.checksumAlgo || 'CRC16-MODBUS',
+                deviceAddr: addr,
+                cmd: parseInt(cmdCodeClean, 16),
+                seqId,
+                slots,
+              });
 
           const nowMs = Date.now();
           if (!cmdRecord) {
@@ -2394,20 +2732,28 @@ export async function startAllInOneServer(options = {}) {
               }
               set.add(prevActive.seqId);
             }
+            const compatParams = { ...resolvedSlotParams };
+            if (resolvedSlotParams.pump_switch !== undefined) compatParams.pumpSwitch = resolvedSlotParams.pump_switch;
+            if (resolvedSlotParams.target_pressure !== undefined) compatParams.targetPressure = resolvedSlotParams.target_pressure;
+            const pairedAckHex = cleanHex(downCmdDef.pairedAckCmdHex || downCmdDef.pairedCmdHex || '');
             cmdRecord = {
               id: ++state.commandLogIdCounter,
               commandUid: `CMD-${is14 ? '14N' : '10N'}-${String(state.commandLogIdCounter).padStart(4, '0')}`,
               deviceAddr: addr,
               protocolVersion: is14 ? '14+4N' : '10+4N',
+              templateId: boundTpl?.id || term.templateId,
               cmdHex: '0x' + cmdCodeClean,
-              pairedAckCmdHex: downCmdDef?.pairedAckCmdHex || '8101',
+              pairedAckCmdHex: pairedAckHex || null,
               seqId,
               sessionId: activeSessionId,
-              actionLabel: body.actionLabel || (pumpSwitch ? '远程启泵控制' : '远程停泵控制'),
-              params: is14 ? { pumpSwitch, targetPressure } : { pumpSwitch },
+              actionLabel: body.actionLabel || downCmdDef.name || `控制下发 0x${cmdCodeClean}`,
+              params: compatParams,
+              slotParams: resolvedSlotParams,
+              _slotDefs: declaredSlots,
               rawHex: bufferToHex(downlinkBuf),
               receiptStatus: 'pending',
               receiptLabel: RECEIPT_LABELS.pending,
+              stateVersion: 1,
               retryCount: 0,
               issuedBy: currentUser.account, // 强制使用服务端登录身份
               issuedAtMs: nowMs,
@@ -2419,12 +2765,52 @@ export async function startAllInOneServer(options = {}) {
           } else if (cmdRecord.receiptStatus === 'unknown_or_timeout') {
             cmdRecord.receiptStatus = 'pending';
             cmdRecord.receiptLabel = RECEIPT_LABELS.pending;
+            cmdRecord.stateVersion = (cmdRecord.stateVersion || 1) + 1;
             state.activeCommandsByDevice.set(addr, cmdRecord);
           }
+
+          const stripCmdPrivate = ({ _slotDefs, ...pub }) => pub;
 
           const timeoutMs = body.simulateTimeout
             ? Math.min(180, Math.max(60, Number(body.timeoutMs ?? 120)))
             : Math.min(30_000, Math.max(80, Number(body.timeoutMs ?? 2500)));
+
+          // V2.0.1: 先注册 waiter（在写 TCP/UDP 之前！），杜绝 <1ms 极速回执竞态！
+          let waitPromise = null;
+          if (body.waitForReceipt !== false && cmdRecord.receiptStatus === 'pending') {
+            waitPromise = new Promise((resolve) => {
+              const timer = setTimeout(() => {
+                state.pendingCommandWaiters.delete(cmdRecord.commandUid);
+                if (!isTerminalReceiptStatus(cmdRecord.receiptStatus)) {
+                  cmdRecord.receiptStatus = 'unknown_or_timeout';
+                  cmdRecord.receiptLabel = RECEIPT_LABELS.unknown_or_timeout;
+                  cmdRecord.stateVersion = (cmdRecord.stateVersion || 1) + 1;
+                  let set = state.staleOrFinishedSeqByDevice.get(addr);
+                  if (!set) {
+                    set = new Set();
+                    state.staleOrFinishedSeqByDevice.set(addr, set);
+                  }
+                  if (cmdRecord.seqId > 0) set.add(cmdRecord.seqId);
+                  broadcastWs((u) => (isSiteGroupAllowed(u, term.siteGroup) ? { type: 'command_receipt', command: stripCmdPrivate(cmdRecord) } : null));
+                }
+                resolve(cmdRecord);
+              }, timeoutMs);
+              state.pendingCommandWaiters.set(cmdRecord.commandUid, { resolve, timer });
+            });
+          } else if (body.waitForReceipt === false && cmdRecord.receiptStatus === 'pending') {
+            const asyncTimer = setTimeout(() => {
+              if (!isTerminalReceiptStatus(cmdRecord.receiptStatus)) {
+                cmdRecord.receiptStatus = 'unknown_or_timeout';
+                cmdRecord.receiptLabel = RECEIPT_LABELS.unknown_or_timeout;
+                cmdRecord.stateVersion = (cmdRecord.stateVersion || 1) + 1;
+              }
+              state.pendingCommandWaiters.delete(cmdRecord.commandUid);
+            }, timeoutMs);
+            state.pendingCommandWaiters.set(cmdRecord.commandUid, {
+              resolve: () => clearTimeout(asyncTimer),
+              timer: asyncTimer,
+            });
+          }
 
           const extTcp = state.externalTcpByAddr.get(addr);
           const extUdp = state.externalUdpByAddr.get(addr);
@@ -2444,61 +2830,30 @@ export async function startAllInOneServer(options = {}) {
           }
 
           if (body.waitForReceipt === false) {
-            const asyncTimer = setTimeout(() => {
-              if (cmdRecord.receiptStatus === 'pending') {
-                cmdRecord.receiptStatus = 'unknown_or_timeout';
-                cmdRecord.receiptLabel = RECEIPT_LABELS.unknown_or_timeout;
-              }
-              state.pendingCommandWaiters.delete(cmdRecord.commandUid);
-            }, timeoutMs);
-            state.pendingCommandWaiters.set(cmdRecord.commandUid, {
-              resolve: () => clearTimeout(asyncTimer),
-              timer: asyncTimer,
-            });
             return sendJson(res, 202, {
               ok: true,
-              command: { ...cmdRecord, terminalExecCount: term._simActuatorExecCount },
+              command: { ...stripCmdPrivate(cmdRecord), terminalExecCount: term._simActuatorExecCount },
             });
           }
 
-          if (cmdRecord.receiptStatus !== 'pending') {
-            return sendJson(res, 200, {
-              ok: true,
-              command: { ...cmdRecord, terminalExecCount: term._simActuatorExecCount },
-            });
+          if (waitPromise && cmdRecord.receiptStatus === 'pending') {
+            await waitPromise;
           }
-
-          await new Promise((resolve) => {
-            const timer = setTimeout(() => {
-              state.pendingCommandWaiters.delete(cmdRecord.commandUid);
-              if (cmdRecord.receiptStatus === 'pending') {
-                cmdRecord.receiptStatus = 'unknown_or_timeout';
-                cmdRecord.receiptLabel = RECEIPT_LABELS.unknown_or_timeout;
-                let set = state.staleOrFinishedSeqByDevice.get(addr);
-                if (!set) {
-                  set = new Set();
-                  state.staleOrFinishedSeqByDevice.set(addr, set);
-                }
-                if (cmdRecord.seqId > 0) set.add(cmdRecord.seqId);
-                broadcastWs((u) => (isSiteGroupAllowed(u, term.siteGroup) ? { type: 'command_receipt', command: cmdRecord } : null));
-              }
-              resolve(cmdRecord);
-            }, timeoutMs);
-            state.pendingCommandWaiters.set(cmdRecord.commandUid, { resolve, timer });
-          });
 
           return sendJson(res, 200, {
             ok: true,
-            command: { ...cmdRecord, terminalExecCount: term._simActuatorExecCount },
+            command: { ...stripCmdPrivate(cmdRecord), terminalExecCount: term._simActuatorExecCount },
           });
         }
 
         if (pathname === '/api/v1/commands/logs' && req.method === 'GET') {
           const allowedGroups = currentUser.allowedSiteGroups;
-          const logs = state.commandLogs.filter((c) => {
-            const term = state.terminalsByAddr.get(normalizeDeviceAddr(c.deviceAddr));
-            return !term || allowedGroups.includes(term.siteGroup);
-          });
+          const logs = state.commandLogs
+            .filter((c) => {
+              const term = state.terminalsByAddr.get(normalizeDeviceAddr(c.deviceAddr));
+              return !term || allowedGroups.includes(term.siteGroup);
+            })
+            .map(({ _slotDefs, ...pub }) => pub);
           return sendJson(res, 200, {
             logs,
             commands: logs,
@@ -2585,14 +2940,14 @@ export async function startAllInOneServer(options = {}) {
     }
   });
 
-  // WebSocket 握手：强制校验服务端会话 Cookie / Bearer / ?token=，未登录直接回 HTTP 401！
+  // V2.0.1 WebSocket 握手：仅允许 HttpOnly Cookie 或 Authorization: Bearer，彻底禁用 ?token= URL 传参！
   httpServer.on('upgrade', (req, socket) => {
     const urlObj = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
     if (!urlObj.pathname.startsWith('/ws/realtime')) {
       socket.destroy();
       return;
     }
-    const auth = authenticateRequest(req, urlObj, true);
+    const auth = authenticateRequest(req, urlObj, false);
     if (!auth) {
       socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
       socket.destroy();
@@ -2614,7 +2969,7 @@ export async function startAllInOneServer(options = {}) {
       ].join('\r\n')
     );
 
-    const client = { socket, user: auth.user };
+    const client = { socket, user: auth.user, token: auth.token, account: auth.user.account };
     wsClients.add(client);
 
     const cleanup = () => wsClients.delete(client);

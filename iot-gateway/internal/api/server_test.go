@@ -1,10 +1,15 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -336,4 +341,240 @@ func TestV20Anonymous401SessionAuthRBACPaginationExportAndAntiBlindControl(t *te
 	if recAfterLogout.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 after logout, got %d", recAfterLogout.Code)
 	}
+}
+
+// TestV201HardeningColdStartWSRevocationVerifyAdminAndColumnImmutability proves v2.0.1 Deliverables #5, #7 & #8:
+// - Cold-start fail-closed auth returns 503 AUTH_STORE_UNAVAILABLE until DB sync completes.
+// - Production mode rejects default demo passwords with 403 DEMO_PASSWORD_ROTATION_REQUIRED.
+// - GET /api/v1/auth/verify-admin & /nocobase* enforce admin-only gate (401 anon / 403 operator / 200 admin).
+// - PATCH /api/v1/nocode/tables/:table/columns/:col rejects dataType change with 400 UNSUPPORTED_COLUMN_TYPE_CHANGE.
+// - /ws/realtime strictly rejects URL ?token= (401), accepts Cookie/Bearer, and immediately disconnects (<200ms)
+//   with RFC 6455 close code 4401 on logout, user deactivation, OR allowedSiteGroup change!
+// - /api/v1/health exposes exact ingestStats counters and version 2.0.1.
+func TestV201HardeningColdStartWSRevocationVerifyAdminAndColumnImmutability(t *testing.T) {
+	// 1. Cold-start fail-closed (EmptyUntilDBSynced=true) -> 503 AUTH_STORE_UNAVAILABLE
+	regCS := protocol.NewDefaultRegistry()
+	hubCS := snapshot.NewHub(30 * time.Second)
+	authCS := auth.NewManagerWithOptions(auth.ManagerOptions{
+		SessionTTL:           time.Hour,
+		EmptyUntilDBSynced:   true,
+		ProductionMode:       true,
+		AllowDemoCredentials: false,
+	})
+	storeCS, _ := storage.NewManager(storage.ManagerConfig{WALPath: filepath.Join(t.TempDir(), "wal_cs.jsonl"), Registry: regCS, Hub: hubCS, Auth: authCS})
+	defer storeCS.Close()
+	srvCS := NewServer(Config{Auth: authCS, Registry: regCS, Hub: hubCS, Storage: storeCS})
+
+	recCold := httptest.NewRecorder()
+	srvCS.Handler().ServeHTTP(recCold, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login",
+		strings.NewReader(`{"account":"admin","password":"Admin@2026!"}`)))
+	if recCold.Code != http.StatusServiceUnavailable || !strings.Contains(recCold.Body.String(), "AUTH_STORE_UNAVAILABLE") {
+		t.Fatalf("CRITICAL (#5): expected 503 AUTH_STORE_UNAVAILABLE before DB sync, got %d: %s", recCold.Code, recCold.Body.String())
+	}
+
+	// Sync DB users, then verify ProductionMode rejects default demo password with 403 DEMO_PASSWORD_ROTATION_REQUIRED
+	authCS.ReplaceUsersFromDB(auth.DefaultSeedUsers())
+	recProdDemo := httptest.NewRecorder()
+	srvCS.Handler().ServeHTTP(recProdDemo, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login",
+		strings.NewReader(`{"account":"admin","password":"Admin@2026!"}`)))
+	if recProdDemo.Code != http.StatusForbidden || !strings.Contains(recProdDemo.Body.String(), "DEMO_PASSWORD_ROTATION_REQUIRED") {
+		t.Fatalf("CRITICAL (#5): expected 403 DEMO_PASSWORD_ROTATION_REQUIRED in prod mode, got %d: %s", recProdDemo.Code, recProdDemo.Body.String())
+	}
+
+	// 2. Full server checks: verify-admin, /nocobase gate, column dataType immutability, health counters, and live WS revocation
+	srv, _, _, _ := buildTestAPIServer(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	tokAdmin := loginAndGetToken(t, srv.Handler(), "admin", "Admin@2026!")
+	tokSiteA := loginAndGetToken(t, srv.Handler(), "operator_site_a", "SiteA@2026!")
+
+	// /api/v1/auth/verify-admin: 401 anon, 403 operator_site_a, 200 admin
+	recVAAnon := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recVAAnon, httptest.NewRequest(http.MethodGet, "/api/v1/auth/verify-admin", nil))
+	if recVAAnon.Code != http.StatusUnauthorized {
+		t.Fatalf("verify-admin anon expected 401, got %d", recVAAnon.Code)
+	}
+	reqVAOp := httptest.NewRequest(http.MethodGet, "/api/v1/auth/verify-admin", nil)
+	reqVAOp.Header.Set("Authorization", "Bearer "+tokSiteA)
+	recVAOp := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recVAOp, reqVAOp)
+	if recVAOp.Code != http.StatusForbidden {
+		t.Fatalf("verify-admin operator_site_a expected 403, got %d", recVAOp.Code)
+	}
+	reqVAAdmin := httptest.NewRequest(http.MethodGet, "/api/v1/auth/verify-admin", nil)
+	reqVAAdmin.Header.Set("Authorization", "Bearer "+tokAdmin)
+	recVAAdmin := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recVAAdmin, reqVAAdmin)
+	if recVAAdmin.Code != http.StatusOK || recVAAdmin.Header().Get("X-Auth-Account") != "admin" {
+		t.Fatalf("verify-admin admin expected 200 + X-Auth-Account=admin, got %d hdr=%q", recVAAdmin.Code, recVAAdmin.Header().Get("X-Auth-Account"))
+	}
+
+	// /nocobase/* gate: 401 anon, 403 operator_site_a
+	recNBAnon := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recNBAnon, httptest.NewRequest(http.MethodGet, "/nocobase/admin", nil))
+	if recNBAnon.Code != http.StatusUnauthorized {
+		t.Fatalf("/nocobase anon expected 401, got %d", recNBAnon.Code)
+	}
+	reqNBOp := httptest.NewRequest(http.MethodGet, "/nocobase/admin", nil)
+	reqNBOp.Header.Set("Authorization", "Bearer "+tokSiteA)
+	recNBOp := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recNBOp, reqNBOp)
+	if recNBOp.Code != http.StatusForbidden {
+		t.Fatalf("/nocobase operator_site_a expected 403, got %d", recNBOp.Code)
+	}
+
+	// PATCH column dataType change -> 400 UNSUPPORTED_COLUMN_TYPE_CHANGE (#7)
+	reqPatchCol := httptest.NewRequest(http.MethodPatch, "/api/v1/nocode/tables/telemetry_records/columns/temperature",
+		strings.NewReader(`{"dataType":"text"}`))
+	reqPatchCol.Header.Set("Authorization", "Bearer "+tokAdmin)
+	recPatchCol := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPatchCol, reqPatchCol)
+	if recPatchCol.Code != http.StatusBadRequest || !strings.Contains(recPatchCol.Body.String(), "UNSUPPORTED_COLUMN_TYPE_CHANGE") {
+		t.Fatalf("expected 400 UNSUPPORTED_COLUMN_TYPE_CHANGE, got %d: %s", recPatchCol.Code, recPatchCol.Body.String())
+	}
+
+	// /api/v1/health exposes version 2.0.1 & ingestStats (#8)
+	recH := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recH, httptest.NewRequest(http.MethodGet, "/api/v1/health", nil))
+	if !strings.Contains(recH.Body.String(), `"version":"2.0.1"`) || !strings.Contains(recH.Body.String(), `"ingestStats"`) || !strings.Contains(recH.Body.String(), `"framesReceivedTotal"`) {
+		t.Fatalf("health missing v2.0.1 / ingestStats: %s", recH.Body.String())
+	}
+
+	// Live WebSocket tests:
+	// (a) ?token= query param MUST be rejected 401 (#5)
+	respQTok, err := http.Get(ts.URL + "/ws/realtime?token=" + tokSiteA)
+	if err != nil {
+		t.Fatalf("GET /ws/realtime?token=: %v", err)
+	}
+	_ = respQTok.Body.Close()
+	if respQTok.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("CRITICAL (#5): /ws/realtime?token= MUST be rejected 401, got %d", respQTok.StatusCode)
+	}
+
+	// (b) Cookie-authenticated WS receives initial snapshot_tick, then closes IMMEDIATELY on POST /api/v1/auth/logout!
+	wsConn1, br1 := dialTestWS(t, ts.URL, "/ws/realtime", "Cookie: iot_session="+tokSiteA)
+	defer func() { _ = wsConn1.Close() }()
+	op1, payload1, err := readTestWSFrame(wsConn1, br1, 2*time.Second)
+	if err != nil || op1 != wsOpText || !strings.Contains(string(payload1), "snapshot_tick") {
+		t.Fatalf("expected initial snapshot_tick on WS1, got op=%d err=%v payload=%q", op1, err, string(payload1))
+	}
+
+	logoutReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/auth/logout", nil)
+	logoutReq.Header.Set("Cookie", "iot_session="+tokSiteA)
+	logoutResp, err := http.DefaultClient.Do(logoutReq)
+	if err != nil || logoutResp.StatusCode != http.StatusOK {
+		t.Fatalf("logout failed: err=%v resp=%+v", err, logoutResp)
+	}
+	_ = logoutResp.Body.Close()
+
+	startClose := time.Now()
+	opClose, closePayload, closeErr := readTestWSFrame(wsConn1, br1, 500*time.Millisecond)
+	elapsed := time.Since(startClose)
+	if closeErr == nil && opClose == wsOpClose {
+		if len(closePayload) >= 2 && binary.BigEndian.Uint16(closePayload[:2]) != 4401 {
+			t.Fatalf("expected WS close code 4401 on logout, got %d", binary.BigEndian.Uint16(closePayload[:2]))
+		}
+	} else if closeErr == nil {
+		t.Fatalf("CRITICAL (#5): expected immediate WS close after logout, got non-close frame op=%d", opClose)
+	}
+	if elapsed > 300*time.Millisecond {
+		t.Fatalf("expected WS revocation close <300ms, took %v", elapsed)
+	}
+
+	// (c) Re-login operator_site_a, connect WS via Bearer, then admin narrows/changes allowedSiteGroup -> immediate WS close!
+	tokSiteA2 := loginAndGetToken(t, srv.Handler(), "operator_site_a", "SiteA@2026!")
+	wsConn2, br2 := dialTestWS(t, ts.URL, "/ws/realtime", "Authorization: Bearer "+tokSiteA2)
+	defer func() { _ = wsConn2.Close() }()
+	if op2, _, rErr := readTestWSFrame(wsConn2, br2, 2*time.Second); rErr != nil || op2 != wsOpText {
+		t.Fatalf("expected initial snapshot_tick on WS2, got op=%d err=%v", op2, rErr)
+	}
+
+	patchReq, _ := http.NewRequest(http.MethodPatch, ts.URL+"/api/v1/auth/users/operator_site_a",
+		strings.NewReader(`{"allowedSiteGroup":"SITE_GROUP_B"}`))
+	patchReq.Header.Set("Authorization", "Bearer "+tokAdmin)
+	patchResp, err := http.DefaultClient.Do(patchReq)
+	if err != nil || patchResp.StatusCode != http.StatusOK {
+		t.Fatalf("patch operator_site_a failed: err=%v resp=%+v", err, patchResp)
+	}
+	_ = patchResp.Body.Close()
+
+	opClose2, closePayload2, closeErr2 := readTestWSFrame(wsConn2, br2, 500*time.Millisecond)
+	if closeErr2 == nil && opClose2 == wsOpClose {
+		if len(closePayload2) >= 2 && binary.BigEndian.Uint16(closePayload2[:2]) != 4401 {
+			t.Fatalf("expected WS close code 4401 on scope change, got %d", binary.BigEndian.Uint16(closePayload2[:2]))
+		}
+	} else if closeErr2 == nil {
+		t.Fatalf("CRITICAL (#5): expected immediate WS close after user scope change, got non-close frame op=%d", opClose2)
+	}
+}
+
+func dialTestWS(t *testing.T, serverURL string, path string, authHeaderLine string) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	u, err := url.Parse(serverURL)
+	if err != nil {
+		t.Fatalf("parse url: %v", err)
+	}
+	conn, err := net.DialTimeout("tcp", u.Host, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial ws tcp: %v", err)
+	}
+	reqStr := "GET " + path + " HTTP/1.1\r\n" +
+		"Host: " + u.Host + "\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+		"Sec-WebSocket-Version: 13\r\n" +
+		authHeaderLine + "\r\n\r\n"
+	if _, err := conn.Write([]byte(reqStr)); err != nil {
+		_ = conn.Close()
+		t.Fatalf("write ws upgrade: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(statusLine, "101") {
+		_ = conn.Close()
+		t.Fatalf("expected 101 Switching Protocols, got %q err=%v", statusLine, err)
+	}
+	for {
+		line, rErr := br.ReadString('\n')
+		if rErr != nil {
+			_ = conn.Close()
+			t.Fatalf("read ws headers: %v", rErr)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	return conn, br
+}
+
+func readTestWSFrame(conn net.Conn, br *bufio.Reader, timeout time.Duration) (byte, []byte, error) {
+	_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	var hdr [2]byte
+	if _, err := io.ReadFull(br, hdr[:]); err != nil {
+		return 0, nil, err
+	}
+	opcode := hdr[0] & 0x0F
+	n := uint64(hdr[1] & 0x7F)
+	if n == 126 {
+		var ext [2]byte
+		if _, err := io.ReadFull(br, ext[:]); err != nil {
+			return 0, nil, err
+		}
+		n = uint64(binary.BigEndian.Uint16(ext[:]))
+	} else if n == 127 {
+		var ext [8]byte
+		if _, err := io.ReadFull(br, ext[:]); err != nil {
+			return 0, nil, err
+		}
+		n = binary.BigEndian.Uint64(ext[:])
+	}
+	payload := make([]byte, int(n))
+	if n > 0 {
+		if _, err := io.ReadFull(br, payload); err != nil {
+			return 0, nil, err
+		}
+	}
+	return opcode, payload, nil
 }

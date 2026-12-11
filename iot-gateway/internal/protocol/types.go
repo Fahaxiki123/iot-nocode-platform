@@ -53,17 +53,22 @@ const (
 
 // SlotDef defines one 4-byte slot inside the N*4B payload of a 10+4N or 14+4N frame.
 type SlotDef struct {
-	SlotIndex   int     `json:"slotIndex"`
-	FieldKey    string  `json:"fieldKey"`
-	Label       string  `json:"label"`
-	DataType    string  `json:"dataType"`              // int32 | uint32 | float32
-	Scale       float64 `json:"scale"`                 // default 1.0 if 0
-	Offset      float64 `json:"offset"`                // value = raw * scale + offset
-	Unit        string  `json:"unit"`                  // e.g. °C, MPa, m³/h, V
-	Tolerance   float64 `json:"tolerance,omitempty"`   // e.g. 0.02 MPa readback tolerance
-	GpsRole     string  `json:"gpsRole,omitempty"`     // "" | "lon" | "lat"
-	GpsFormat   string  `json:"gpsFormat,omitempty"`   // "" | "float_deg" | "ddmm"
-	CoordSystem string  `json:"coordSystem,omitempty"` // WGS84 | GCJ02 | BD09
+	SlotIndex     int               `json:"slotIndex"`
+	FieldKey      string            `json:"fieldKey"`
+	Label         string            `json:"label"`
+	DataType      string            `json:"dataType"`                // int32 | uint32 | float32
+	Scale         float64           `json:"scale"`                   // default 1.0 if 0
+	Offset        float64           `json:"offset"`                  // value = raw * scale + offset
+	Unit          string            `json:"unit"`                    // e.g. °C, MPa, m³/h, V
+	Tolerance     float64           `json:"tolerance,omitempty"`     // e.g. 0.02 MPa or 0.1 °C readback tolerance
+	ControlKind   string            `json:"controlKind,omitempty"`   // "" | "switch" | "number"
+	ControlWidget string            `json:"controlWidget,omitempty"` // "" | "switch" | "number" (alias of ControlKind)
+	Min           *float64          `json:"min,omitempty"`           // inclusive lower bound for numeric control slots
+	Max           *float64          `json:"max,omitempty"`           // inclusive upper bound for numeric control slots
+	EnumLabels    map[string]string `json:"enumLabels,omitempty"`    // e.g. {"0":"停机","1":"启动"}
+	GpsRole       string            `json:"gpsRole,omitempty"`       // "" | "lon" | "lat"
+	GpsFormat     string            `json:"gpsFormat,omitempty"`     // "" | "float_deg" | "ddmm"
+	CoordSystem   string            `json:"coordSystem,omitempty"`   // WGS84 | GCJ02 | BD09
 }
 
 // CommandDef defines a command code (2B), capabilities, paired receipt command, and exact N*4B slot layout.
@@ -115,6 +120,7 @@ type ProtocolTemplate struct {
 	Commands        []CommandDef `json:"commands"`
 	IsActive        bool         `json:"isActive"`
 	UpdatedAt       time.Time    `json:"updatedAt"`
+	normalized      bool
 }
 
 // DecodedField captures a single decoded 4-byte slot.

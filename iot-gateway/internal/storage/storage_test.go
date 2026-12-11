@@ -257,3 +257,136 @@ func TestCSVFormulaInjectionSanitizationAndProtectedTables(t *testing.T) {
 		}
 	}
 }
+
+// TestWALQuarantineWriteUnavailablePreservesOriginalRecord proves v2.0.1 Deliverable #6:
+// If wal_quarantine.jsonl cannot be written/synced (e.g. unwritable path/directory collision),
+// NEITHER corrupt JSONL lines NOR permanently rejected records are removed from wal_buffer.jsonl!
+func TestWALQuarantineWriteUnavailablePreservesOriginalRecord(t *testing.T) {
+	// Case A: Permanent DB reject while quarantine path is blocked by a directory
+	dirA := t.TempDir()
+	walPathA := filepath.Join(dirA, "wal_buffer.jsonl")
+	walA, err := NewDiskWAL(walPathA)
+	if err != nil {
+		t.Fatalf("NewDiskWAL A: %v", err)
+	}
+	if err := walA.Append(WALRecord{
+		RecordUID: "poison-keep-1",
+		Kind:      "telemetry",
+		QueuedAt:  time.Now().UTC(),
+		Telemetry: &TelemetryRow{RecordUID: "poison-keep-1", TableName: "telemetry_records", DeviceAddr: "0x0101"},
+	}); err != nil {
+		t.Fatalf("Append A: %v", err)
+	}
+	// Make quarantinePath a directory so OpenFile fails deterministically across Windows & Linux
+	if err := os.MkdirAll(walA.QuarantinePath(), 0o755); err != nil {
+		t.Fatalf("mkdir blocking quarantine A: %v", err)
+	}
+	replayedA, remA, errA := walA.Replay(func(rec WALRecord) (bool, error) {
+		return true, &PGError{Code: "22P02", Message: "invalid syntax"}
+	})
+	if errA == nil || replayedA != 0 || remA != 1 || walA.Count() != 1 {
+		t.Fatalf("CRITICAL (#6): expected quarantine failure to preserve record (0,1,err), got (%d,%d,%v) count=%d", replayedA, remA, errA, walA.Count())
+	}
+	rawA, _ := os.ReadFile(walPathA)
+	if !strings.Contains(string(rawA), "poison-keep-1") {
+		t.Fatalf("CRITICAL (#6): record was silently lost from wal_buffer.jsonl! content=%q", string(rawA))
+	}
+
+	// Case B: Corrupt JSONL line while quarantine path is blocked by a directory
+	dirB := t.TempDir()
+	walPathB := filepath.Join(dirB, "wal_buffer.jsonl")
+	if err := os.WriteFile(walPathB, []byte("{corrupt_must_not_vanish\n"), 0o644); err != nil {
+		t.Fatalf("seed corrupt B: %v", err)
+	}
+	walB, err := NewDiskWAL(walPathB)
+	if err != nil {
+		t.Fatalf("NewDiskWAL B: %v", err)
+	}
+	if err := os.MkdirAll(walB.QuarantinePath(), 0o755); err != nil {
+		t.Fatalf("mkdir blocking quarantine B: %v", err)
+	}
+	replayedB, remB, errB := walB.Replay(func(rec WALRecord) (bool, error) {
+		return false, nil
+	})
+	if errB == nil || replayedB != 0 || remB != 1 || walB.Count() != 1 {
+		t.Fatalf("CRITICAL (#6): expected corrupt-line quarantine failure to preserve original WAL (0,1,err), got (%d,%d,%v) count=%d", replayedB, remB, errB, walB.Count())
+	}
+	rawB, _ := os.ReadFile(walPathB)
+	if !strings.Contains(string(rawB), "{corrupt_must_not_vanish") {
+		t.Fatalf("CRITICAL (#6): corrupt line was silently lost from wal_buffer.jsonl! content=%q", string(rawB))
+	}
+}
+
+// TestPatchNoCodeColumnImmutabilityMappedAliasesAndIngestCounters proves v2.0.1 Deliverables #7 & #8:
+// - PatchNoCodeColumn rejects changing an existing column's dataType with ErrColumnTypeImmutable.
+// - ProjectMappedAliases projects field_mappings targetColumn aliases into live snapshot metrics.
+// - IngestStats reconciles totalFramesReceived == persistedRows + throttledByPolicy + walQueued + failedFrames.
+func TestPatchNoCodeColumnImmutabilityMappedAliasesAndIngestCounters(t *testing.T) {
+	reg := protocol.NewDefaultRegistry()
+	hub := snapshot.NewHub(30 * time.Second)
+	mgr, err := NewManager(ManagerConfig{
+		WALPath:  filepath.Join(t.TempDir(), "wal.jsonl"),
+		Registry: reg,
+		Hub:      hub,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	// 1. Immutable column dataType guard (#7)
+	textType := "text"
+	if _, err := mgr.PatchNoCodeColumn(context.Background(), "telemetry_records", "temperature", "", nil, &textType, nil, nil); !errors.Is(err, ErrColumnTypeImmutable) {
+		t.Fatalf("expected ErrColumnTypeImmutable when changing temperature number->text, got %v", err)
+	}
+	sameType := "number"
+	newLabel := "温度(校准)"
+	patched, err := mgr.PatchNoCodeColumn(context.Background(), "telemetry_records", "temperature", "", &newLabel, &sameType, nil, nil)
+	if err != nil || patched.DisplayName != newLabel {
+		t.Fatalf("expected PatchNoCodeColumn with unchanged dataType to succeed, got %+v err=%v", patched, err)
+	}
+
+	// 2. Mapped alias projection (#7): oxygen_raw -> oxygen_percent
+	if _, err := mgr.UpsertMapping(context.Background(), FieldMapping{
+		TemplateID:   protocol.DefaultTemplate14ID,
+		CmdHex:       "0x0001",
+		FieldKey:     "oxygen_raw",
+		TargetTable:  "telemetry_records",
+		TargetColumn: "oxygen_percent",
+	}); err != nil {
+		t.Fatalf("UpsertMapping: %v", err)
+	}
+	proj := mgr.ProjectMappedAliases(protocol.DefaultTemplate14ID, "0x0001", map[string]float64{"oxygen_raw": 20.9, "temperature": 22.1})
+	if proj["oxygen_raw"] != 20.9 || proj["oxygen_percent"] != 20.9 || proj["temperature"] != 22.1 {
+		t.Fatalf("expected mapped alias oxygen_percent=20.9 alongside oxygen_raw, got %+v", proj)
+	}
+
+	// 3. Per-frame ingest reconciliation (#8): 4 frames (1 periodic save, 2 throttled, 1 alarm save)
+	tpl14, _ := reg.GetStrict(protocol.DefaultTemplate14ID)
+	base := time.Now().UTC()
+	samples := []struct {
+		offset time.Duration
+		press  float64
+		alarm  float64
+	}{
+		{0, 0.40, 0},                // saved (periodic)
+		{2 * time.Second, 0.405, 0}, // throttled
+		{4 * time.Second, 0.408, 0}, // throttled
+		{6 * time.Second, 0.408, 2}, // saved (on_alarm)
+	}
+	for i, s := range samples {
+		raw, _ := protocol.EncodeFrame(tpl14, 0x0101, protocol.CmdTelemetryReport14, uint16(i+1),
+			[]float64{22.0, s.press, 300.0, 380.0, 1, s.alarm, 120.11, 30.89})
+		df, _, _ := protocol.DecodeExactFrame(tpl14, raw)
+		df.ReceivedAt = base.Add(s.offset)
+		snap := hub.ApplyTelemetryIngest(df.DeviceAddr, df.VersionType, df.TemplateID, df.SeqID, "tcp", "s1", df.Values, df.GPS.HasGPS, df.GPS.WGS84Lon, df.GPS.WGS84Lat, nil, df.ReceivedAt)
+		mgr.ProcessTelemetryFrame(df, snap)
+	}
+	st := mgr.IngestStats()
+	if st.TotalFramesReceived != 4 || st.PersistedRows != 2 || st.ThrottledByPolicy != 2 || st.WALQueued != 0 || st.FailedFrames != 0 {
+		t.Fatalf("unexpected IngestStats: %+v", st)
+	}
+	if st.TotalFramesReceived != st.PersistedRows+st.ThrottledByPolicy+st.WALQueued+st.FailedFrames {
+		t.Fatalf("IngestStats reconciliation drift: %+v", st)
+	}
+}

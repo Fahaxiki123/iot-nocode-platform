@@ -411,42 +411,117 @@ export function getMetricMetaByKey(key) {
 }
 
 /**
- * Protocol Capability Inspection (#7):
- * Checks whether a terminal's bound protocol template supports `set_pressure`
+ * Resolve a live metric value for a terminal, supporting both direct keys
+ * and mapped No-Code target column aliases (e.g. oxygen_raw -> oxygen_percent).
+ */
+export function resolveTerminalMetric(terminal, metricKey) {
+  if (!terminal || !metricKey) return undefined;
+  const metrics = terminal.latestMetrics || {};
+  if (metrics[metricKey] !== undefined && metrics[metricKey] !== null) {
+    return metrics[metricKey];
+  }
+  const tplId = terminal.templateId || '';
+  const exactMap = store.mappings.find(
+    (m) => m.targetColumn === metricKey && (!tplId || m.templateId === tplId)
+  );
+  if (exactMap && metrics[exactMap.fieldKey] !== undefined && metrics[exactMap.fieldKey] !== null) {
+    return metrics[exactMap.fieldKey];
+  }
+  const anyMap = store.mappings.find((m) => m.targetColumn === metricKey);
+  if (anyMap && metrics[anyMap.fieldKey] !== undefined && metrics[anyMap.fieldKey] !== null) {
+    return metrics[anyMap.fieldKey];
+  }
+  return undefined;
+}
+
+/**
+ * Find the exact bound ProtocolTemplate for a terminal (NEVER silently falling back
+ * to another template when an explicit templateId is configured!).
+ */
+export function findTerminalTemplate(terminal) {
+  if (!terminal) return null;
+  if (terminal.templateId) {
+    return store.protocols.find((p) => p.id === terminal.templateId) || null;
+  }
+  const defaultId = (terminal.protocolVersion || '14+4N') === '10+4N' ? 'tpl-10n-legacy' : 'tpl-14n-default';
+  return store.protocols.find((p) => p.id === defaultId) || null;
+}
+
+function parseNullableBound(v) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function normalizeControlSlot(slot, idx = 0) {
+  const fieldKey = slot.fieldKey || slot.field_key || slot.key || `slot_${idx}`;
+  const rawWidget = String(slot.controlWidget || slot.control_widget || slot.controlKind || slot.control_kind || '').toLowerCase();
+  const inferredSwitch = rawWidget === 'switch' || (!rawWidget && (fieldKey.toLowerCase().includes('switch') || (slot.enumLabels && Object.keys(slot.enumLabels).length === 2)));
+  const widget = inferredSwitch ? 'switch' : 'number';
+  const rawMin = parseNullableBound(slot.min);
+  const rawMax = parseNullableBound(slot.max);
+  const min = rawMin !== null ? rawMin : widget === 'switch' ? 0 : null;
+  const max = rawMax !== null ? rawMax : widget === 'switch' ? 1 : null;
+  const rawEnum = slot.enumLabels || slot.enum_labels || null;
+  let enumLabels = null;
+  if (rawEnum && typeof rawEnum === 'object' && Object.keys(rawEnum).length > 0) {
+    enumLabels = { ...rawEnum };
+  } else if (widget === 'switch') {
+    enumLabels = { '0': '停机/关闭', '1': '启动/开启' };
+  }
+  return {
+    ...slot,
+    slotIndex: Number(slot.slotIndex ?? idx),
+    fieldKey,
+    label: slot.label || slot.name || fieldKey,
+    dataType: slot.dataType || slot.data_type || (widget === 'switch' ? 'uint32' : 'float32'),
+    unit: slot.unit || '',
+    controlWidget: widget,
+    controlKind: widget,
+    min,
+    max,
+    enumLabels
+  };
+}
+
+/**
+ * Return ALL declared downlink control commands for a terminal's bound protocol template.
+ * NEVER defaults to commands[0] and NEVER infers control capabilities from protocolVersion!
+ */
+export function getTerminalControlCommands(terminal) {
+  const tpl = findTerminalTemplate(terminal);
+  if (!tpl || !Array.isArray(tpl.commands)) return [];
+  return tpl.commands
+    .filter((c) => {
+      const dir = String(c?.direction || '').toLowerCase();
+      return dir === 'downlink' || dir === 'down' || Boolean(c?.isControl);
+    })
+    .map((c) => {
+      const rawSlots = Array.isArray(c.slots) ? c.slots : Array.isArray(c.fields) ? c.fields : [];
+      return {
+        ...c,
+        cmdHex: cleanHex(c.cmdHex || c.cmd_hex || ''),
+        name: c.name || `控制指令 0x${cleanHex(c.cmdHex || c.cmd_hex || '')}`,
+        slots: rawSlots.map((s, idx) => normalizeControlSlot(s, idx))
+      };
+    });
+}
+
+/**
+ * Legacy-compatible helper retained for capability checks (strictly template-driven).
  */
 export function getTerminalCapabilities(terminal) {
-  if (!terminal) {
-    return { supportsPumpSwitch: false, supportsSetPressure: false, downCmdHex: '' };
+  const cmds = getTerminalControlCommands(terminal);
+  if (cmds.length === 0) {
+    return { hasControlCommands: false, supportsPumpSwitch: false, supportsSetPressure: false, downCmdHex: '' };
   }
-  const tpl =
-    store.protocols.find((p) => p.id === terminal.templateId) ||
-    store.protocols.find((p) => p.versionType === terminal.protocolVersion);
-
-  const downCmd = (tpl?.commands || []).find((c) => c.direction === 'downlink' || c.isControl);
-  if (!downCmd) {
-    const is14 = terminal.protocolVersion === '14+4N';
-    return {
-      supportsPumpSwitch: true,
-      supportsSetPressure: is14,
-      downCmdHex: is14 ? '0101' : '0102'
-    };
-  }
-
-  if (Array.isArray(downCmd.capabilities) && downCmd.capabilities.length > 0) {
-    return {
-      supportsPumpSwitch: downCmd.capabilities.includes('pump_switch'),
-      supportsSetPressure: downCmd.capabilities.includes('set_pressure'),
-      downCmdHex: cleanHex(downCmd.cmdHex)
-    };
-  }
-
-  const hasPressureSlot = (downCmd.slots || []).some((s) =>
-    ['target_pressure', 'target_pressure_setpoint', 'target_value'].includes(s.fieldKey)
-  );
+  const primary = cmds[0];
+  const allSlots = cmds.flatMap((c) => c.slots || []);
   return {
-    supportsPumpSwitch: true,
-    supportsSetPressure: terminal.protocolVersion === '14+4N' && hasPressureSlot,
-    downCmdHex: cleanHex(downCmd.cmdHex)
+    hasControlCommands: true,
+    supportsPumpSwitch: allSlots.some((s) => s.controlWidget === 'switch' || s.fieldKey === 'pump_switch'),
+    supportsSetPressure: allSlots.some((s) => ['target_pressure', 'target_pressure_setpoint'].includes(s.fieldKey)),
+    downCmdHex: primary.cmdHex
   };
 }
 
@@ -481,6 +556,14 @@ function appendTerminalHistory(terminal) {
   for (const [k, v] of Object.entries(terminal.latestMetrics || {})) {
     const num = Number(v);
     if (Number.isFinite(num)) sample[k] = num;
+  }
+  // Project active mapped target columns (e.g. oxygen_raw -> oxygen_percent) into live trend history
+  for (const m of store.mappings) {
+    if (m.targetColumn && sample[m.targetColumn] === undefined && sample[m.fieldKey] !== undefined) {
+      if (!terminal.templateId || m.templateId === terminal.templateId) {
+        sample[m.targetColumn] = sample[m.fieldKey];
+      }
+    }
   }
   buf.push(sample);
   if (buf.length > 60) {
@@ -739,6 +822,10 @@ function normalizeProtocolCommand(cmd, idx = 0) {
           : fKey === 'lat'
             ? 'lat'
             : 'none';
+    const rawWidget = s.controlWidget || s.control_widget || s.controlKind || s.control_kind || '';
+    const minVal = parseNullableBound(s.min);
+    const maxVal = parseNullableBound(s.max);
+    const rawEnum = s.enumLabels || s.enum_labels || null;
     return {
       slotIndex: Number(s.slotIndex ?? s.slot_index ?? sIdx),
       fieldKey: fKey,
@@ -749,7 +836,12 @@ function normalizeProtocolCommand(cmd, idx = 0) {
       scale: Number(s.scale ?? 1),
       offset: Number(s.offset ?? 0),
       unit: s.unit || '',
-      tolerance: s.tolerance !== undefined ? Number(s.tolerance) : undefined,
+      tolerance: s.tolerance !== undefined && s.tolerance !== null && s.tolerance !== '' ? Number(s.tolerance) : undefined,
+      controlWidget: rawWidget || undefined,
+      controlKind: rawWidget || undefined,
+      min: minVal,
+      max: maxVal,
+      enumLabels: rawEnum && typeof rawEnum === 'object' ? { ...rawEnum } : undefined,
       gpsRole,
       gpsFormat: s.gpsFormat || s.gps_format || 'float_deg',
       coordSystem: s.coordSystem || s.coord_system || 'WGS84'
@@ -862,32 +954,101 @@ export async function loadMaintenanceRecords() {
   }));
 }
 
-/* ---------- Strict Receipt Tracking by commandUid & Newest Timestamp (#6) ---------- */
-function applyCommandRecordToReceiptState(cmdObj) {
-  if (!cmdObj || !cmdObj.deviceAddr) return;
-  if (cmdObj.commandUid) {
-    store.commandsByUid[cmdObj.commandUid] = cmdObj;
+/* ---------- Strict Monotonic Receipt Tracking by commandUid (#6 & v2.0.1) ---------- */
+const TERMINAL_RECEIPT_STATUSES = new Set([
+  'applied_confirmed',
+  'verified_readback',
+  'exec_failed',
+  'readback_mismatch',
+  'invalid_receipt',
+  'session_disconnected',
+  'unknown_or_timeout',
+  'rejected_offline'
+]);
+
+function receiptStatusRank(status) {
+  return TERMINAL_RECEIPT_STATUSES.has(status) ? 2 : 1;
+}
+
+function mergeCommandRecordMonotonic(existing, incoming) {
+  if (!existing) return incoming;
+  if (!incoming) return existing;
+  if (existing.commandUid && incoming.commandUid && existing.commandUid === incoming.commandUid) {
+    const existingRank = receiptStatusRank(existing.receiptStatus);
+    const incomingRank = receiptStatusRank(incoming.receiptStatus);
+    if (existingRank > incomingRank) {
+      // NEVER regress a terminal state (applied_confirmed / exec_failed / etc.) back to pending!
+      return {
+        ...incoming,
+        ...existing,
+        id: existing.id || incoming.id,
+        seqId: existing.seqId || incoming.seqId
+      };
+    }
+    if (
+      existingRank === incomingRank &&
+      Number(existing.stateVersion || 0) > Number(incoming.stateVersion || 0)
+    ) {
+      return existing;
+    }
   }
-  const addr = cmdObj.deviceAddr;
+  return incoming;
+}
+
+function upsertCommandLogMonotonic(cmdObj) {
+  if (!cmdObj) return cmdObj;
+  const existingByUid = cmdObj.commandUid ? store.commandsByUid[cmdObj.commandUid] : null;
+  const merged = mergeCommandRecordMonotonic(existingByUid, cmdObj);
+  if (merged.commandUid) {
+    store.commandsByUid[merged.commandUid] = merged;
+  }
+  const idx = store.commandLogs.findIndex(
+    (c) => c.commandUid && merged.commandUid && c.commandUid === merged.commandUid
+  );
+  if (idx >= 0) {
+    const cur = mergeCommandRecordMonotonic(store.commandLogs[idx], merged);
+    store.commandLogs.splice(idx, 1, cur);
+    return cur;
+  }
+  store.commandLogs.unshift(merged);
+  return merged;
+}
+
+function applyCommandRecordToReceiptState(cmdObj) {
+  if (!cmdObj || !cmdObj.deviceAddr) return null;
+  const existingByUid = cmdObj.commandUid ? store.commandsByUid[cmdObj.commandUid] : null;
+  const effective = mergeCommandRecordMonotonic(existingByUid, cmdObj);
+  if (effective.commandUid) {
+    store.commandsByUid[effective.commandUid] = effective;
+  }
+
+  const addr = effective.deviceAddr;
   const current = store.latestReceiptsByDevice[addr];
-  const incomingIssuedMs = new Date(cmdObj.issuedAt || 0).getTime() || 0;
+  const incomingIssuedMs = new Date(effective.issuedAt || 0).getTime() || 0;
   const currentIssuedMs = current ? new Date(current.issuedAt || 0).getTime() || 0 : -1;
 
-  // Update if same tracked commandUid OR strictly newer/equal command
+  if (current && current.commandUid && current.commandUid === effective.commandUid) {
+    if (receiptStatusRank(current.receiptStatus) > receiptStatusRank(effective.receiptStatus)) {
+      return effective;
+    }
+  }
+
   if (
     !current ||
-    (current.commandUid && current.commandUid === cmdObj.commandUid) ||
+    (current.commandUid && current.commandUid === effective.commandUid) ||
     incomingIssuedMs >= currentIssuedMs
   ) {
     store.latestReceiptsByDevice[addr] = {
-      commandUid: cmdObj.commandUid,
-      receiptStatus: cmdObj.receiptStatus,
-      receiptLabel: RECEIPT_META[cmdObj.receiptStatus]?.label || cmdObj.receiptLabel,
-      seqId: cmdObj.seqId,
-      issuedAt: cmdObj.issuedAt,
-      updatedAt: cmdObj.confirmedAt || cmdObj.issuedAt
+      commandUid: effective.commandUid,
+      receiptStatus: effective.receiptStatus,
+      receiptLabel: RECEIPT_META[effective.receiptStatus]?.label || effective.receiptLabel,
+      seqId: effective.seqId,
+      stateVersion: Number(effective.stateVersion || 0),
+      issuedAt: effective.issuedAt,
+      updatedAt: effective.confirmedAt || effective.issuedAt
     };
   }
+  return effective;
 }
 
 export async function loadCommandAndAnomalyLogs() {
@@ -895,7 +1056,9 @@ export async function loadCommandAndAnomalyLogs() {
     apiRequest('/api/v1/commands/logs'),
     apiRequest('/api/v1/anomalies')
   ]);
-  const cmds = extractList(cmdRes, ['logs', 'commands', 'data', 'items']).map(normalizeCommandLog);
+  const rawCmds = extractList(cmdRes, ['logs', 'commands', 'data', 'items']).map(normalizeCommandLog);
+  // Preserve monotonic terminal finality across stale HTTP logs on reconnect!
+  const cmds = rawCmds.map((c) => mergeCommandRecordMonotonic(store.commandsByUid[c.commandUid], c));
   // Sort strictly by issuedAt DESC, id DESC so the newest command per device always wins (#6)
   cmds.sort((a, b) => {
     const ta = new Date(a.issuedAt || 0).getTime() || 0;
@@ -905,9 +1068,7 @@ export async function loadCommandAndAnomalyLogs() {
   });
   store.commandLogs = cmds;
 
-  // Process oldest-to-newest so latestReceiptsByDevice holds the exact latest command per device
-  store.commandsByUid = {};
-  store.latestReceiptsByDevice = {};
+  // Process oldest-to-newest monotonically (never downgrading an already-terminal commandUid!)
   for (let i = cmds.length - 1; i >= 0; i--) {
     applyCommandRecordToReceiptState(cmds[i]);
   }
@@ -925,6 +1086,7 @@ function normalizeCommandLog(c) {
     protocolVersion: c.protocolVersion || c.protocol_version || '14+4N',
     cmdHex: c.cmdHex || c.cmd_hex || '0x0101',
     seqId: Number(c.seqId ?? c.seq_id ?? 0),
+    stateVersion: Number(c.stateVersion ?? c.state_version ?? 0),
     actionLabel: c.actionLabel || c.action_label || c.action || '远程控制指令',
     receiptStatus: status,
     receiptLabel: RECEIPT_META[status]?.label || c.receiptLabel || c.receipt_label || status,
@@ -1069,14 +1231,14 @@ export async function loadSavedLayouts() {
   }
 }
 
-/* ---------- Strict Command Dispatch (#1, #4, #6, #7) ---------- */
+/* ---------- Strict Template-Driven Command Dispatch (Zero Implicit Slot Filling!) ---------- */
 export async function dispatchTerminalCommand({
   terminal,
-  actionLabel = '远程控制指令',
+  cmdDef = null,
   cmdHex = '',
-  pumpSwitch = 1,
-  targetPressure = 0.48,
-  isSetpoint = false
+  slotValues = null,
+  params = null,
+  actionLabel = ''
 }) {
   if (!terminal || !terminal.deviceAddr) {
     pushToast('未绑定目标设备，已拦截指令下发', 'error');
@@ -1089,14 +1251,63 @@ export async function dispatchTerminalCommand({
     return { ok: false, receiptStatus: 'rejected_offline', reason: lock.reason };
   }
 
-  const caps = getTerminalCapabilities(terminal);
-  if (isSetpoint && !caps.supportsSetPressure) {
-    pushToast('该老协议设备不支持远程设定压力', 'error');
-    return { ok: false, receiptStatus: 'capability_unsupported' };
+  const downlinkCmds = getTerminalControlCommands(terminal);
+  if (downlinkCmds.length === 0) {
+    pushToast('该终端仅支持数据上报，未配置远程控制命令', 'error');
+    return { ok: false, receiptStatus: 'no_control_commands' };
+  }
+
+  const targetHex = cleanHex(cmdDef?.cmdHex || cmdHex || '');
+  const resolvedCmd =
+    (targetHex && downlinkCmds.find((c) => cleanHex(c.cmdHex) === targetHex)) ||
+    (downlinkCmds.length === 1 && !targetHex ? downlinkCmds[0] : null);
+
+  if (!resolvedCmd) {
+    pushToast(`控制命令 0x${targetHex || '????'} 未在当前设备协议模板中声明`, 'error');
+    return { ok: false, receiptStatus: 'unknown_control_command' };
+  }
+
+  const expectedSlots = resolvedCmd.slots || [];
+  if (!Array.isArray(slotValues) || slotValues.length !== expectedSlots.length) {
+    pushToast(`组合指令参数不完整：需明确提供全部 ${expectedSlots.length} 个参数槽位`, 'error');
+    return { ok: false, receiptStatus: 'missing_required_slots' };
+  }
+
+  const typedSlots = [];
+  const cleanParams = { ...(params || {}) };
+  for (let i = 0; i < expectedSlots.length; i++) {
+    const s = expectedSlots[i];
+    const rawVal = slotValues[i];
+    if (rawVal === '' || rawVal === null || rawVal === undefined) {
+      pushToast(`请明确填写参数「${s.label}」后再下发`, 'error');
+      return { ok: false, receiptStatus: 'missing_required_slots' };
+    }
+    const num = Number(rawVal);
+    if (!Number.isFinite(num)) {
+      pushToast(`参数「${s.label}」数值非法`, 'error');
+      return { ok: false, receiptStatus: 'param_out_of_range' };
+    }
+    if (s.controlWidget === 'switch' && num !== 0 && num !== 1) {
+      pushToast(`开关参数「${s.label}」必须明确选择 0 或 1`, 'error');
+      return { ok: false, receiptStatus: 'param_out_of_range' };
+    }
+    if (s.min !== null && s.min !== undefined && num < s.min) {
+      pushToast(`参数「${s.label}」不能小于 ${s.min}${s.unit ? ` ${s.unit}` : ''}`, 'error');
+      return { ok: false, receiptStatus: 'param_out_of_range' };
+    }
+    if (s.max !== null && s.max !== undefined && num > s.max) {
+      pushToast(`参数「${s.label}」不能大于 ${s.max}${s.unit ? ` ${s.unit}` : ''}`, 'error');
+      return { ok: false, receiptStatus: 'param_out_of_range' };
+    }
+    cleanParams[s.fieldKey] = num;
+    typedSlots.push({
+      fieldKey: s.fieldKey,
+      type: s.dataType || (s.controlWidget === 'switch' ? 'uint32' : 'float32'),
+      value: num
+    });
   }
 
   const addr = terminal.deviceAddr;
-  const is14 = (terminal.protocolVersion || '14+4N') === '14+4N';
   const clientUid = `cmd-ui-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const nowIso = new Date().toISOString();
 
@@ -1110,54 +1321,24 @@ export async function dispatchTerminalCommand({
   });
 
   try {
-    const resolvedCmdHex = (cmdHex || caps.downCmdHex || (is14 ? '0101' : '0102')).replace(/^0x/i, '');
-    // Do NOT send caller protocolVersion/templateId overrides (#32 item 2) — server resolves bound device ledger authoritatively
+    const cleanCmdHex = cleanHex(resolvedCmd.cmdHex);
     const payload = {
       commandUid: clientUid,
       deviceAddr: addr,
-      cmdHex: resolvedCmdHex,
-      actionLabel,
-      capability: isSetpoint ? 'set_pressure' : 'pump_switch',
-      action: isSetpoint ? 'set_pressure' : pumpSwitch ? 'start_pump' : 'stop_pump',
-      params: is14 && caps.supportsSetPressure
-        ? {
-            pumpSwitch: Number(pumpSwitch),
-            pump_switch: Number(pumpSwitch),
-            targetPressure: Number(targetPressure),
-            target_pressure: Number(targetPressure)
-          }
-        : {
-            pumpSwitch: Number(pumpSwitch),
-            pump_switch: Number(pumpSwitch)
-          },
-      payload: is14 && caps.supportsSetPressure
-        ? {
-            pump_switch: Number(pumpSwitch),
-            target_pressure: Number(targetPressure)
-          }
-        : { pump_switch: Number(pumpSwitch) },
-      slotValues: is14 && caps.supportsSetPressure
-        ? [Number(pumpSwitch), Number(targetPressure)]
-        : [Number(pumpSwitch)],
-      slots: is14 && caps.supportsSetPressure
-        ? [
-            { type: 'uint32', value: Number(pumpSwitch) },
-            { type: 'float32', value: Number(targetPressure) }
-          ]
-        : [{ type: 'uint32', value: Number(pumpSwitch) }],
-      targetField: is14 && isSetpoint ? 'applied_pressure' : 'pump_running',
-      expectedValue: is14 && isSetpoint ? Number(targetPressure) : Number(pumpSwitch)
+      cmdHex: cleanCmdHex,
+      actionLabel: actionLabel || resolvedCmd.name || `控制指令 0x${cleanCmdHex}`,
+      params: cleanParams,
+      payload: cleanParams,
+      slotValues: typedSlots.map((s) => s.value),
+      slots: typedSlots
     };
 
     const res = await apiRequest('/api/v1/commands/send', {
       method: 'POST',
       body: payload
     });
-    const cmdObj = normalizeCommandLog(res?.command || res?.data || res || {});
-    const existingIdx = store.commandLogs.findIndex((c) => c.commandUid === cmdObj.commandUid);
-    if (existingIdx >= 0) store.commandLogs.splice(existingIdx, 1, cmdObj);
-    else store.commandLogs.unshift(cmdObj);
-
+    const rawCmdObj = normalizeCommandLog(res?.command || res?.data || res || {});
+    const cmdObj = upsertCommandLogMonotonic(rawCmdObj);
     applyCommandRecordToReceiptState(cmdObj);
 
     const isBadStatus = ['readback_mismatch', 'exec_failed', 'invalid_receipt', 'rejected_offline'].includes(cmdObj.receiptStatus);
@@ -1181,7 +1362,9 @@ export async function dispatchTerminalCommand({
       await loadCommandAndAnomalyLogs().catch(() => {});
       return { ok: false, receiptStatus: 'rejected_offline' };
     }
-    delete store.latestReceiptsByDevice[addr];
+    if (store.latestReceiptsByDevice[addr]?.commandUid === clientUid && store.latestReceiptsByDevice[addr]?.receiptStatus === 'pending') {
+      delete store.latestReceiptsByDevice[addr];
+    }
     pushToast(`指令发送失败：${err.message}`, 'error');
     return { ok: false, error: err.message };
   }
@@ -1297,7 +1480,7 @@ export async function previewProtocolHex(rawHex, template) {
   };
 }
 
-/* ---------- Authenticated 1s WebSocket Manager (Cookie + ?token=... ONLY, Zero ?account=!) ---------- */
+/* ---------- Authenticated 1s WebSocket Manager (Cookie-Only /ws/realtime, Zero URL Tokens!) ---------- */
 let wsInstance = null;
 let wsReconnectTimer = null;
 let currentWsSession = 0;
@@ -1327,8 +1510,8 @@ export function connectRealtimeWs() {
 
   if (typeof window === 'undefined') return;
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const query = store.authToken ? `?token=${encodeURIComponent(store.authToken)}` : '';
-  const url = `${proto}//${window.location.host}/ws/realtime${query}`;
+  // Strictly cookie-only same-origin WS URL — NEVER place session tokens in URL query parameters!
+  const url = `${proto}//${window.location.host}/ws/realtime`;
 
   try {
     const ws = new WebSocket(url);
@@ -1339,7 +1522,7 @@ export function connectRealtimeWs() {
       store.wsConnected = true;
       store.apiConnected = true;
       store.lastWsTickAt = new Date().toISOString();
-      // Re-fetch command receipts on WS reconnect (#6 / #32 item 3.3)
+      // Re-fetch command receipts on WS reconnect monotonically (terminal states never regress!)
       loadCommandAndAnomalyLogs().catch(() => {});
     };
 
@@ -1357,13 +1540,35 @@ export function connectRealtimeWs() {
 
     ws.onerror = () => {};
 
-    ws.onclose = () => {
+    ws.onclose = (evt) => {
       if (mySession !== currentWsSession) return;
       store.wsConnected = false;
+      const reasonLower = String(evt?.reason || '').toLowerCase();
+      const isAuthRevoked =
+        evt?.code === 4401 ||
+        evt?.code === 1008 ||
+        evt?.code === 4403 ||
+        reasonLower.includes('revok') ||
+        reasonLower.includes('unauth') ||
+        reasonLower.includes('disabled');
+      if (isAuthRevoked) {
+        clearClientAuthState();
+        pushToast('登录会话已失效或权限已变更，请重新登录', 'error');
+        return;
+      }
       if (store.authUser) {
-        wsReconnectTimer = setTimeout(() => {
-          if (mySession === currentWsSession && store.authUser) connectRealtimeWs();
-        }, 2500);
+        // Verify session immediately so server-side logout/disable kicks back to LoginView right away
+        apiRequest('/api/v1/auth/me')
+          .then(() => {
+            if (mySession === currentWsSession && store.authUser) {
+              wsReconnectTimer = setTimeout(() => {
+                if (mySession === currentWsSession && store.authUser) connectRealtimeWs();
+              }, 2500);
+            }
+          })
+          .catch(() => {
+            // 401 already cleared client auth state via apiRequest
+          });
       }
     };
   } catch {
@@ -1419,18 +1624,17 @@ function handleWsEvent(msg) {
     return;
   }
 
+  if (type === 'auth_revoked' || type === 'session_revoked' || type === 'force_logout') {
+    clearClientAuthState();
+    pushToast(msg.message || '登录会话已失效，请重新登录', 'error');
+    return;
+  }
+
   if (type === 'command_receipt') {
     const rawCmd = msg.command || msg.data || msg;
     const normCmd = normalizeCommandLog(rawCmd);
-    const existingIdx = store.commandLogs.findIndex(
-      (c) => c.commandUid && normCmd.commandUid && c.commandUid === normCmd.commandUid
-    );
-    if (existingIdx >= 0) {
-      store.commandLogs.splice(existingIdx, 1, normCmd);
-    } else {
-      store.commandLogs.unshift(normCmd);
-    }
-    applyCommandRecordToReceiptState(normCmd);
+    const merged = upsertCommandLogMonotonic(normCmd);
+    applyCommandRecordToReceiptState(merged);
     return;
   }
 

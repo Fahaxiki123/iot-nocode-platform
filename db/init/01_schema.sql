@@ -27,15 +27,15 @@ SET ROLE iot_migrator;
 
 CREATE TABLE IF NOT EXISTS iot_schema_meta (
     id              INT         PRIMARY KEY CHECK (id = 1),
-    schema_version  VARCHAR(16) NOT NULL DEFAULT '2.0.0',
+    schema_version  VARCHAR(16) NOT NULL DEFAULT '2.0.1',
     init_complete   BOOLEAN     NOT NULL DEFAULT FALSE,
     completed_at    TIMESTAMPTZ
 );
 
 INSERT INTO iot_schema_meta (id, schema_version, init_complete, completed_at)
-VALUES (1, '2.0.0', FALSE, NULL)
+VALUES (1, '2.0.1', FALSE, NULL)
 ON CONFLICT (id) DO UPDATE
-    SET schema_version = '2.0.0',
+    SET schema_version = '2.0.1',
         init_complete  = FALSE,
         completed_at   = NULL;
 
@@ -397,5 +397,20 @@ CREATE TABLE IF NOT EXISTS iot_site_permissions (
 CREATE INDEX IF NOT EXISTS idx_iot_site_permissions_account ON iot_site_permissions(account);
 
 COMMENT ON TABLE iot_site_permissions IS '站点分组级 RBAC 与细粒度操作能力授权表（ALL 代表全局站点；can_control 控制远程指令下发；can_edit_nocode 控制协议/无代码库表变更）';
+
+-- V2.0.1 最小可见面收敛：禁止 nocobase_user 访问平台认证口令表、站点权限表与底层指令/异常帧审计表
+REVOKE ALL ON TABLE
+    public.iot_users,
+    public.iot_site_permissions,
+    public.command_logs,
+    public.frame_anomaly_logs
+FROM nocobase_user;
+
+REVOKE ALL ON SEQUENCE
+    public.iot_users_id_seq,
+    public.iot_site_permissions_id_seq,
+    public.command_logs_id_seq,
+    public.frame_anomaly_logs_id_seq
+FROM nocobase_user;
 
 RESET ROLE;

@@ -141,8 +141,56 @@ func ParseDeviceAddrUint16(addr string) (uint16, error) {
 	return 0, fmt.Errorf("cannot convert deviceAddr %q to uint16", addr)
 }
 
-// NormalizeTemplate ensures default header/tail/endianness/checksum/specStatus/capabilities are populated.
+// CloneTemplate returns a deep copy of tpl with completely independent slices, maps, and pointers
+// so concurrent readers/decoders and registry hot-reloads NEVER share mutable state (#1 Data Race fix).
+func CloneTemplate(tpl ProtocolTemplate) ProtocolTemplate {
+	cp := tpl
+	if len(tpl.Commands) > 0 {
+		cp.Commands = make([]CommandDef, len(tpl.Commands))
+		for i, c := range tpl.Commands {
+			cc := c
+			if len(c.Capabilities) > 0 {
+				cc.Capabilities = make([]string, len(c.Capabilities))
+				copy(cc.Capabilities, c.Capabilities)
+			} else {
+				cc.Capabilities = nil
+			}
+			if len(c.Slots) > 0 {
+				cc.Slots = make([]SlotDef, len(c.Slots))
+				for j, s := range c.Slots {
+					sc := s
+					if s.Min != nil {
+						v := *s.Min
+						sc.Min = &v
+					}
+					if s.Max != nil {
+						v := *s.Max
+						sc.Max = &v
+					}
+					if len(s.EnumLabels) > 0 {
+						sc.EnumLabels = make(map[string]string, len(s.EnumLabels))
+						for k, v := range s.EnumLabels {
+							sc.EnumLabels[k] = v
+						}
+					} else {
+						sc.EnumLabels = nil
+					}
+					cc.Slots[j] = sc
+				}
+			} else {
+				cc.Slots = nil
+			}
+			cp.Commands[i] = cc
+		}
+	} else {
+		cp.Commands = nil
+	}
+	return cp
+}
+
+// NormalizeTemplate deep-copies tpl and populates defaults without EVER mutating the caller's slices/maps in-place.
 func NormalizeTemplate(tpl ProtocolTemplate) ProtocolTemplate {
+	tpl = CloneTemplate(tpl)
 	if strings.TrimSpace(tpl.VersionType) == "" {
 		tpl.VersionType = Version14Plus4N
 	}
@@ -216,6 +264,17 @@ func NormalizeTemplate(tpl ProtocolTemplate) ProtocolTemplate {
 			if strings.EqualFold(tpl.Commands[i].Slots[j].GpsRole, "none") {
 				tpl.Commands[i].Slots[j].GpsRole = ""
 			}
+			// Sync ControlKind <-> ControlWidget metadata cleanly
+			ck := strings.ToLower(strings.TrimSpace(tpl.Commands[i].Slots[j].ControlKind))
+			cw := strings.ToLower(strings.TrimSpace(tpl.Commands[i].Slots[j].ControlWidget))
+			if ck == "" && cw != "" {
+				ck = cw
+			}
+			if cw == "" && ck != "" {
+				cw = ck
+			}
+			tpl.Commands[i].Slots[j].ControlKind = ck
+			tpl.Commands[i].Slots[j].ControlWidget = cw
 		}
 		// Infer capabilities for downlink control commands if not explicitly set
 		if tpl.Commands[i].IsControl && len(tpl.Commands[i].Capabilities) == 0 {
@@ -235,6 +294,7 @@ func NormalizeTemplate(tpl ProtocolTemplate) ProtocolTemplate {
 	if tpl.UpdatedAt.IsZero() {
 		tpl.UpdatedAt = time.Now().UTC()
 	}
+	tpl.normalized = true
 	return tpl
 }
 
@@ -263,7 +323,7 @@ func ParseCommandsJSON(raw []byte) ([]CommandDef, error) {
 		c.Name = strAny(m, "name", "label", "title")
 		c.Direction = strAny(m, "direction", "dir")
 		c.ExpectedSlots = intAny(m, "expectedSlots", "expected_slots", "expectedN", "expected_n", "slotCount", "slot_count", "n")
-		c.PairedCmdHex = strAny(m, "pairedCmdHex", "paired_cmd_hex", "pairedCmd", "ackCmdHex", "ack_cmd_hex")
+		c.PairedCmdHex = strAny(m, "pairedCmdHex", "paired_cmd_hex", "pairedAckCmdHex", "pairedDownCmdHex", "pairedCmd", "ackCmdHex", "ack_cmd_hex")
 		c.IsReceipt = boolAny(m, "isReceipt", "is_receipt") || strings.EqualFold(c.Direction, "receipt") || strings.EqualFold(c.Direction, "ack")
 		c.IsControl = boolAny(m, "isControl", "is_control") || strings.EqualFold(c.Direction, "downlink") || strings.EqualFold(c.Direction, "down")
 
@@ -290,18 +350,51 @@ func ParseCommandsJSON(raw []byte) ([]CommandDef, error) {
 					if strings.EqualFold(role, "none") {
 						role = ""
 					}
+					ck := strAny(sm, "controlKind", "control_kind")
+					cw := strAny(sm, "controlWidget", "control_widget")
+					if ck == "" {
+						ck = cw
+					}
+					if cw == "" {
+						cw = ck
+					}
+					var enumLabels map[string]string
+					if rawEnum, okE := sm["enumLabels"]; okE && rawEnum != nil {
+						if em, okM := rawEnum.(map[string]any); okM && len(em) > 0 {
+							enumLabels = make(map[string]string, len(em))
+							for k, v := range em {
+								if s, okS := v.(string); okS {
+									enumLabels[k] = s
+								}
+							}
+						}
+					} else if rawEnum, okE := sm["enum_labels"]; okE && rawEnum != nil {
+						if em, okM := rawEnum.(map[string]any); okM && len(em) > 0 {
+							enumLabels = make(map[string]string, len(em))
+							for k, v := range em {
+								if s, okS := v.(string); okS {
+									enumLabels[k] = s
+								}
+							}
+						}
+					}
 					sd := SlotDef{
-						SlotIndex:   intAnyDefault(sm, idx, "slotIndex", "slot_index", "index"),
-						FieldKey:    strAny(sm, "fieldKey", "field_key", "key"),
-						Label:       strAny(sm, "label", "name", "displayName", "display_name"),
-						DataType:    strAny(sm, "dataType", "data_type", "type"),
-						Scale:       floatAnyDefault(sm, 1.0, "scale"),
-						Offset:      floatAnyDefault(sm, 0.0, "offset"),
-						Unit:        strAny(sm, "unit"),
-						Tolerance:   floatAnyDefault(sm, 0.0, "tolerance"),
-						GpsRole:     role,
-						GpsFormat:   strAny(sm, "gpsFormat", "gps_format"),
-						CoordSystem: strAny(sm, "coordSystem", "coord_system"),
+						SlotIndex:     intAnyDefault(sm, idx, "slotIndex", "slot_index", "index"),
+						FieldKey:      strAny(sm, "fieldKey", "field_key", "key"),
+						Label:         strAny(sm, "label", "name", "displayName", "display_name"),
+						DataType:      strAny(sm, "dataType", "data_type", "type"),
+						Scale:         floatAnyDefault(sm, 1.0, "scale"),
+						Offset:        floatAnyDefault(sm, 0.0, "offset"),
+						Unit:          strAny(sm, "unit"),
+						Tolerance:     floatAnyDefault(sm, 0.0, "tolerance"),
+						ControlKind:   ck,
+						ControlWidget: cw,
+						Min:           floatPtrAny(sm, "min", "minValue", "min_value"),
+						Max:           floatPtrAny(sm, "max", "maxValue", "max_value"),
+						EnumLabels:    enumLabels,
+						GpsRole:       role,
+						GpsFormat:     strAny(sm, "gpsFormat", "gps_format"),
+						CoordSystem:   strAny(sm, "coordSystem", "coord_system"),
 					}
 					if sd.GpsRole == "" {
 						if sd.FieldKey == "lon" || sd.FieldKey == "longitude" {
@@ -335,7 +428,9 @@ func FindCommand(tpl ProtocolTemplate, cmdCode uint16) (*CommandDef, bool) {
 
 // EncodeFrame builds a byte-exact 10+4N or 14+4N binary frame from slot values.
 func EncodeFrame(tpl ProtocolTemplate, deviceAddr uint16, cmdCode uint16, seqID uint16, slotValues []float64) ([]byte, error) {
-	tpl = NormalizeTemplate(tpl)
+	if !tpl.normalized {
+		tpl = NormalizeTemplate(tpl)
+	}
 	if len(slotValues) > MaxSlotCount {
 		return nil, fmt.Errorf("slot count %d exceeds max %d", len(slotValues), MaxSlotCount)
 	}
@@ -480,7 +575,9 @@ func decodeSlotBytes(src []byte, slotIndex int, slot *SlotDef, order binary.Byte
 // DecodeExactFrame validates and decodes a single complete 14+4N or 10+4N frame buffer against tpl.
 // Strictly requires a defined command in tpl with matching ExpectedSlots, and rejects NaN/Inf floats.
 func DecodeExactFrame(tpl ProtocolTemplate, raw []byte) (*DecodedFrame, string, error) {
-	tpl = NormalizeTemplate(tpl)
+	if !tpl.normalized {
+		tpl = NormalizeTemplate(tpl)
+	}
 	header, _ := ParseHexBytes(tpl.HeaderHex)
 	tail, _ := ParseHexBytes(tpl.TailHex)
 	order := byteOrderFor(tpl.Endianness)
@@ -685,7 +782,9 @@ func buildDecodedFrame(
 
 // PreviewHex inspects a hex frame string against tpl and produces a full visual diagnostic breakdown.
 func PreviewHex(tpl ProtocolTemplate, rawHex string) PreviewResult {
-	tpl = NormalizeTemplate(tpl)
+	if !tpl.normalized {
+		tpl = NormalizeTemplate(tpl)
+	}
 	res := PreviewResult{
 		OK:              true,
 		VersionType:     tpl.VersionType,
@@ -991,6 +1090,34 @@ func floatAnyDefault(m map[string]any, def float64, keys ...string) float64 {
 		}
 	}
 	return def
+}
+
+func floatPtrAny(m map[string]any, keys ...string) *float64 {
+	for _, k := range keys {
+		if v, ok := m[k]; ok && v != nil {
+			var parsed float64
+			var valid bool
+			switch n := v.(type) {
+			case float64:
+				parsed, valid = n, true
+			case float32:
+				parsed, valid = float64(n), true
+			case int:
+				parsed, valid = float64(n), true
+			case int64:
+				parsed, valid = float64(n), true
+			case string:
+				if p, err := strconv.ParseFloat(strings.TrimSpace(n), 64); err == nil {
+					parsed, valid = p, true
+				}
+			}
+			if valid && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) {
+				out := parsed
+				return &out
+			}
+		}
+	}
+	return nil
 }
 
 func boolAny(m map[string]any, keys ...string) bool {

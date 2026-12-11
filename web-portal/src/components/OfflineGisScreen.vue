@@ -233,22 +233,22 @@
             <div class="p-metric">
               <span>出水压力</span>
               <strong>
-                {{ formatMetricNumber(popupTerminal.latestMetrics?.pressure) }}
-                <small v-if="popupTerminal.latestMetrics?.pressure !== undefined && popupTerminal.latestMetrics?.pressure !== null">MPa</small>
+                {{ formatMetricNumber(resolveTerminalMetric(popupTerminal, 'pressure')) }}
+                <small v-if="resolveTerminalMetric(popupTerminal, 'pressure') !== undefined && resolveTerminalMetric(popupTerminal, 'pressure') !== null">MPa</small>
               </strong>
             </div>
             <div class="p-metric">
               <span>瞬时流量</span>
               <strong>
-                {{ formatMetricNumber(popupTerminal.latestMetrics?.flow_rate) }}
-                <small v-if="popupTerminal.latestMetrics?.flow_rate !== undefined && popupTerminal.latestMetrics?.flow_rate !== null">m³/h</small>
+                {{ formatMetricNumber(resolveTerminalMetric(popupTerminal, 'flow_rate')) }}
+                <small v-if="resolveTerminalMetric(popupTerminal, 'flow_rate') !== undefined && resolveTerminalMetric(popupTerminal, 'flow_rate') !== null">m³/h</small>
               </strong>
             </div>
             <div class="p-metric">
               <span>设备温度</span>
               <strong>
-                {{ formatMetricNumber(popupTerminal.latestMetrics?.temperature) }}
-                <small v-if="popupTerminal.latestMetrics?.temperature !== undefined && popupTerminal.latestMetrics?.temperature !== null">°C</small>
+                {{ formatMetricNumber(resolveTerminalMetric(popupTerminal, 'temperature')) }}
+                <small v-if="resolveTerminalMetric(popupTerminal, 'temperature') !== undefined && resolveTerminalMetric(popupTerminal, 'temperature') !== null">°C</small>
               </strong>
             </div>
             <div class="p-metric">
@@ -302,45 +302,11 @@
               <span>{{ popupControlLock.reason }}</span>
             </div>
 
-            <div class="popup-ctrl-btns">
-              <button
-                type="button"
-                class="btn btn-sm btn-success"
-                :disabled="popupControlLock.locked || sendingPopupCmd"
-                @click="sendPopupCommand(1, false)"
-              >
-                启动水泵
-              </button>
-              <button
-                type="button"
-                class="btn btn-sm btn-danger"
-                :disabled="popupControlLock.locked || sendingPopupCmd"
-                @click="sendPopupCommand(0, false)"
-              >
-                停止水泵
-              </button>
-              <template v-if="popupSupportsSetPressure">
-                <input
-                  type="number"
-                  step="0.02"
-                  min="0.1"
-                  max="1.2"
-                  class="input num-tabular popup-sp-input"
-                  v-model.number="popupSetpoint"
-                  :disabled="popupControlLock.locked"
-                  aria-label="设定目标压力"
-                />
-                <button
-                  type="button"
-                  class="btn btn-sm btn-primary"
-                  :disabled="popupControlLock.locked || sendingPopupCmd"
-                  @click="sendPopupCommand(1, true)"
-                >
-                  设压
-                </button>
-              </template>
-              <span v-else class="legacy-hint">老协议仅支持启停</span>
-            </div>
+            <DynamicCommandPanel
+              :terminal="popupTerminal"
+              :lock-state="popupControlLock"
+              :compact="true"
+            />
           </div>
 
           <div class="popup-jump-bar">
@@ -410,18 +376,18 @@
 
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue';
+import DynamicCommandPanel from './DynamicCommandPanel.vue';
 import {
   store,
   RECEIPT_META,
   hasTerminalCoords,
   getCoordSourceLabel,
-  getTerminalCapabilities,
+  resolveTerminalMetric,
   formatReceiptBadgeText,
   visibleProjects,
   visibleTerminals,
   globalStats,
   getControlLockState,
-  dispatchTerminalCommand,
   drillDownToTerminal,
   formatMetricNumber,
   formatDateTime
@@ -653,7 +619,6 @@ const popupTerminal = computed(() => {
 });
 
 const popupControlLock = computed(() => getControlLockState(popupTerminal.value));
-const popupSupportsSetPressure = computed(() => getTerminalCapabilities(popupTerminal.value).supportsSetPressure);
 
 const popupReceiptObj = computed(() => {
   const addr = popupTerminal.value?.deviceAddr;
@@ -737,26 +702,6 @@ function focusOnTerminal(terminal) {
     centerLon.value = terminal.lon;
     centerLat.value = terminal.lat;
     if (zoom.value < 9) zoom.value = 9;
-  }
-}
-
-async function sendPopupCommand(pumpSwitch, isSetpoint = false) {
-  if (!popupTerminal.value) return;
-  sendingPopupCmd.value = true;
-  try {
-    await dispatchTerminalCommand({
-      terminal: popupTerminal.value,
-      actionLabel: isSetpoint
-        ? `设定目标压力 ${popupSetpoint.value} MPa`
-        : pumpSwitch
-          ? '远程启动水泵'
-          : '远程停止水泵',
-      pumpSwitch,
-      targetPressure: popupSetpoint.value,
-      isSetpoint
-    });
-  } finally {
-    sendingPopupCmd.value = false;
   }
 }
 

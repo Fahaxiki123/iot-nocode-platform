@@ -307,12 +307,16 @@ func TestStrictV20PairedAckExecCodeAndSetpointTolerance(t *testing.T) {
 	}
 
 	// 3) Receipt missing exec_code slot -> invalid_receipt!
-	cmdInv, _ := eng.IssueCommand(SendCommandRequest{
-		CommandUID: "cmd-inv-rcpt",
-		DeviceAddr: "0x0101",
-		PumpSwitch: &pumpOn,
-		WaitMs:     -1,
+	cmdInv, errInv := eng.IssueCommand(SendCommandRequest{
+		CommandUID:     "cmd-inv-rcpt",
+		DeviceAddr:     "0x0101",
+		PumpSwitch:     &pumpOn,
+		TargetPressure: &pTarget,
+		WaitMs:         -1,
 	}, "admin")
+	if errInv != nil {
+		t.Fatalf("issue cmdInv: %v", errInv)
+	}
 	syntheticEmptyReceipt := &protocol.DecodedFrame{
 		TemplateID:  protocol.DefaultTemplate14ID,
 		VersionType: protocol.Version14Plus4N,
@@ -365,10 +369,12 @@ func TestSessionEpochDisconnectAbortsAutoRetriesAndBlocksCrossSessionRetry(t *te
 	})
 
 	pumpOff := 0
+	pTarget := 0.45
 	cmd, err := eng.IssueCommand(SendCommandRequest{
 		CommandUID:      "cmd-epoch-test",
 		DeviceAddr:      "0x0101",
 		PumpSwitch:      &pumpOff,
+		TargetPressure:  &pTarget,
 		AutoRetries:     5,
 		RetryIntervalMs: 200,
 		WaitMs:          -1,
@@ -413,9 +419,10 @@ func TestSessionEpochDisconnectAbortsAutoRetriesAndBlocksCrossSessionRetry(t *te
 		t.Fatalf("expected seeded pre-restart pending log to become %s, got %s", StatusSessionDisconnected, st)
 	}
 	nextCmd, err := eng.IssueCommand(SendCommandRequest{
-		DeviceAddr: "0x0102",
-		PumpSwitch: &pumpOff,
-		WaitMs:     -1,
+		DeviceAddr:     "0x0102",
+		PumpSwitch:     &pumpOff,
+		TargetPressure: &pTarget,
+		WaitMs:         -1,
 	}, "admin")
 	if err != nil || nextCmd.SeqID != 603 {
 		t.Fatalf("expected per-device SeqID=603 after seeding 602 DESC, got seq=%d err=%v", nextCmd.SeqID, err)
@@ -484,5 +491,295 @@ func TestLegacy10NCapabilityGateAndPostIssuanceReadback(t *testing.T) {
 	gotOK := eng.GetCommand("cmd-10n-ok")
 	if gotOK.ReceiptStatus != StatusVerifiedReadback || gotOK.ReceiptLabel != LabelVerifiedReadback {
 		t.Fatalf("expected verified_readback (%s), got %s (%s)", LabelVerifiedReadback, gotOK.ReceiptStatus, gotOK.ReceiptLabel)
+	}
+}
+
+// TestThreeDeviceArchetypesZeroImplicitSlotFill proves v2.0.1 Deliverable #2:
+// 1) Read-only sensor (0 downlink cmds) -> NO_CONTROL_COMMANDS_DECLARED, 0 wire bytes.
+// 2) Independent 1-slot setpoint controller (0x0103 target_temp float32 -40..80°C tol 0.5) ->
+//    exact 18B frame, out-of-range PARAM_OUT_OF_RANGE, generic paired ACK tolerance match & mismatch.
+// 3) 2-slot combo board (0x0101 [pump_switch, target_pressure]) -> partial payload MISSING_REQUIRED_SLOTS (0 wire bytes),
+//    explicit [0, 0.61] emits pump_switch=0 & target_pressure=0.61 (ZERO implicit pump_switch=1 fill!).
+func TestThreeDeviceArchetypesZeroImplicitSlotFill(t *testing.T) {
+	reg := protocol.NewDefaultRegistry()
+	fPtr := func(v float64) *float64 { return &v }
+
+	// Archetype 1: Read-Only Sensor (0 downlink commands)
+	reg.Upsert(protocol.ProtocolTemplate{
+		ID:           "tpl-14n-readonly-sensor",
+		Name:         "只读水质监测传感器",
+		VersionType:  protocol.Version14Plus4N,
+		HeaderHex:    "AA55",
+		TailHex:      "55AA",
+		Endianness:   protocol.EndianLittle,
+		ChecksumAlgo: protocol.ChecksumCRC16Modbus,
+		IsActive:     true,
+		Commands: []protocol.CommandDef{
+			{
+				CmdHex:        "0x0010",
+				Name:          "只读遥测上报",
+				Direction:     "uplink",
+				ExpectedSlots: 2,
+				Slots: []protocol.SlotDef{
+					{SlotIndex: 0, FieldKey: "water_temp", DataType: protocol.SlotTypeFloat32, Scale: 1.0, Unit: "°C"},
+					{SlotIndex: 1, FieldKey: "ph_value", DataType: protocol.SlotTypeFloat32, Scale: 1.0, Unit: "pH"},
+				},
+			},
+		},
+	})
+
+	// Archetype 2: Independent 1-slot Temperature Controller
+	tplTemp := reg.Upsert(protocol.ProtocolTemplate{
+		ID:           "tpl-14n-temp-ctrl",
+		Name:         "冷链温控器(单槽独立设定)",
+		VersionType:  protocol.Version14Plus4N,
+		HeaderHex:    "AA55",
+		TailHex:      "55AA",
+		Endianness:   protocol.EndianLittle,
+		ChecksumAlgo: protocol.ChecksumCRC16Modbus,
+		IsActive:     true,
+		Commands: []protocol.CommandDef{
+			{
+				CmdHex:        "0x0103",
+				Name:          "设定目标温度",
+				Direction:     "downlink",
+				IsControl:     true,
+				PairedCmdHex:  "0x8103",
+				ExpectedSlots: 1,
+				Slots: []protocol.SlotDef{
+					{
+						SlotIndex:     0,
+						FieldKey:      "target_temp",
+						Label:         "目标温度",
+						DataType:      protocol.SlotTypeFloat32,
+						Scale:         1.0,
+						Unit:          "°C",
+						ControlKind:   "number",
+						ControlWidget: "number",
+						Min:           fPtr(-40.0),
+						Max:           fPtr(80.0),
+						Tolerance:     0.5,
+					},
+				},
+			},
+			{
+				CmdHex:        "0x8103",
+				Name:          "温控设定回执",
+				Direction:     "receipt",
+				IsReceipt:     true,
+				PairedCmdHex:  "0x0103",
+				ExpectedSlots: 2,
+				Slots: []protocol.SlotDef{
+					{SlotIndex: 0, FieldKey: "exec_code", DataType: protocol.SlotTypeUint32, Scale: 1.0},
+					{SlotIndex: 1, FieldKey: "applied_temp", DataType: protocol.SlotTypeFloat32, Scale: 1.0, Unit: "°C", Tolerance: 0.5},
+				},
+			},
+		},
+	})
+
+	var sentFrames [][]byte
+	var mu sync.Mutex
+	eng := NewEngine(Config{
+		Registry:       reg,
+		DefaultTimeout: 500 * time.Millisecond,
+		LookupTerminal: func(deviceAddr string) TerminalInfo {
+			switch deviceAddr {
+			case "0x0401":
+				return TerminalInfo{Exists: true, Online: true, ActiveSessionID: "sess-ro", ProtocolVersion: protocol.Version14Plus4N, TemplateID: "tpl-14n-readonly-sensor"}
+			case "0x0402":
+				return TerminalInfo{Exists: true, Online: true, ActiveSessionID: "sess-temp", ProtocolVersion: protocol.Version14Plus4N, TemplateID: "tpl-14n-temp-ctrl"}
+			default:
+				return TerminalInfo{Exists: true, Online: true, ActiveSessionID: "sess-combo", ProtocolVersion: protocol.Version14Plus4N, TemplateID: protocol.DefaultTemplate14ID}
+			}
+		},
+		SendFrameSession: func(deviceAddr string, sessionID string, raw []byte) error {
+			mu.Lock()
+			cp := make([]byte, len(raw))
+			copy(cp, raw)
+			sentFrames = append(sentFrames, cp)
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	// 1) Read-only sensor MUST reject with NO_CONTROL_COMMANDS_DECLARED and emit 0 wire bytes
+	_, errRO := eng.IssueCommand(SendCommandRequest{
+		DeviceAddr: "0x0401",
+		Params:     map[string]any{"water_temp": 10},
+		WaitMs:     -1,
+	}, "admin")
+	var pe *ParamValidationError
+	if !errors.As(errRO, &pe) || pe.Code != ErrCodeNoControlCommands {
+		t.Fatalf("expected %s on read-only sensor, got %v", ErrCodeNoControlCommands, errRO)
+	}
+	if len(sentFrames) != 0 {
+		t.Fatalf("expected 0 wire bytes on read-only rejection, got %d", len(sentFrames))
+	}
+
+	// 2) Independent setpoint controller: out-of-range rejected (0 wire bytes), valid -18.5°C emits exact 18B frame + generic ACK tolerance
+	_, errOOR := eng.IssueCommand(SendCommandRequest{
+		DeviceAddr: "0x0402",
+		CmdHex:     "0x0103",
+		Params:     map[string]any{"target_temp": -55.0},
+		WaitMs:     -1,
+	}, "admin")
+	if !errors.As(errOOR, &pe) || pe.Code != ErrCodeParamOutOfRange {
+		t.Fatalf("expected %s for -55°C (< -40°C), got %v", ErrCodeParamOutOfRange, errOOR)
+	}
+	if len(sentFrames) != 0 {
+		t.Fatalf("expected 0 wire bytes on out-of-range temp, got %d", len(sentFrames))
+	}
+
+	cmdTemp, err := eng.IssueCommand(SendCommandRequest{
+		CommandUID: "cmd-temp-ok",
+		DeviceAddr: "0x0402",
+		CmdHex:     "0x0103",
+		Params:     map[string]any{"target_temp": -18.5},
+		WaitMs:     -1,
+	}, "admin")
+	if err != nil {
+		t.Fatalf("issue temp setpoint failed: %v", err)
+	}
+	if len(sentFrames) != 1 || len(sentFrames[0]) != 18 {
+		t.Fatalf("expected 1 wire frame of exact 18B (14+4*1), got count=%d len=%d", len(sentFrames), len(sentFrames[0]))
+	}
+	decTempWire, _, decErr := protocol.DecodeExactFrame(tplTemp, sentFrames[0])
+	if decErr != nil || decTempWire.SlotCount != 1 || decTempWire.Values["target_temp"] != -18.5 {
+		t.Fatalf("decoded wire temp frame mismatch: df=%+v err=%v", decTempWire, decErr)
+	}
+
+	// Paired ACK 0x8103 with applied_temp = -18.4 (within ±0.5) -> applied_confirmed!
+	ackTempOK, _ := protocol.EncodeFrame(tplTemp, 0x0402, 0x8103, cmdTemp.SeqID, []float64{1, -18.4})
+	ackTempFrame, _, _ := protocol.DecodeExactFrame(tplTemp, ackTempOK)
+	eng.OnIncomingFrame(ackTempFrame, "sess-temp")
+	if st := eng.GetCommand("cmd-temp-ok").ReceiptStatus; st != StatusAppliedConfirmed {
+		t.Fatalf("expected applied_confirmed for -18.4 vs -18.5 (±0.5), got %s", st)
+	}
+
+	// Paired ACK 0x8103 with applied_temp = -10.0 (outside ±0.5) -> readback_mismatch!
+	cmdTempMis, _ := eng.IssueCommand(SendCommandRequest{
+		CommandUID: "cmd-temp-mis",
+		DeviceAddr: "0x0402",
+		CmdHex:     "0x0103",
+		Params:     map[string]any{"targetTemp": -18.5},
+		WaitMs:     -1,
+	}, "admin")
+	ackTempBad, _ := protocol.EncodeFrame(tplTemp, 0x0402, 0x8103, cmdTempMis.SeqID, []float64{1, -10.0})
+	ackTempBadFrame, _, _ := protocol.DecodeExactFrame(tplTemp, ackTempBad)
+	eng.OnIncomingFrame(ackTempBadFrame, "sess-temp")
+	if st := eng.GetCommand("cmd-temp-mis").ReceiptStatus; st != StatusReadbackMismatch {
+		t.Fatalf("expected readback_mismatch for -10.0 vs -18.5 (±0.5), got %s", st)
+	}
+
+	// 3) Combo-Command Board (0x0101): omitting EITHER slot MUST fail MISSING_REQUIRED_SLOTS with 0 wire bytes!
+	beforeCount := len(sentFrames)
+	p61 := 0.61
+	_, errMissingPump := eng.IssueCommand(SendCommandRequest{
+		DeviceAddr:     "0x0101",
+		Action:         "set_pressure",
+		TargetPressure: &p61,
+		WaitMs:         -1,
+	}, "admin")
+	if !errors.As(errMissingPump, &pe) || pe.Code != ErrCodeMissingRequiredSlots {
+		t.Fatalf("CRITICAL (#2): missing pump_switch on 2-slot combo 0x0101 must return %s, got %v", ErrCodeMissingRequiredSlots, errMissingPump)
+	}
+	pumpOn := 1
+	_, errMissingPress := eng.IssueCommand(SendCommandRequest{
+		DeviceAddr: "0x0101",
+		PumpSwitch: &pumpOn,
+		WaitMs:     -1,
+	}, "admin")
+	if !errors.As(errMissingPress, &pe) || pe.Code != ErrCodeMissingRequiredSlots {
+		t.Fatalf("CRITICAL (#2): missing target_pressure on 2-slot combo 0x0101 must return %s, got %v", ErrCodeMissingRequiredSlots, errMissingPress)
+	}
+	if len(sentFrames) != beforeCount {
+		t.Fatalf("expected 0 wire bytes emitted for partial combo commands, got +%d", len(sentFrames)-beforeCount)
+	}
+
+	// Explicit [0, 0.61] MUST preserve pump_switch=0 (NEVER auto-fill pump_switch=1!)
+	pumpOff := 0
+	_, errExplicitOff := eng.IssueCommand(SendCommandRequest{
+		DeviceAddr:     "0x0101",
+		PumpSwitch:     &pumpOff,
+		TargetPressure: &p61,
+		WaitMs:         -1,
+	}, "admin")
+	if errExplicitOff != nil {
+		t.Fatalf("explicit [0, 0.61] failed: %v", errExplicitOff)
+	}
+	tpl14, _ := reg.GetStrict(protocol.DefaultTemplate14ID)
+	decCombo, _, errDec := protocol.DecodeExactFrame(tpl14, sentFrames[len(sentFrames)-1])
+	if errDec != nil || decCombo.Values["pump_switch"] != 0 || decCombo.Values["target_pressure"] < 0.609 || decCombo.Values["target_pressure"] > 0.611 {
+		t.Fatalf("expected exact wire [pump_switch=0, target_pressure=0.61], got %+v err=%v", decCombo.Values, errDec)
+	}
+}
+
+// TestFastReceiptNeverRegressesToPending proves v2.0.1 Deliverable #4:
+// Even when a device responds synchronously/instantaneously inside SendFrameSession BEFORE IssueCommand returns,
+// OnCommandUpdated emits strictly monotonic states [pending(v1), applied_confirmed(v2)] and NEVER regresses to pending!
+func TestFastReceiptNeverRegressesToPending(t *testing.T) {
+	reg := protocol.NewDefaultRegistry()
+	tpl14, _ := reg.GetStrict(protocol.DefaultTemplate14ID)
+
+	var mu sync.Mutex
+	var transitions []CommandLog
+	var eng *Engine
+
+	eng = NewEngine(Config{
+		Registry:       reg,
+		DefaultTimeout: 500 * time.Millisecond,
+		LookupTerminal: func(deviceAddr string) TerminalInfo {
+			return TerminalInfo{
+				Exists:          true,
+				Online:          true,
+				ActiveSessionID: "sess-fast-1",
+				ProtocolVersion: protocol.Version14Plus4N,
+				TemplateID:      protocol.DefaultTemplate14ID,
+			}
+		},
+		SendFrameSession: func(deviceAddr string, sessionID string, raw []byte) error {
+			// Simulate sub-millisecond synchronous 0x8101 ACK arriving BEFORE SendFrameSession returns!
+			df, _, err := protocol.DecodeExactFrame(tpl14, raw)
+			if err != nil {
+				return err
+			}
+			ackBytes, _ := protocol.EncodeFrame(tpl14, df.DeviceAddrID, protocol.CmdControlReceipt14, df.SeqID, []float64{1, df.Values["target_pressure"]})
+			ackFrame, _, _ := protocol.DecodeExactFrame(tpl14, ackBytes)
+			eng.OnIncomingFrame(ackFrame, sessionID)
+			return nil
+		},
+		OnCommandUpdated: func(l CommandLog) {
+			mu.Lock()
+			transitions = append(transitions, l)
+			mu.Unlock()
+		},
+	})
+
+	pumpOn := 1
+	pVal := 0.55
+	finalLog, err := eng.IssueCommand(SendCommandRequest{
+		CommandUID:     "cmd-fast-monotonic",
+		DeviceAddr:     "0x0101",
+		PumpSwitch:     &pumpOn,
+		TargetPressure: &pVal,
+		WaitMs:         200,
+	}, "admin")
+	if err != nil {
+		t.Fatalf("IssueCommand failed: %v", err)
+	}
+	if finalLog.ReceiptStatus != StatusAppliedConfirmed {
+		t.Fatalf("expected final status %s, got %s", StatusAppliedConfirmed, finalLog.ReceiptStatus)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(transitions) != 2 {
+		t.Fatalf("expected exactly 2 monotonic updates [pending, applied_confirmed], got %d: %+v", len(transitions), transitions)
+	}
+	if transitions[0].ReceiptStatus != StatusPending || transitions[0].StateVersion != 1 ||
+		transitions[1].ReceiptStatus != StatusAppliedConfirmed || transitions[1].StateVersion != 2 {
+		t.Fatalf("CRITICAL (#4): non-monotonic transition order detected: [0]=(%s,v%d) [1]=(%s,v%d)",
+			transitions[0].ReceiptStatus, transitions[0].StateVersion,
+			transitions[1].ReceiptStatus, transitions[1].StateVersion)
 	}
 }

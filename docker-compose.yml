@@ -1,11 +1,6 @@
 # ==============================================================================
-# 分散终端远程监控与无代码配置平台 (V2.0 Production Hardened)
+# 分散终端远程监控与无代码配置平台 (v2.0.1 Production Hardened)
 # 统一四容器编排配置 — 本地 Windows Docker Desktop 与 阿里云/腾讯云 Linux 完全同构
-# Containers:
-#   1. postgres-db  (PostgreSQL 16 统一主库：非超级用户角色分离 + FORCE RLS 强行级隔离 + 原生时间分区)
-#   2. nocobase-app (NocoBase 1.6.15 AGPL-3.0 开源社区版：以独立 nocobase_user 直连同一主库)
-#   3. iot-gateway  (Go 1.23 双协议网关：10+4N & 14+4N、会话纪元隔离、PBKDF2 认证、WAL 幂等补写)
-#   4. web-proxy    (Nginx 1.27 统一单入口：/ 门户与画布、/api/v1 & /ws、/nocobase/、/tiles/ 离线瓦片)
 # ==============================================================================
 
 name: iot-platform
@@ -17,23 +12,27 @@ services:
     restart: unless-stopped
     environment:
       TZ: ${TZ:-Asia/Shanghai}
+      APP_ENV: ${APP_ENV:-development}
       POSTGRES_DB: ${POSTGRES_DB:-iot_platform}
       POSTGRES_USER: ${POSTGRES_SUPERUSER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:-PgSuper_ChangeBeforeProd_2026!}
-      IOT_MIGRATOR_PASSWORD: ${IOT_MIGRATOR_PASSWORD:-iot_migrator_2026}
-      IOT_INGESTOR_PASSWORD: ${IOT_INGESTOR_PASSWORD:-iot_ingestor_2026}
-      IOT_APP_PASSWORD: ${IOT_APP_PASSWORD:-iot_app_2026}
+      # 单一 .env 驱动全部最小权限角色密码（由 db/init/00_roles.sh 写入 PostgreSQL 角色）
+      IOT_MIGRATOR_DB_PASSWORD: ${IOT_MIGRATOR_DB_PASSWORD:-iot_migrator_2026}
+      IOT_INGESTOR_DB_PASSWORD: ${IOT_INGESTOR_DB_PASSWORD:-iot_ingestor_2026}
+      IOT_APP_DB_PASSWORD: ${IOT_APP_DB_PASSWORD:-iot_app_2026}
       NOCOBASE_DB_PASSWORD: ${NOCOBASE_DB_PASSWORD:-nocobase_2026}
+      IOT_MIGRATOR_PASSWORD: ${IOT_MIGRATOR_DB_PASSWORD:-iot_migrator_2026}
+      IOT_INGESTOR_PASSWORD: ${IOT_INGESTOR_DB_PASSWORD:-iot_ingestor_2026}
+      IOT_APP_PASSWORD: ${IOT_APP_DB_PASSWORD:-iot_app_2026}
       PGDATA: /var/lib/postgresql/data/pgdata
     ports:
-      # 默认严格绑定本机回环地址 127.0.0.1，严禁向公网裸露 5432
       - "${POSTGRES_BIND_IP:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - ./db/init:/docker-entrypoint-initdb.d:ro
+      - ./db/migrations:/opt/db-migrations:ro
       - ./db/optional:/opt/db-optional:ro
       - pg_data:/var/lib/postgresql/data
     healthcheck:
-      # #8 & Addendum 修复：同时验证 pg_isready 与 iot_schema_meta.init_complete = true，杜绝半初始化库重启假阳性 healthy
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB} && psql -U $${POSTGRES_USER} -d $${POSTGRES_DB} -tAc 'SELECT 1 FROM public.iot_schema_meta WHERE init_complete = true' | grep -q 1"]
       interval: 5s
       timeout: 5s
@@ -55,17 +54,15 @@ services:
       DB_HOST: postgres-db
       DB_PORT: "5432"
       DB_DATABASE: ${POSTGRES_DB:-iot_platform}
-      # 使用非超级用户 nocobase_user 连接统一主库（与 public.iot_users 完全隔离，避免 public.users 表冲突）
       DB_USER: ${NOCOBASE_DB_USER:-nocobase_user}
       DB_PASSWORD: ${NOCOBASE_DB_PASSWORD:-nocobase_2026}
-      APP_KEY: ${NOCOBASE_APP_KEY:-nocobase-iot-v20-replace-before-cloud-prod}
+      APP_KEY: ${NOCOBASE_APP_KEY:-nocobase-iot-v201-replace-before-cloud-prod}
       APP_PUBLIC_PATH: /nocobase/
     volumes:
       - nocobase_storage:/app/nocobase/storage
       - ./nocobase:/app/nocobase/bootstrap:ro
     expose:
       - "80"
-    # 真实健康检查（#15 修复：移除 || exit 0 假阳性兜底，监听 nocobase:1.6.15 容器内部真实 80 Web 入口）
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:80/nocobase/ || wget -q -O /dev/null http://127.0.0.1:80/api/__health"]
       interval: 15s
@@ -79,7 +76,7 @@ services:
     build:
       context: ./iot-gateway
       dockerfile: Dockerfile
-    image: iot-platform/iot-gateway:2.0.0
+    image: iot-platform/iot-gateway:2.0.1
     container_name: iot-gateway
     restart: unless-stopped
     depends_on:
@@ -87,45 +84,47 @@ services:
         condition: service_healthy
     environment:
       TZ: ${TZ:-Asia/Shanghai}
+      APP_ENV: ${APP_ENV:-development}
+      ALLOW_DEMO_CREDENTIALS: ${ALLOW_DEMO_CREDENTIALS:-true}
       HTTP_ADDR: ":8090"
       INGRESS_ADDR: ":9100"
       TCP_UDP_ADDR: ":9100"
       TCP_ADDR: ":9100"
       UDP_ADDR: ":9100"
       PUBLIC_DIR: /app/public
-      # #3 修复：业务查询/台账/导出连接池强制使用非超级用户 iot_app (NOSUPERUSER NOBYPASSRLS) 接受 FORCE RLS 约束！
-      DATABASE_URL: "postgres://${IOT_APP_USER:-iot_app}:${IOT_APP_PASSWORD:-iot_app_2026}@postgres-db:5432/${POSTGRES_DB:-iot_platform}?sslmode=disable"
-      APP_DATABASE_URL: "postgres://${IOT_APP_USER:-iot_app}:${IOT_APP_PASSWORD:-iot_app_2026}@postgres-db:5432/${POSTGRES_DB:-iot_platform}?sslmode=disable"
-      # 采集批量写入与无代码受控 DDL 专用连接（非超级用户 iot_ingestor / iot_migrator）
-      INGEST_DATABASE_URL: "postgres://${IOT_INGESTOR_USER:-iot_ingestor}:${IOT_INGESTOR_PASSWORD:-iot_ingestor_2026}@postgres-db:5432/${POSTGRES_DB:-iot_platform}?sslmode=disable"
-      DDL_DATABASE_URL: "postgres://${IOT_MIGRATOR_USER:-iot_migrator}:${IOT_MIGRATOR_PASSWORD:-iot_migrator_2026}@postgres-db:5432/${POSTGRES_DB:-iot_platform}?sslmode=disable"
+      TILES_DIR: /app/tiles
+      DATABASE_URL: "postgres://${IOT_APP_USER:-iot_app}:${IOT_APP_DB_PASSWORD:-iot_app_2026}@postgres-db:5432/${POSTGRES_DB:-iot_platform}?sslmode=disable"
+      APP_DATABASE_URL: "postgres://${IOT_APP_USER:-iot_app}:${IOT_APP_DB_PASSWORD:-iot_app_2026}@postgres-db:5432/${POSTGRES_DB:-iot_platform}?sslmode=disable"
+      INGEST_DATABASE_URL: "postgres://${IOT_INGESTOR_USER:-iot_ingestor}:${IOT_INGESTOR_DB_PASSWORD:-iot_ingestor_2026}@postgres-db:5432/${POSTGRES_DB:-iot_platform}?sslmode=disable"
+      DDL_DATABASE_URL: "postgres://${IOT_MIGRATOR_USER:-iot_migrator}:${IOT_MIGRATOR_DB_PASSWORD:-iot_migrator_2026}@postgres-db:5432/${POSTGRES_DB:-iot_platform}?sslmode=disable"
       DB_HOST: postgres-db
       DB_PORT: "5432"
       DB_NAME: ${POSTGRES_DB:-iot_platform}
       DB_USER: ${IOT_APP_USER:-iot_app}
-      DB_PASSWORD: ${IOT_APP_PASSWORD:-iot_app_2026}
+      DB_PASSWORD: ${IOT_APP_DB_PASSWORD:-iot_app_2026}
+      IOT_APP_DB_PASSWORD: ${IOT_APP_DB_PASSWORD:-iot_app_2026}
+      IOT_INGESTOR_DB_PASSWORD: ${IOT_INGESTOR_DB_PASSWORD:-iot_ingestor_2026}
+      IOT_MIGRATOR_DB_PASSWORD: ${IOT_MIGRATOR_DB_PASSWORD:-iot_migrator_2026}
       WAL_FILE_PATH: /app/data/wal_buffer.jsonl
       WAL_QUARANTINE_PATH: /app/data/wal_quarantine.jsonl
       WAL_DIR: /app/data
-      WAL_BUFFER_PATH: /app/data/wal_buffer.jsonl
-      WAL_PATH: /app/data/wal_buffer.jsonl
-      # 受控网络白名单：默认仅放行回环与私网/专网 CIDR，严禁配置 0.0.0.0/0
       ALLOWED_CIDRS: ${ALLOWED_CIDRS:-127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       GATEWAY_REG_TOKEN: ${GATEWAY_REG_TOKEN:-}
-      SESSION_SECRET: ${SESSION_SECRET:-iot-gateway-v20-session-secret-replace-in-prod}
+      SESSION_SECRET: ${SESSION_SECRET:-iot-gateway-v201-session-secret-replace-in-prod}
       TERMINAL_OFFLINE_TIMEOUT_SEC: ${OFFLINE_TIMEOUT_SEC:-30}
       OFFLINE_TIMEOUT_SEC: ${OFFLINE_TIMEOUT_SEC:-30}
       FRAME_ASSEMBLY_TIMEOUT_MS: ${FRAME_ASSEMBLY_TIMEOUT_MS:-500}
       COMMAND_TIMEOUT_MS: ${COMMAND_TIMEOUT_MS:-5000}
       DEFAULT_SAVE_INTERVAL_SEC: ${DEFAULT_SAVE_INTERVAL_SEC:-15}
     ports:
-      # #3 修复：默认仅绑定 127.0.0.1:9100 防止公网裸露；云端仅在绑定专网网卡/VPN IP + 安全组白名单后按需改绑专网 IP
       - "${GATEWAY_BIND_IP:-127.0.0.1}:${GATEWAY_INGRESS_PORT:-9100}:9100/tcp"
       - "${GATEWAY_BIND_IP:-127.0.0.1}:${GATEWAY_INGRESS_PORT:-9100}:9100/udp"
       - "${GATEWAY_DEBUG_BIND_IP:-127.0.0.1}:${GATEWAY_HTTP_PORT:-8090}:8090"
     volumes:
       - ./data/gateway:/app/data
       - ./web-portal/dist:/app/public:ro
+      - ./deploy/tiles:/app/tiles:ro
+      - ./db/migrations:/opt/db-migrations:ro
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8090/api/v1/health >/dev/null 2>&1"]
       interval: 10s
@@ -144,15 +143,20 @@ services:
         condition: service_healthy
       nocobase-app:
         condition: service_healthy
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      TLS_CERT_CN: ${CLOUD_DOMAIN:-localhost}
     ports:
       - "${WEB_BIND_IP:-127.0.0.1}:${WEB_HTTP_PORT:-8080}:8080"
-      - "${WEB_BIND_IP:-0.0.0.0}:${WEB_HTTPS_PORT:-8443}:8443"
+      - "${WEB_HTTPS_BIND_IP:-127.0.0.1}:${WEB_HTTPS_PORT:-8443}:8443"
     volumes:
       - ./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./deploy/nginx/ensure_tls_cert.sh:/docker-entrypoint.d/15-ensure-tls-cert.sh:ro
       - ./web-portal/dist:/usr/share/nginx/html:ro
       - ./deploy/tiles:/usr/share/nginx/tiles:ro
+      - web_tls_certs:/etc/nginx/certs
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 && wget --no-check-certificate -qO- https://127.0.0.1:8443/healthz >/dev/null 2>&1"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -164,6 +168,8 @@ volumes:
     name: iot_platform_pg_data
   nocobase_storage:
     name: iot_platform_nocobase_storage
+  web_tls_certs:
+    name: iot_platform_web_tls_certs
 
 networks:
   iot_internal:

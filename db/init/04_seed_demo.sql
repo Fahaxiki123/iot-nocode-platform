@@ -133,7 +133,7 @@ VALUES
       },
       {
         "cmdHex": "0x0101",
-        "name": "远程启停与目标压力控制下发 (2槽/22B)",
+        "name": "远程启停与目标压力组合控制下发 (2槽/22B)",
         "direction": "down",
         "pairedAckCmdHex": "0x8101",
         "capabilities": ["pump_switch", "set_pressure"],
@@ -143,12 +143,12 @@ VALUES
         "slotCount": 2,
         "expectedN": 2,
         "slots": [
-          {"slotIndex": 0, "fieldKey": "pump_switch",     "key": "pump_switch",     "label": "启停控制字(0/1)", "name": "启停控制字(0/1)", "dataType": "uint32",  "scale": 1.0, "offset": 0.0, "unit": ""},
-          {"slotIndex": 1, "fieldKey": "target_pressure", "key": "target_pressure", "label": "目标压力设定值",  "name": "目标压力设定值",  "dataType": "float32", "scale": 1.0, "offset": 0.0, "unit": "MPa", "tolerance": 0.02}
+          {"slotIndex": 0, "fieldKey": "pump_switch",     "key": "pump_switch",     "label": "水泵启停状态", "name": "水泵启停状态", "dataType": "uint32",  "scale": 1.0, "offset": 0.0, "unit": "",    "controlWidget": "switch", "controlKind": "switch", "min": 0,    "max": 1,   "enumLabels": {"0": "停机", "1": "启动"}},
+          {"slotIndex": 1, "fieldKey": "target_pressure", "key": "target_pressure", "label": "目标压力设定", "name": "目标压力设定", "dataType": "float32", "scale": 1.0, "offset": 0.0, "unit": "MPa", "controlWidget": "number", "controlKind": "number", "min": 0.05, "max": 2.5, "tolerance": 0.02}
         ],
         "fields": [
-          {"slotIndex": 0, "fieldKey": "pump_switch",     "key": "pump_switch",     "label": "启停控制字(0/1)", "name": "启停控制字(0/1)", "dataType": "uint32",  "scale": 1.0, "offset": 0.0, "unit": ""},
-          {"slotIndex": 1, "fieldKey": "target_pressure", "key": "target_pressure", "label": "目标压力设定值",  "name": "目标压力设定值",  "dataType": "float32", "scale": 1.0, "offset": 0.0, "unit": "MPa", "tolerance": 0.02}
+          {"slotIndex": 0, "fieldKey": "pump_switch",     "key": "pump_switch",     "label": "水泵启停状态", "name": "水泵启停状态", "dataType": "uint32",  "scale": 1.0, "offset": 0.0, "unit": "",    "controlWidget": "switch", "controlKind": "switch", "min": 0,    "max": 1,   "enumLabels": {"0": "停机", "1": "启动"}},
+          {"slotIndex": 1, "fieldKey": "target_pressure", "key": "target_pressure", "label": "目标压力设定", "name": "目标压力设定", "dataType": "float32", "scale": 1.0, "offset": 0.0, "unit": "MPa", "controlWidget": "number", "controlKind": "number", "min": 0.05, "max": 2.5, "tolerance": 0.02}
         ]
       },
       {
@@ -232,10 +232,10 @@ VALUES
         "slotCount": 1,
         "expectedN": 1,
         "slots": [
-          {"slotIndex": 0, "fieldKey": "pump_switch", "key": "pump_switch", "label": "启停控制字(0/1)", "name": "启停控制字(0/1)", "dataType": "uint32", "scale": 1.0, "offset": 0.0, "unit": ""}
+          {"slotIndex": 0, "fieldKey": "pump_switch", "key": "pump_switch", "label": "水泵启停状态", "name": "水泵启停状态", "dataType": "uint32", "scale": 1.0, "offset": 0.0, "unit": "", "controlWidget": "switch", "controlKind": "switch", "min": 0, "max": 1, "enumLabels": {"0": "停机", "1": "启动"}}
         ],
         "fields": [
-          {"slotIndex": 0, "fieldKey": "pump_switch", "key": "pump_switch", "label": "启停控制字(0/1)", "name": "启停控制字(0/1)", "dataType": "uint32", "scale": 1.0, "offset": 0.0, "unit": ""}
+          {"slotIndex": 0, "fieldKey": "pump_switch", "key": "pump_switch", "label": "水泵启停状态", "name": "水泵启停状态", "dataType": "uint32", "scale": 1.0, "offset": 0.0, "unit": "", "controlWidget": "switch", "controlKind": "switch", "min": 0, "max": 1, "enumLabels": {"0": "停机", "1": "启动"}}
         ]
       }
     ]'::jsonb,
@@ -563,9 +563,11 @@ SELECT setval(pg_get_serial_sequence('telemetry_records',    'id'), COALESCE((SE
 -- 10. 全链路初始化完成原子哨兵（必须保持为整个 00..04 初始化序列的最后一条写入语句！）
 -- =============================================================================
 
-UPDATE iot_schema_meta
-SET init_complete = TRUE,
-    completed_at  = NOW()
-WHERE id = 1;
+INSERT INTO iot_schema_meta (id, schema_version, init_complete, completed_at)
+VALUES (1, '2.0.1', TRUE, NOW())
+ON CONFLICT (id) DO UPDATE
+    SET schema_version = '2.0.1',
+        init_complete  = TRUE,
+        completed_at   = NOW();
 
 RESET ROLE;

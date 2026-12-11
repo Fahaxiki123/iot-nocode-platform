@@ -58,9 +58,13 @@ func DefaultTemplates() []ProtocolTemplate {
 		{SlotIndex: 7, FieldKey: "lat", Label: "GPS纬度", DataType: SlotTypeFloat32, Scale: 1.0, Offset: 0, Unit: "°N", GpsRole: "lat", GpsFormat: GPSFormatFloatDeg, CoordSystem: CoordWGS84},
 	}
 
+	minZero, maxOne := 0.0, 1.0
+	minPress, maxPress := 0.05, 2.50
+	switchLabels := map[string]string{"0": "停机", "1": "启动"}
+
 	slots14Down := []SlotDef{
-		{SlotIndex: 0, FieldKey: "pump_switch", Label: "水泵启停开关", DataType: SlotTypeUint32, Scale: 1.0, Unit: ""},
-		{SlotIndex: 1, FieldKey: "target_pressure", Label: "目标压力设定", DataType: SlotTypeFloat32, Scale: 1.0, Unit: "MPa", Tolerance: 0.02},
+		{SlotIndex: 0, FieldKey: "pump_switch", Label: "水泵启停开关", DataType: SlotTypeUint32, Scale: 1.0, Unit: "", ControlKind: "switch", ControlWidget: "switch", Min: &minZero, Max: &maxOne, EnumLabels: switchLabels},
+		{SlotIndex: 1, FieldKey: "target_pressure", Label: "目标压力设定", DataType: SlotTypeFloat32, Scale: 1.0, Unit: "MPa", Tolerance: 0.02, ControlKind: "number", ControlWidget: "number", Min: &minPress, Max: &maxPress},
 	}
 
 	slots14Ack := []SlotDef{
@@ -124,7 +128,7 @@ func DefaultTemplates() []ProtocolTemplate {
 		{SlotIndex: 0, FieldKey: "pump_running", Label: "水泵运行状态", DataType: SlotTypeUint32, Scale: 1.0, Unit: ""},
 	}
 	slots10Down1 := []SlotDef{
-		{SlotIndex: 0, FieldKey: "pump_switch", Label: "水泵启停开关", DataType: SlotTypeUint32, Scale: 1.0, Unit: ""},
+		{SlotIndex: 0, FieldKey: "pump_switch", Label: "水泵启停开关", DataType: SlotTypeUint32, Scale: 1.0, Unit: "", ControlKind: "switch", ControlWidget: "switch", Min: &minZero, Max: &maxOne, EnumLabels: switchLabels},
 	}
 
 	tpl10 := NormalizeTemplate(ProtocolTemplate{
@@ -169,7 +173,7 @@ func DefaultTemplates() []ProtocolTemplate {
 	return []ProtocolTemplate{tpl14, tpl10}
 }
 
-// Upsert inserts or updates a protocol template cleanly.
+// Upsert inserts or updates a protocol template cleanly using an immutable deep copy.
 func (r *Registry) Upsert(tpl ProtocolTemplate) ProtocolTemplate {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -182,10 +186,10 @@ func (r *Registry) Upsert(tpl ProtocolTemplate) ProtocolTemplate {
 		r.order = append(r.order, norm.ID)
 	}
 	r.templates[norm.ID] = norm
-	return norm
+	return CloneTemplate(norm)
 }
 
-// ReplaceAll replaces registry templates atomically on DB sync, keeping built-in defaults if list is empty.
+// ReplaceAll replaces registry templates atomically on DB sync using deep-copied immutable templates.
 func (r *Registry) ReplaceAll(list []ProtocolTemplate) {
 	if len(list) == 0 {
 		return
@@ -201,26 +205,32 @@ func (r *Registry) ReplaceAll(list []ProtocolTemplate) {
 	}
 }
 
-// List returns all templates in deterministic insertion order.
+// List returns deep-copied immutable templates in deterministic insertion order.
 func (r *Registry) List() []ProtocolTemplate {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := make([]ProtocolTemplate, 0, len(r.order))
 	for _, id := range r.order {
 		if t, ok := r.templates[id]; ok {
-			out = append(out, t)
+			out = append(out, CloneTemplate(t))
 		}
 	}
 	return out
 }
 
-// ActiveTemplates returns only enabled templates.
+// ActiveTemplates returns deep-copied enabled templates.
 func (r *Registry) ActiveTemplates() []ProtocolTemplate {
-	all := r.List()
-	out := make([]ProtocolTemplate, 0, len(all))
-	for _, t := range all {
-		if t.IsActive {
-			out = append(out, t)
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	all := make([]ProtocolTemplate, 0, len(r.order))
+	out := make([]ProtocolTemplate, 0, len(r.order))
+	for _, id := range r.order {
+		if t, ok := r.templates[id]; ok {
+			cp := CloneTemplate(t)
+			all = append(all, cp)
+			if cp.IsActive {
+				out = append(out, cp)
+			}
 		}
 	}
 	if len(out) == 0 {
@@ -229,30 +239,33 @@ func (r *Registry) ActiveTemplates() []ProtocolTemplate {
 	return out
 }
 
-// GetStrict fetches a template strictly by exact template ID without silent fallback.
+// GetStrict fetches a deep-copied template strictly by exact template ID without silent fallback.
 func (r *Registry) GetStrict(templateID string) (ProtocolTemplate, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	t, ok := r.templates[strings.TrimSpace(templateID)]
-	return t, ok
+	if !ok {
+		return ProtocolTemplate{}, false
+	}
+	return CloneTemplate(t), true
 }
 
-// Get fetches a template by ID, or returns the active template for a versionType ("14+4N" / "10+4N").
+// Get fetches a deep-copied template by ID, or returns the active template for a versionType ("14+4N" / "10+4N").
 func (r *Registry) Get(idOrVersion string) (ProtocolTemplate, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	key := strings.TrimSpace(idOrVersion)
 	if t, ok := r.templates[key]; ok {
-		return t, true
+		return CloneTemplate(t), true
 	}
 	for _, id := range r.order {
 		t := r.templates[id]
 		if strings.EqualFold(t.VersionType, key) {
-			return t, true
+			return CloneTemplate(t), true
 		}
 	}
 	if len(r.order) > 0 {
-		return r.templates[r.order[0]], true
+		return CloneTemplate(r.templates[r.order[0]]), true
 	}
 	return ProtocolTemplate{}, false
 }

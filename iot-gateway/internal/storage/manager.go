@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,6 +33,7 @@ var (
 	ErrDatabaseUnavailable = errors.New("postgresql database is currently unavailable")
 	ErrDuplicateAccount    = errors.New("user account already exists")
 	ErrDuplicateTable      = errors.New("no-code table already exists")
+	ErrColumnTypeImmutable = errors.New("UNSUPPORTED_COLUMN_TYPE_CHANGE: existing column dataType is immutable; create a new column instead")
 )
 
 var sqlReservedWords = map[string]bool{
@@ -124,6 +127,12 @@ type Manager struct {
 
 	dbConnected atomic.Bool
 	uidSeq      atomic.Uint64
+
+	framesReceivedTotal  atomic.Int64
+	framesPersistedTotal atomic.Int64
+	framesThrottledTotal atomic.Int64
+	framesWALQueuedTotal atomic.Int64
+	framesFailedTotal    atomic.Int64
 
 	mu                 sync.RWMutex
 	projects           map[int64]Project
@@ -280,13 +289,96 @@ func (m *Manager) WALStats() WALStats {
 	return m.wal.Stats()
 }
 
-// Start connects to PostgreSQL if configured, syncs authoritative metadata, replays WAL, runs partition maintenance,
-// and starts background batch writers, watchdog, and LISTEN hot-reload watcher.
+// IngestStats returns exact per-frame telemetry ingestion accounting for stress reconciliation (#8).
+func (m *Manager) IngestStats() IngestStats {
+	return IngestStats{
+		TotalFramesReceived: m.framesReceivedTotal.Load(),
+		PersistedRows:       m.framesPersistedTotal.Load(),
+		ThrottledByPolicy:   m.framesThrottledTotal.Load(),
+		WALQueued:           m.framesWALQueuedTotal.Load(),
+		FailedFrames:        m.framesFailedTotal.Load(),
+		InFlightQueue:       len(m.writeCh),
+	}
+}
+
+func isPrimaryTelemetryRecord(rec WALRecord) bool {
+	return rec.Kind == "telemetry" && rec.Telemetry != nil && (rec.Telemetry.TableName == "" || rec.Telemetry.TableName == "telemetry_records")
+}
+
+func decAtomicNonNeg(a *atomic.Int64) {
+	for {
+		cur := a.Load()
+		if cur <= 0 {
+			return
+		}
+		if a.CompareAndSwap(cur, cur-1) {
+			return
+		}
+	}
+}
+
+func (m *Manager) ensureV12SchemaMigrated(ctx context.Context) {
+	if !m.ddlPG.Enabled() {
+		return
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	rows, err := m.ddlPG.Query(checkCtx, `
+		SELECT (to_regclass('public.iot_schema_meta') IS NOT NULL) AS has_meta,
+		       (to_regclass('public.projects') IS NOT NULL) AS has_projects
+	`)
+	cancel()
+	if err != nil || len(rows.Rows) == 0 {
+		return
+	}
+	r := rows.MapRows()[0]
+	hasMeta := derefBool(r["has_meta"], false)
+	hasProjects := derefBool(r["has_projects"], false)
+	if hasMeta || !hasProjects {
+		return
+	}
+
+	candidates := []string{
+		strings.TrimSpace(os.Getenv("MIGRATION_SQL_PATH")),
+		"../db/migrations/migrate_v1_2_to_v2.sql",
+		"/app/db/migrations/migrate_v1_2_to_v2.sql",
+		"db/migrations/migrate_v1_2_to_v2.sql",
+	}
+	var sqlPath string
+	for _, c := range candidates {
+		if c == "" {
+			continue
+		}
+		if fi, sErr := os.Stat(c); sErr == nil && !fi.IsDir() {
+			sqlPath = c
+			break
+		}
+	}
+	if sqlPath == "" {
+		log.Printf("[iot-gateway] detected v1.2 schema without iot_schema_meta, but migrate_v1_2_to_v2.sql was not found; skipping auto-migration")
+		return
+	}
+	rawSQL, rErr := os.ReadFile(sqlPath)
+	if rErr != nil {
+		log.Printf("[iot-gateway] failed to read migration script %s: %v", sqlPath, rErr)
+		return
+	}
+	migCtx, migCancel := context.WithTimeout(ctx, 30*time.Second)
+	defer migCancel()
+	if _, mErr := m.ddlPG.Exec(migCtx, string(rawSQL)); mErr != nil {
+		log.Printf("[iot-gateway] v1.2->v2.0.1 auto-migration from %s failed: %v", sqlPath, mErr)
+		return
+	}
+	log.Printf("[iot-gateway] applied v1.2->v2.0.1 schema migration automatically from %s", sqlPath)
+}
+
+// Start connects to PostgreSQL if configured, runs v1.2->v2.0.1 migration if needed, syncs authoritative metadata,
+// replays WAL, runs partition maintenance, and starts background batch writers, watchdog, and LISTEN hot-reload watcher.
 func (m *Manager) Start(ctx context.Context) {
 	if m.PGEnabled() {
 		pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		if err := m.ingestPG.Ping(pingCtx); err == nil {
 			m.dbConnected.Store(true)
+			m.ensureV12SchemaMigrated(ctx)
 			_ = m.syncFromPostgres(ctx)
 			m.replayWAL(ctx)
 			_, _ = m.RunPartitionMaintenance(ctx, 6, 0)
@@ -356,19 +448,32 @@ func (m *Manager) drainRemainingToWAL() {
 		select {
 		case rec := <-m.writeCh:
 			if m.PGEnabled() {
+				isPrimary := isPrimaryTelemetryRecord(rec)
 				pCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				if m.IsDBConnected() {
 					if err := m.persistWALRecordToPG(pCtx, rec); err == nil {
+						if isPrimary {
+							m.framesPersistedTotal.Add(1)
+						}
 						cancel()
 						continue
 					} else if IsPermanentDataError(err) {
 						_ = m.wal.QuarantineRecord("permanent_db_reject_on_close: "+err.Error(), rec)
+						if isPrimary {
+							m.framesFailedTotal.Add(1)
+						}
 						cancel()
 						continue
 					}
 				}
 				cancel()
-				_ = m.wal.Append(rec)
+				if err := m.wal.Append(rec); err == nil {
+					if isPrimary {
+						m.framesWALQueuedTotal.Add(1)
+					}
+				} else if isPrimary {
+					m.framesFailedTotal.Add(1)
+				}
 			}
 		default:
 			return
@@ -549,12 +654,42 @@ func (m *Manager) SaveAuthUser(ctx context.Context, u auth.User, isCreate bool) 
 
 // --- Decoupled Telemetry Ingestion, Combined Policy Engine & WAL Persistence ---
 
+// ProjectMappedAliases copies decoded frame values and adds every mapped targetColumn alias
+// from field_mappings (e.g. oxygen_raw -> oxygen_percent) so live snapshots & terminals.latest_metrics reflect custom columns immediately (#7).
+func (m *Manager) ProjectMappedAliases(templateID string, cmdHex string, vals map[string]float64) map[string]float64 {
+	if len(vals) == 0 {
+		return nil
+	}
+	out := make(map[string]float64, len(vals)+4)
+	for k, v := range vals {
+		out[k] = v
+	}
+	m.mu.RLock()
+	for _, mp := range m.mappings {
+		if mp.TemplateID != "" && !strings.EqualFold(mp.TemplateID, templateID) {
+			continue
+		}
+		if mp.CmdHex != "" && !sameCmdHex(mp.CmdHex, cmdHex) {
+			continue
+		}
+		if mp.TargetColumn == "" {
+			continue
+		}
+		if val, ok := vals[mp.FieldKey]; ok {
+			out[mp.TargetColumn] = val
+		}
+	}
+	m.mu.RUnlock()
+	return out
+}
+
 // ProcessTelemetryFrame evaluates per-table combined storage policies (15s periodic + delta onChange + alarm trigger/recovery + high_freq),
 // updates terminal runtime status & WGS-84 GPS without fake carry-over, and persists to PostgreSQL or durable DiskWAL.
 func (m *Manager) ProcessTelemetryFrame(frame *protocol.DecodedFrame, snap snapshot.TerminalSnapshot) {
 	if frame == nil {
 		return
 	}
+	m.framesReceivedTotal.Add(1)
 	now := frame.ReceivedAt
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -712,11 +847,18 @@ func (m *Manager) ProcessTelemetryFrame(frame *protocol.DecodedFrame, snap snaps
 		policy := tablesSnapshot[tbl].StoragePolicy
 		shouldSave, reason := m.evaluatePolicy(tbl, snap.DeviceAddr, policy, vals, now)
 		if !shouldSave {
+			if tbl == "telemetry_records" {
+				m.framesThrottledTotal.Add(1)
+			}
 			continue
 		}
 		row := m.buildTelemetryRow(tbl, frame, snap, vals, reason, now)
 		if !m.PGEnabled() {
 			m.appendTelemetryMemory(&row)
+			if tbl == "telemetry_records" {
+				m.framesPersistedTotal.Add(1)
+			}
+			continue
 		}
 
 		rec := WALRecord{
@@ -783,10 +925,19 @@ func (m *Manager) enqueueOrPersistWAL(rec WALRecord, walEnabled bool) {
 	if !m.PGEnabled() {
 		return
 	}
+	isPrimary := isPrimaryTelemetryRecord(rec)
 	// When DB is offline or manager is shutting down, write synchronously to DiskWAL before returning (#12)!
 	if !m.IsDBConnected() || m.closing.Load() {
 		if walEnabled {
-			_ = m.wal.Append(rec)
+			if err := m.wal.Append(rec); err == nil {
+				if isPrimary {
+					m.framesWALQueuedTotal.Add(1)
+				}
+			} else if isPrimary {
+				m.framesFailedTotal.Add(1)
+			}
+		} else if isPrimary {
+			m.framesFailedTotal.Add(1)
 		}
 		return
 	}
@@ -794,7 +945,15 @@ func (m *Manager) enqueueOrPersistWAL(rec WALRecord, walEnabled bool) {
 	case m.writeCh <- rec:
 	default:
 		if walEnabled {
-			_ = m.wal.Append(rec)
+			if err := m.wal.Append(rec); err == nil {
+				if isPrimary {
+					m.framesWALQueuedTotal.Add(1)
+				}
+			} else if isPrimary {
+				m.framesFailedTotal.Add(1)
+			}
+		} else if isPrimary {
+			m.framesFailedTotal.Add(1)
 		}
 	}
 }
@@ -1068,7 +1227,8 @@ func (m *Manager) AddNoCodeColumn(ctx context.Context, tableName string, col NoC
 }
 
 // PatchNoCodeColumn updates displayName, unit, sortOrder, or safely renames a non-core column on a registered no-code table.
-func (m *Manager) PatchNoCodeColumn(ctx context.Context, tableName string, colKey string, newColKey string, displayName *string, unit *string, sortOrder *int) (NoCodeColumn, error) {
+// Changing an existing column's dataType is explicitly rejected with ErrColumnTypeImmutable (HTTP 400 UNSUPPORTED_COLUMN_TYPE_CHANGE, #7).
+func (m *Manager) PatchNoCodeColumn(ctx context.Context, tableName string, colKey string, newColKey string, displayName *string, dataType *string, unit *string, sortOrder *int) (NoCodeColumn, error) {
 	tableName = strings.ToLower(strings.TrimSpace(tableName))
 	colKey = strings.ToLower(strings.TrimSpace(colKey))
 	if err := ValidateSQLIdentifier(tableName); err != nil {
@@ -1106,6 +1266,14 @@ func (m *Manager) PatchNoCodeColumn(ctx context.Context, tableName string, colKe
 	m.mu.RUnlock()
 	if idx < 0 {
 		return NoCodeColumn{}, ErrNotFound
+	}
+
+	if dataType != nil && strings.TrimSpace(*dataType) != "" {
+		reqType := normalizeNoCodeDataType(*dataType)
+		curType := normalizeNoCodeDataType(col.DataType)
+		if reqType != curType {
+			return NoCodeColumn{}, fmt.Errorf("%w: column %s.%s is %q and cannot be altered to %q", ErrColumnTypeImmutable, tableName, colKey, curType, reqType)
+		}
 	}
 
 	if displayName != nil && strings.TrimSpace(*displayName) != "" {
@@ -3055,18 +3223,38 @@ func (m *Manager) runBatchWorker(ctx context.Context) {
 			if !m.ingestPG.Enabled() {
 				continue
 			}
+			isPrimary := isPrimaryTelemetryRecord(rec)
 			if !m.IsDBConnected() {
-				_ = m.wal.Append(rec)
+				if err := m.wal.Append(rec); err == nil {
+					if isPrimary {
+						m.framesWALQueuedTotal.Add(1)
+					}
+				} else if isPrimary {
+					m.framesFailedTotal.Add(1)
+				}
 				continue
 			}
 			if err := m.persistWALRecordToPG(flushCtx, rec); err != nil {
 				if IsPermanentDataError(err) {
 					// Quarantine poisoned record so it never blocks valid writes or falsely marks DB offline (#12)!
 					_ = m.wal.QuarantineRecord("permanent_db_reject: "+err.Error(), rec)
+					if isPrimary {
+						m.framesFailedTotal.Add(1)
+					}
 					continue
 				}
 				m.dbConnected.Store(false)
-				_ = m.wal.Append(rec)
+				if aErr := m.wal.Append(rec); aErr == nil {
+					if isPrimary {
+						m.framesWALQueuedTotal.Add(1)
+					}
+				} else if isPrimary {
+					m.framesFailedTotal.Add(1)
+				}
+				continue
+			}
+			if isPrimary {
+				m.framesPersistedTotal.Add(1)
 			}
 		}
 		batch = batch[:0]
@@ -3304,11 +3492,20 @@ func (m *Manager) replayWAL(ctx context.Context) {
 		return
 	}
 	_, _, err := m.wal.Replay(func(rec WALRecord) (bool, error) {
+		isPrimary := isPrimaryTelemetryRecord(rec)
 		pErr := m.persistWALRecordToPG(ctx, rec)
 		if pErr == nil {
+			if isPrimary {
+				m.framesPersistedTotal.Add(1)
+				decAtomicNonNeg(&m.framesWALQueuedTotal)
+			}
 			return false, nil
 		}
 		if IsPermanentDataError(pErr) {
+			if isPrimary {
+				m.framesFailedTotal.Add(1)
+				decAtomicNonNeg(&m.framesWALQueuedTotal)
+			}
 			return true, pErr
 		}
 		return false, pErr
@@ -3354,10 +3551,12 @@ func (m *Manager) persistWALRecordToPG(ctx context.Context, rec WALRecord) error
 			ON CONFLICT (command_uid) DO UPDATE SET
 				receipt_status = EXCLUDED.receipt_status,
 				receipt_label = EXCLUDED.receipt_label,
-				retry_count = EXCLUDED.retry_count,
-				confirmed_at = EXCLUDED.confirmed_at,
+				retry_count = GREATEST(command_logs.retry_count, EXCLUDED.retry_count),
+				confirmed_at = COALESCE(EXCLUDED.confirmed_at, command_logs.confirmed_at),
 				site_id = COALESCE(EXCLUDED.site_id, command_logs.site_id),
 				session_id = CASE WHEN EXCLUDED.session_id <> '' THEN EXCLUDED.session_id ELSE command_logs.session_id END
+			WHERE command_logs.receipt_status = 'pending'
+			   OR (EXCLUDED.receipt_status = command_logs.receipt_status AND EXCLUDED.retry_count > command_logs.retry_count)
 		`, cl.CommandUID, addr, cl.ProtocolVersion, cl.CmdHex, int(cl.SeqID),
 			cl.ActionLabel, string(payloadBytes), cl.RawHex, cl.ReceiptStatus, cl.ReceiptLabel,
 			cl.RetryCount, cl.IssuedBy, cl.IssuedAt, cl.ConfirmedAt, nullZeroID(sid), cl.SessionID)

@@ -125,8 +125,13 @@ func (d *StreamDecoder) PushAt(chunk []byte, now time.Time) ([]*DecodedFrame, []
 			continue
 		}
 
-		// A. Check if offset 0 belongs to a bound 10+4N terminal (DeviceAddr at [2:4], Cmd at [4:6])
-		//    OR if only 10+4N templates match this header.
+		// A. Multi-candidate bound 10+4N check (DeviceAddr at [2:4], Cmd at [4:6]).
+		// CRITICAL (#3): If a bound 10+4N address equals a valid 14+4N FrameLen (e.g. 0x002E == 46B),
+		// DO NOT reject & slide on 10+4N failure — fall through cleanly to evaluate 14+4N candidates too!
+		var bound10FailReason, bound10FailDetail string
+		var bound10FailSample []byte
+		hadBound10Attempt := false
+
 		if len(matched10) > 0 {
 			if len(d.buf) < 4 {
 				if len(matched14) == 0 {
@@ -150,22 +155,41 @@ func (d *StreamDecoder) PushAt(chunk []byte, now time.Time) ([]*DecodedFrame, []
 						continue
 					}
 					if waitNeed > 0 {
+						// Check if an already-complete 14+4N frame sits at offset 0 before waiting for 10+4N!
+						if len(matched14) > 0 {
+							if df14 := d.tryComplete14NAtOffset0(matched14); df14 != nil {
+								df14.ReceivedAt = now
+								frames = append(frames, df14)
+								d.waitStartedAt = time.Time{}
+								continue
+							}
+						}
 						if d.expirePartialIfDue(&anomalies, now, waitNeed, "10+4N partial frame") {
 							continue
 						}
 						break
 					}
-					anomalies = append(anomalies, FrameAnomalyLog{
-						OccurredAt: now,
-						SourceAddr: d.sourceAddr,
-						Transport:  d.transport,
-						Reason:     failReason,
-						RawHex:     FormatHexSpaced(failSample),
-						Detail:     failDetail,
-					})
-					d.buf = d.buf[1:]
-					d.waitStartedAt = time.Time{}
-					continue
+					// If only 10+4N templates exist OR bytes[2:4] cannot be a valid 14+4N FrameLen, reject now.
+					declared14 := int(binary.LittleEndian.Uint16(d.buf[2:4]))
+					valid14Len := len(matched14) > 0 && declared14 >= MinFrame14Len && declared14 <= MaxFrame14Len && (declared14-MinFrame14Len)%4 == 0
+					if !valid14Len {
+						anomalies = append(anomalies, FrameAnomalyLog{
+							OccurredAt: now,
+							SourceAddr: d.sourceAddr,
+							Transport:  d.transport,
+							Reason:     failReason,
+							RawHex:     FormatHexSpaced(failSample),
+							Detail:     failDetail,
+						})
+						d.buf = d.buf[1:]
+						d.waitStartedAt = time.Time{}
+						continue
+					}
+					// Otherwise save 10+4N failure diagnostics and fall through to evaluate 14+4N (e.g. 0x002E == 46B)!
+					hadBound10Attempt = true
+					bound10FailReason = failReason
+					bound10FailDetail = failDetail
+					bound10FailSample = failSample
 				}
 			}
 		}
@@ -276,6 +300,14 @@ func (d *StreamDecoder) PushAt(chunk []byte, now time.Time) ([]*DecodedFrame, []
 				}
 			}
 
+			if hadBound10Attempt && lastReason == AnomalyUnknownCmd && bound10FailReason != "" {
+				lastReason = bound10FailReason
+				lastDetail = bound10FailDetail
+				if len(bound10FailSample) > 0 {
+					candidate = bound10FailSample
+				}
+			}
+
 			anomalies = append(anomalies, FrameAnomalyLog{
 				OccurredAt: now,
 				SourceAddr: d.sourceAddr,
@@ -326,9 +358,11 @@ func DecodeDatagram(registry *Registry, sourceAddr string, packet []byte, lookup
 		}}
 	}
 
-	// 1. Check device-bound template first!
+	// 1. Multi-candidate device-bound template evaluation (NEVER let a colliding 10+4N address like 0x002E == 46B
+	//    short-circuit and reject a valid 46-byte 14+4N datagram! #3)
+	var boundAnom *FrameAnomalyLog
 	if lookupBinding != nil {
-		// Could packet be from a bound 10+4N device (DeviceAddr at [2:4])?
+		// Candidate 1A: bound 10+4N device (DeviceAddr at [2:4])
 		addr10LE := FormatDeviceAddr(binary.LittleEndian.Uint16(packet[2:4]))
 		if b10 := lookupBinding(addr10LE); b10.Bound && b10.ProtocolVersion == Version10Plus4N {
 			if tpl, ok := registry.Get(firstNonEmptyStr(b10.TemplateID, Version10Plus4N)); ok && tpl.VersionType == Version10Plus4N {
@@ -342,18 +376,18 @@ func DecodeDatagram(registry *Registry, sourceAddr string, packet []byte, lookup
 							reason = AnomalyUDPTruncated
 						}
 					}
-					return nil, []FrameAnomalyLog{{
+					boundAnom = &FrameAnomalyLog{
 						OccurredAt: now,
 						SourceAddr: sourceAddr,
 						Transport:  "udp",
 						Reason:     reason,
 						RawHex:     FormatHexSpaced(packet),
 						Detail:     fmt.Sprintf("bound 10+4N device %s datagram rejected: %v", addr10LE, err),
-					}}
+					}
 				}
 			}
 		}
-		// Could packet be from a bound 14+4N device (DeviceAddr at [4:6])?
+		// Candidate 1B: bound 14+4N device (DeviceAddr at [4:6])
 		if len(packet) >= MinFrame14Len {
 			addr14LE := FormatDeviceAddr(binary.LittleEndian.Uint16(packet[4:6]))
 			if b14 := lookupBinding(addr14LE); b14.Bound && b14.ProtocolVersion == Version14Plus4N {
@@ -366,21 +400,21 @@ func DecodeDatagram(registry *Registry, sourceAddr string, packet []byte, lookup
 						if reason == AnomalyBadLength && declared14 >= MinFrame14Len && declared14 <= MaxFrame14Len && (declared14-MinFrame14Len)%4 == 0 && len(packet) < declared14 {
 							reason = AnomalyUDPTruncated
 						}
-						return nil, []FrameAnomalyLog{{
+						boundAnom = &FrameAnomalyLog{
 							OccurredAt: now,
 							SourceAddr: sourceAddr,
 							Transport:  "udp",
 							Reason:     reason,
 							RawHex:     FormatHexSpaced(packet),
 							Detail:     fmt.Sprintf("bound 14+4N device %s datagram rejected: %v", addr14LE, err),
-						}}
+						}
 					}
 				}
 			}
 		}
 	}
 
-	// 2. Unbound / auto-discovered device on UDP: try exact single-frame match across active templates.
+	// 2. Active template exact single-frame match (catches unbound 14+4N devices whose FrameLen collides with a bound 10+4N addr like 0x002E!)
 	for _, tpl := range registry.ActiveTemplates() {
 		if tpl.VersionType == Version14Plus4N {
 			if df, _, err := DecodeExactFrame(tpl, packet); err == nil {
@@ -396,6 +430,10 @@ func DecodeDatagram(registry *Registry, sourceAddr string, packet []byte, lookup
 				return []*DecodedFrame{df}, nil
 			}
 		}
+	}
+
+	if boundAnom != nil {
+		return nil, []FrameAnomalyLog{*boundAnom}
 	}
 
 	// 3. Multi-frame UDP datagram or detailed anomaly diagnosis.
@@ -463,6 +501,24 @@ func (d *StreamDecoder) resolveBound10NTemplates(matched10 []ProtocolTemplate) (
 		}
 	}
 	return out, len(out) > 0
+}
+
+func (d *StreamDecoder) tryComplete14NAtOffset0(matched14 []ProtocolTemplate) *DecodedFrame {
+	if len(d.buf) < MinFrame14Len {
+		return nil
+	}
+	declaredLen := int(binary.LittleEndian.Uint16(d.buf[2:4]))
+	if declaredLen < MinFrame14Len || declaredLen > MaxFrame14Len || (declaredLen-MinFrame14Len)%4 != 0 || len(d.buf) < declaredLen {
+		return nil
+	}
+	candidate := d.buf[:declaredLen]
+	for _, tpl := range d.resolveBound14NTemplates(matched14, candidate) {
+		if df, _, err := DecodeExactFrame(tpl, candidate); err == nil {
+			d.buf = d.buf[declaredLen:]
+			return df
+		}
+	}
+	return nil
 }
 
 func (d *StreamDecoder) resolveBound14NTemplates(matched14 []ProtocolTemplate, candidate []byte) []ProtocolTemplate {

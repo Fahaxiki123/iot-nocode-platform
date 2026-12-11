@@ -514,44 +514,11 @@
               <span>{{ resolveWidgetBinding(w).reason }}</span>
             </div>
 
-            <div class="ctrl-actions-row">
-              <button
-                type="button"
-                class="btn btn-sm btn-success"
-                :disabled="resolveWidgetBinding(w).locked || sendingCmd"
-                @click="sendGridCommand(w, 1, false)"
-              >
-                启动水泵
-              </button>
-              <button
-                type="button"
-                class="btn btn-sm btn-danger"
-                :disabled="resolveWidgetBinding(w).locked || sendingCmd"
-                @click="sendGridCommand(w, 0, false)"
-              >
-                停止水泵
-              </button>
-              <template v-if="widgetSupportsSetPressure(w)">
-                <input
-                  type="number"
-                  step="0.02"
-                  min="0.1"
-                  max="1.2"
-                  class="input num-tabular input-compact"
-                  style="width: 82px"
-                  v-model.number="targetPressureInput"
-                  :disabled="resolveWidgetBinding(w).locked"
-                />
-                <button
-                  type="button"
-                  class="btn btn-sm btn-primary"
-                  :disabled="resolveWidgetBinding(w).locked || sendingCmd"
-                  @click="sendGridCommand(w, 1, true)"
-                >
-                  设压(MPa)
-                </button>
-              </template>
-            </div>
+            <DynamicCommandPanel
+              :terminal="widgetTerm(w)"
+              :lock-state="resolveWidgetBinding(w)"
+              :preferred-cmd-hex="w.cmdHex || ''"
+            />
           </div>
 
           <div v-else-if="w.type === 'quick_ledger_form'" class="quick-ledger-body">
@@ -596,8 +563,8 @@
             <div v-for="m in dynamicNumericMetrics" :key="m.key" class="d-metric">
               <span>{{ m.label }}</span>
               <strong>
-                {{ formatMetricNumber(drawerTerminal.latestMetrics?.[m.key]) }}
-                <small v-if="drawerTerminal.latestMetrics?.[m.key] !== undefined && drawerTerminal.latestMetrics?.[m.key] !== null">{{ m.unit }}</small>
+                {{ formatMetricNumber(resolveTerminalMetric(drawerTerminal, m.key)) }}
+                <small v-if="resolveTerminalMetric(drawerTerminal, m.key) !== undefined && resolveTerminalMetric(drawerTerminal, m.key) !== null">{{ m.unit }}</small>
               </strong>
             </div>
           </div>
@@ -623,49 +590,10 @@
             <span>{{ drawerLock.reason }}</span>
           </div>
 
-          <div class="drawer-ctrl-buttons">
-            <button
-              type="button"
-              class="btn btn-success"
-              :disabled="drawerLock.locked || sendingCmd"
-              @click="sendDrawerCommand(1, false)"
-            >
-              启动水泵
-            </button>
-            <button
-              type="button"
-              class="btn btn-danger"
-              :disabled="drawerLock.locked || sendingCmd"
-              @click="sendDrawerCommand(0, false)"
-            >
-              停止水泵
-            </button>
-          </div>
-
-          <div v-if="drawerSupportsSetPressure" class="drawer-setpoint-row">
-            <label>目标压力 (MPa)</label>
-            <input
-              type="number"
-              step="0.02"
-              min="0.1"
-              max="1.2"
-              class="input num-tabular"
-              style="width: 110px"
-              v-model.number="targetPressureInput"
-              :disabled="drawerLock.locked"
-            />
-            <button
-              type="button"
-              class="btn btn-primary"
-              :disabled="drawerLock.locked || sendingCmd"
-              @click="sendDrawerCommand(1, true)"
-            >
-              发送设定
-            </button>
-          </div>
-          <div v-else class="legacy-only-switch-note">
-            该设备采用老设备兼容协议（10+4N），仅支持水泵启停开关控制，不支持远程设定目标压力。
-          </div>
+          <DynamicCommandPanel
+            :terminal="drawerTerminal"
+            :lock-state="drawerLock"
+          />
         </div>
 
         <!-- Quick Maintenance Note -->
@@ -711,6 +639,7 @@
 
 <script setup>
 import { ref, reactive, computed, watch } from 'vue';
+import DynamicCommandPanel from './DynamicCommandPanel.vue';
 import {
   store,
   RECEIPT_META,
@@ -721,10 +650,9 @@ import {
   selectedTerminal,
   dynamicNumericMetrics,
   getMetricMetaByKey,
-  getTerminalCapabilities,
+  resolveTerminalMetric,
   getControlLockState,
   formatReceiptBadgeText,
-  dispatchTerminalCommand,
   drillDownToTerminal,
   apiRequest,
   loadMaintenanceRecords,
@@ -750,8 +678,6 @@ const currentPage = ref(1);
 const PAGE_SIZE = 10;
 
 const drawerAddr = ref('');
-const targetPressureInput = ref(0.48);
-const sendingCmd = ref(false);
 
 const quickLedger = reactive({
   recordType: '日常巡检',
@@ -835,7 +761,6 @@ const drawerTerminal = computed(() => {
 });
 
 const drawerLock = computed(() => getControlLockState(drawerTerminal.value));
-const drawerSupportsSetPressure = computed(() => getTerminalCapabilities(drawerTerminal.value).supportsSetPressure);
 
 const drawerReceiptText = computed(() => {
   if (drawerLock.value.locked) return '设备离线·已禁控';
@@ -859,26 +784,6 @@ function jumpFromDrawer(targetTab) {
   const addr = drawerTerminal.value?.deviceAddr;
   drawerAddr.value = '';
   if (addr) drillDownToTerminal(addr, targetTab);
-}
-
-async function sendDrawerCommand(pumpSwitch, isSetpoint = false) {
-  if (!drawerTerminal.value) return;
-  sendingCmd.value = true;
-  try {
-    await dispatchTerminalCommand({
-      terminal: drawerTerminal.value,
-      actionLabel: isSetpoint
-        ? `调整目标压力至 ${targetPressureInput.value} MPa`
-        : pumpSwitch
-          ? '远程启动水泵'
-          : '远程停止水泵',
-      pumpSwitch,
-      targetPressure: targetPressureInput.value,
-      isSetpoint
-    });
-  } finally {
-    sendingCmd.value = false;
-  }
 }
 
 /* ---------- Strict Widget-Level Device Binding Resolution (#1) ---------- */
@@ -906,14 +811,10 @@ function widgetTerm(w) {
   return resolveWidgetBinding(w).terminal;
 }
 
-function widgetSupportsSetPressure(w) {
-  return getTerminalCapabilities(widgetTerm(w)).supportsSetPressure;
-}
-
 function getWidgetMetricValue(w) {
   const t = widgetTerm(w);
   if (!t) return '—';
-  const val = t.latestMetrics?.[w.metricKey];
+  const val = resolveTerminalMetric(t, w.metricKey);
   return formatMetricNumber(val, '—');
 }
 
@@ -943,7 +844,7 @@ function getHistorySeries(metricKey, term) {
   if (validPts.length >= 2) {
     return validPts.slice(-30);
   }
-  const cur = Number(term?.latestMetrics?.[metricKey]);
+  const cur = Number(resolveTerminalMetric(term, metricKey));
   if (Number.isFinite(cur)) return [cur, cur];
   return [0, 0];
 }
@@ -976,7 +877,7 @@ function buildTrendAreaPath(metricKey, term, width = 612, height = 140) {
 }
 
 function trendStats(metricKey, term) {
-  const curRaw = term?.latestMetrics?.[metricKey];
+  const curRaw = resolveTerminalMetric(term, metricKey);
   if (curRaw === undefined || curRaw === null) {
     return { last: '—', avg: '—', max: '—' };
   }
@@ -1006,7 +907,7 @@ function describeArc(cx, cy, r, startAngle, endAngle) {
 
 function gaugeEndAngle(metricKey, term) {
   const meta = metricMeta(metricKey);
-  const raw = Number(term?.latestMetrics?.[metricKey] ?? 0);
+  const raw = Number(resolveTerminalMetric(term, metricKey) ?? 0);
   const ratio = Math.max(0, Math.min(1, (raw - meta.min) / (meta.max - meta.min || 1)));
   return -120 + ratio * 240;
 }
@@ -1109,31 +1010,6 @@ async function saveGridLayout() {
     pushToast(`保存失败：${err.message}`, 'error');
   } finally {
     savingLayout.value = false;
-  }
-}
-
-async function sendGridCommand(widget, pumpSwitch, isSetpoint = false) {
-  const bind = resolveWidgetBinding(widget);
-  if (!bind.terminal || bind.locked) {
-    pushToast(`已拦截：${bind.reason}`, 'error');
-    return;
-  }
-  sendingCmd.value = true;
-  try {
-    await dispatchTerminalCommand({
-      terminal: bind.terminal,
-      actionLabel: isSetpoint
-        ? `设定目标压力 ${targetPressureInput.value} MPa`
-        : pumpSwitch
-          ? '远程启动水泵'
-          : '远程停止水泵',
-      cmdHex: widget?.cmdHex,
-      pumpSwitch,
-      targetPressure: targetPressureInput.value,
-      isSetpoint
-    });
-  } finally {
-    sendingCmd.value = false;
   }
 }
 

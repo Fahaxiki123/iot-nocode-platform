@@ -56,6 +56,16 @@ func NewServer(cfg Config) *Server {
 	if cfg.Storage != nil {
 		cfg.Storage.AttachAuthManager(cfg.Auth)
 	}
+	if cfg.Hub != nil {
+		cfg.Auth.SetRevocationHooks(
+			func(token string) {
+				cfg.Hub.DisconnectBySession(token)
+			},
+			func(account string) {
+				cfg.Hub.DisconnectByAccount(account)
+			},
+		)
+	}
 	s := &Server{cfg: cfg}
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
@@ -108,8 +118,9 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/auth/login", s.handleAuthLogin)
 	mux.HandleFunc("POST /api/v1/auth/logout", s.handleAuthLogout)
 
-	// 2. Authenticated Session Identity, User Management & Partition Maintenance
+	// 2. Authenticated Session Identity, Admin Auth Subrequest, User Management & Partition Maintenance
 	mux.HandleFunc("GET /api/v1/auth/me", s.handleAuthMe)
+	mux.HandleFunc("GET /api/v1/auth/verify-admin", s.handleVerifyAdmin)
 	mux.HandleFunc("GET /api/v1/auth/users", s.handleListAuthUsers)
 	mux.HandleFunc("POST /api/v1/auth/users", s.handleCreateAuthUser)
 	mux.HandleFunc("PATCH /api/v1/auth/users/{account}", s.handlePatchAuthUser)
@@ -208,29 +219,37 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		cidrs = s.cfg.Guard.AllowedCIDRs()
 	}
 	walStats := s.cfg.Storage.WALStats()
+	ingestStats := s.cfg.Storage.IngestStats()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                       true,
-		"status":                   "ok",
-		"service":                  "iot-gateway",
-		"version":                  "2.0.0",
-		"specStatus":               protocol.SpecStatusPendingBoardLock,
-		"specStatusLabel":          protocol.SpecStatusLabelPending,
-		"timestamp":                time.Now().UTC().Format(time.RFC3339),
-		"tcpIngress":               s.cfg.IngressAddr,
-		"udpIngress":               s.cfg.IngressAddr,
-		"pgConfigured":             s.cfg.Storage.PGEnabled(),
-		"dbConnected":              s.cfg.Storage.IsDBConnected(),
-		"walBufferedCount":         walStats.PendingCount,
-		"walPendingCount":          walStats.PendingCount,
-		"walStats":                 walStats,
-		"onlineTerminals":          sum.Online,
-		"offlineTerminals":         sum.Offline,
-		"alarmTerminals":           sum.Alarm,
-		"unknownLocationTerminals": sum.UnknownLocation,
-		"totalTerminals":           sum.Total,
-		"framesPerSec":             sum.FramesPerSec,
-		"wsClients":                s.cfg.Hub.SubscriberCount(),
-		"allowedCidrs":             cidrs,
+		"ok":                           true,
+		"status":                       "ok",
+		"service":                      "iot-gateway",
+		"version":                      "2.0.1",
+		"specStatus":                   protocol.SpecStatusPendingBoardLock,
+		"specStatusLabel":              protocol.SpecStatusLabelPending,
+		"timestamp":                    time.Now().UTC().Format(time.RFC3339),
+		"tcpIngress":                   s.cfg.IngressAddr,
+		"udpIngress":                   s.cfg.IngressAddr,
+		"pgConfigured":                 s.cfg.Storage.PGEnabled(),
+		"dbConnected":                  s.cfg.Storage.IsDBConnected(),
+		"authStoreReady":               s.cfg.Auth.IsDBSynced(),
+		"walBufferedCount":             walStats.PendingCount,
+		"walPendingCount":              walStats.PendingCount,
+		"walStats":                     walStats,
+		"ingestStats":                  ingestStats,
+		"framesReceivedTotal":          ingestStats.TotalFramesReceived,
+		"framesPersistedTotal":         ingestStats.PersistedRows,
+		"framesThrottledByPolicyTotal": ingestStats.ThrottledByPolicy,
+		"framesWalQueuedTotal":         ingestStats.WALQueued,
+		"framesFailedTotal":            ingestStats.FailedFrames,
+		"onlineTerminals":              sum.Online,
+		"offlineTerminals":             sum.Offline,
+		"alarmTerminals":               sum.Alarm,
+		"unknownLocationTerminals":     sum.UnknownLocation,
+		"totalTerminals":               sum.Total,
+		"framesPerSec":                 sum.FramesPerSec,
+		"wsClients":                    s.cfg.Hub.SubscriberCount(),
+		"allowedCidrs":                 cidrs,
 	})
 }
 
@@ -247,6 +266,14 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	acct := firstNonEmpty(req.Account, req.Username)
 	sess, err := s.cfg.Auth.Login(acct, req.Password)
 	if err != nil {
+		if errors.Is(err, auth.ErrAuthBackendUnavailable) {
+			writeError(w, http.StatusServiceUnavailable, "AUTH_STORE_UNAVAILABLE", "认证目录尚未与 PostgreSQL 同步完成，拒绝降级使用内置演示口令，请稍后重试")
+			return
+		}
+		if errors.Is(err, auth.ErrDemoPasswordForbiddenInProd) {
+			writeError(w, http.StatusForbidden, "DEMO_PASSWORD_ROTATION_REQUIRED", "生产模式禁止使用默认演示密码登录，请先轮换管理员与运维账号密码")
+			return
+		}
 		if errors.Is(err, auth.ErrAccountDisabled) {
 			writeError(w, http.StatusForbidden, "ACCOUNT_DISABLED", "该账号已被停用，请联系管理员")
 			return
@@ -280,6 +307,9 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	tok := auth.ExtractToken(r, false)
 	if tok != "" {
 		s.cfg.Auth.Logout(tok)
+		if s.cfg.Hub != nil {
+			s.cfg.Hub.DisconnectBySession(tok)
+		}
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     auth.SessionCookieName,
@@ -303,6 +333,27 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 		"ok":            true,
 		"authenticated": true,
 		"user":          toUserResponse(user),
+	})
+}
+
+// handleVerifyAdmin supports nginx `auth_request` subrequests (e.g. protecting `/nocobase*`)
+// and admin-only route guards: 401 when unauthenticated, 403 for non-admin operators, 200 for global_admin.
+func (s *Server) handleVerifyAdmin(w http.ResponseWriter, r *http.Request) {
+	user, ok := s.requireAuth(w, r, false)
+	if !ok {
+		return
+	}
+	if !auth.IsAdmin(user) {
+		writeError(w, http.StatusForbidden, "FORBIDDEN_ADMIN_ONLY", "仅全局管理员可访问高级后台与 NocoBase 控制台")
+		return
+	}
+	w.Header().Set("X-Auth-Account", user.Account)
+	w.Header().Set("X-Auth-Role", user.Role)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"admin":   true,
+		"account": user.Account,
+		"role":    user.Role,
 	})
 }
 
@@ -865,15 +916,21 @@ func (s *Server) handlePatchNoCodeColumn(w http.ResponseWriter, r *http.Request)
 	tableName := r.PathValue("tableName")
 	colKey := r.PathValue("colKey")
 	var req struct {
-		NewColKey   string  `json:"newColKey,omitempty"`
-		ColKey      string  `json:"colKey,omitempty"`
-		DisplayName *string `json:"displayName,omitempty"`
-		Unit        *string `json:"unit,omitempty"`
-		SortOrder   *int    `json:"sortOrder,omitempty"`
+		NewColKey     string  `json:"newColKey,omitempty"`
+		ColKey        string  `json:"colKey,omitempty"`
+		DisplayName   *string `json:"displayName,omitempty"`
+		DataType      *string `json:"dataType,omitempty"`
+		DataTypeSnake *string `json:"data_type,omitempty"`
+		Unit          *string `json:"unit,omitempty"`
+		SortOrder     *int    `json:"sortOrder,omitempty"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
+	}
+	dtPtr := req.DataType
+	if dtPtr == nil {
+		dtPtr = req.DataTypeSnake
 	}
 	updated, err := s.cfg.Storage.PatchNoCodeColumn(
 		r.Context(),
@@ -881,6 +938,7 @@ func (s *Server) handlePatchNoCodeColumn(w http.ResponseWriter, r *http.Request)
 		colKey,
 		firstNonEmpty(req.NewColKey, req.ColKey),
 		req.DisplayName,
+		dtPtr,
 		req.Unit,
 		req.SortOrder,
 	)
@@ -1045,6 +1103,8 @@ func (s *Server) handleDeleteMapping(w http.ResponseWriter, r *http.Request) {
 func writeNoCodeError(w http.ResponseWriter, code string, err error) {
 	var pgErr *storage.PGError
 	switch {
+	case errors.Is(err, storage.ErrColumnTypeImmutable):
+		writeError(w, http.StatusBadRequest, "UNSUPPORTED_COLUMN_TYPE_CHANGE", err.Error())
 	case errors.Is(err, storage.ErrInvalidIdentifier), errors.Is(err, storage.ErrProtectedTable):
 		writeError(w, http.StatusBadRequest, code, err.Error())
 	case errors.Is(err, storage.ErrDuplicateTable):
@@ -1589,11 +1649,13 @@ func (s *Server) handleSaveLayout(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// --- Session-Authenticated 1s Realtime WebSocket (Zero `switch_account` Backdoor!) ---
+// --- Session-Authenticated 1s Realtime WebSocket (Cookie/Bearer Only, Zero `?token=` Leak, Immediate Revocation!) ---
 
 func (s *Server) handleRealtimeWS(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.requireAuth(w, r, true)
-	if !ok {
+	// Strictly disable URL `?token=` leakage in server/proxy logs (#5): accept HttpOnly `iot_session` cookie or Authorization Bearer ONLY.
+	user, sessionToken, err := s.cfg.Auth.AuthenticateRequest(r, false)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "WebSocket 连接需携带有效会话 Cookie 或 Authorization Bearer（已禁用 URL ?token= 传参）")
 		return
 	}
 	ws, err := UpgradeWebSocket(w, r)
@@ -1602,7 +1664,9 @@ func (s *Server) handleRealtimeWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = ws.Close() }()
 
-	_, eventCh, unsub := s.cfg.Hub.Subscribe(user.Account, user.AllowedSiteGroup)
+	_, eventCh, unsub := s.cfg.Hub.SubscribeWithSession(user.Account, user.AllowedSiteGroup, sessionToken, func() {
+		_ = ws.CloseWithCode(4401, "session revoked or permissions changed")
+	})
 	defer unsub()
 
 	done := make(chan struct{})
@@ -1656,6 +1720,20 @@ func (s *Server) handleStaticFallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Admin-only gateway defense-in-depth gate for /nocobase paths (#5)
+	if r.URL.Path == "/nocobase" || strings.HasPrefix(r.URL.Path, "/nocobase/") {
+		user, ok := s.requireAuth(w, r, false)
+		if !ok {
+			return
+		}
+		if !auth.IsAdmin(user) {
+			writeError(w, http.StatusForbidden, "FORBIDDEN_ADMIN_ONLY", "仅全局管理员可访问 NocoBase 控制台")
+			return
+		}
+		writeError(w, http.StatusBadGateway, "NOCOBASE_UPSTREAM_ONLY", "NocoBase 仅应经由受保护反向代理访问")
+		return
+	}
+
 	// Safe offline raster tile serving: allow ONLY metadata.json, fallback.png, or <z>/<x>/<y>.png (hide .mjs scripts! #32)
 	if strings.HasPrefix(r.URL.Path, "/tiles/") {
 		s.serveOfflineTile(w, r)
@@ -1685,7 +1763,7 @@ func (s *Server) handleStaticFallback(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"service":    "iot-gateway",
-		"version":    "2.0.0",
+		"version":    "2.0.1",
 		"specStatus": protocol.SpecStatusPendingBoardLock,
 		"apiPrefix":  "/api/v1",
 		"wsPath":     "/ws/realtime",

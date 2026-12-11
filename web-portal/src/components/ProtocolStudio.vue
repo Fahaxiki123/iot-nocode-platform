@@ -160,7 +160,7 @@
                 <th style="width: 152px">数值类型</th>
                 <th style="width: 84px">换算倍率</th>
                 <th style="width: 96px">计量单位</th>
-                <th>位置坐标设置</th>
+                <th>{{ activeCommand.direction === 'downlink' ? '控制控件与范围约束' : '位置坐标设置' }}</th>
                 <th style="width: 72px; text-align: right">操作</th>
               </tr>
             </thead>
@@ -208,7 +208,62 @@
                   />
                 </td>
                 <td>
-                  <div class="gps-settings-cell">
+                  <!-- Downlink Control Slot Constraints: controlWidget/controlKind, min, max, enumLabels -->
+                  <div v-if="activeCommand.direction === 'downlink'" class="ctrl-constraints-cell">
+                    <select
+                      class="select ctrl-widget-select"
+                      :value="getSlotControlWidget(slot)"
+                      :disabled="!canEditNocodeConfig"
+                      @change="setSlotControlWidget(slot, $event.target.value)"
+                    >
+                      <option value="number">数值设定</option>
+                      <option value="switch">开关量 (0/1)</option>
+                    </select>
+                    <template v-if="getSlotControlWidget(slot) === 'switch'">
+                      <input
+                        class="input ctrl-enum-input"
+                        :value="getSlotEnumLabel(slot, '0')"
+                        :disabled="!canEditNocodeConfig"
+                        placeholder="0: 停机"
+                        title="开关值 0 显示标签"
+                        @input="setSlotEnumLabel(slot, '0', $event.target.value)"
+                      />
+                      <input
+                        class="input ctrl-enum-input"
+                        :value="getSlotEnumLabel(slot, '1')"
+                        :disabled="!canEditNocodeConfig"
+                        placeholder="1: 启动"
+                        title="开关值 1 显示标签"
+                        @input="setSlotEnumLabel(slot, '1', $event.target.value)"
+                      />
+                    </template>
+                    <template v-else>
+                      <input
+                        class="input num-tabular ctrl-bound-input"
+                        type="number"
+                        step="any"
+                        :value="slot.min ?? ''"
+                        :disabled="!canEditNocodeConfig"
+                        placeholder="最小值"
+                        title="允许下发最小值 (min)"
+                        @input="setSlotBound(slot, 'min', $event.target.value)"
+                      />
+                      <span class="bound-sep">~</span>
+                      <input
+                        class="input num-tabular ctrl-bound-input"
+                        type="number"
+                        step="any"
+                        :value="slot.max ?? ''"
+                        :disabled="!canEditNocodeConfig"
+                        placeholder="最大值"
+                        title="允许下发最大值 (max)"
+                        @input="setSlotBound(slot, 'max', $event.target.value)"
+                      />
+                    </template>
+                  </div>
+
+                  <!-- Uplink / Receipt GPS Coordinate Settings -->
+                  <div v-else class="gps-settings-cell">
                     <select class="select gps-role-select" v-model="slot.gpsRole" :disabled="!canEditNocodeConfig">
                       <option value="none">普通监测数值</option>
                       <option value="lon">设备经度坐标</option>
@@ -844,17 +899,60 @@ function addCommand() {
   activeCmdIdx.value = editingTpl.value.commands.length - 1;
 }
 
+function getSlotControlWidget(slot) {
+  const raw = String(slot?.controlWidget || slot?.controlKind || '').toLowerCase();
+  if (raw === 'switch' || raw === 'number') return raw;
+  return String(slot?.fieldKey || '').toLowerCase().includes('switch') ? 'switch' : 'number';
+}
+
+function setSlotControlWidget(slot, val) {
+  slot.controlWidget = val;
+  slot.controlKind = val;
+  if (val === 'switch') {
+    slot.min = 0;
+    slot.max = 1;
+    if (!slot.enumLabels || typeof slot.enumLabels !== 'object') {
+      slot.enumLabels = { '0': '停机', '1': '启动' };
+    }
+  }
+}
+
+function getSlotEnumLabel(slot, key) {
+  return slot?.enumLabels?.[key] ?? '';
+}
+
+function setSlotEnumLabel(slot, key, text) {
+  if (!slot.enumLabels || typeof slot.enumLabels !== 'object') {
+    slot.enumLabels = { '0': '停机', '1': '启动' };
+  }
+  slot.enumLabels = { ...slot.enumLabels, [key]: text };
+}
+
+function setSlotBound(slot, field, rawVal) {
+  if (rawVal === '' || rawVal === null || rawVal === undefined) {
+    slot[field] = null;
+    return;
+  }
+  const num = Number(rawVal);
+  slot[field] = Number.isFinite(num) ? num : null;
+}
+
 function addSlot() {
   if (!canEditNocodeConfig.value || !activeCommand.value) return;
   const idx = activeCommand.value.slots.length;
+  const isDownlink = activeCommand.value.direction === 'downlink';
   activeCommand.value.slots.push({
     slotIndex: idx,
     fieldKey: `field_${idx + 1}`,
-    label: `监测数据项 ${idx + 1}`,
+    label: isDownlink ? `控制参数 ${idx + 1}` : `监测数据项 ${idx + 1}`,
     dataType: 'float32',
     scale: 1,
     offset: 0,
     unit: '',
+    controlWidget: isDownlink ? 'number' : undefined,
+    controlKind: isDownlink ? 'number' : undefined,
+    min: null,
+    max: null,
     gpsRole: 'none',
     gpsFormat: 'float_deg',
     coordSystem: 'WGS84'
@@ -876,12 +974,26 @@ async function saveTemplate() {
   savingTpl.value = true;
   try {
     for (const c of editingTpl.value.commands) {
-      const slots = (c.slots || []).map((s, idx) => ({
-        ...s,
-        slotIndex: idx,
-        key: s.fieldKey,
-        name: s.label
-      }));
+      const isDownlink = c.direction === 'downlink';
+      const slots = (c.slots || []).map((s, idx) => {
+        const widget = isDownlink ? getSlotControlWidget(s) : s.controlWidget || s.controlKind;
+        const parsedMin = s.min === '' || s.min === null || s.min === undefined ? null : Number(s.min);
+        const parsedMax = s.max === '' || s.max === null || s.max === undefined ? null : Number(s.max);
+        return {
+          ...s,
+          slotIndex: idx,
+          key: s.fieldKey,
+          name: s.label,
+          controlWidget: widget || undefined,
+          controlKind: widget || undefined,
+          min: Number.isFinite(parsedMin) ? parsedMin : null,
+          max: Number.isFinite(parsedMax) ? parsedMax : null,
+          enumLabels:
+            widget === 'switch' && s.enumLabels && typeof s.enumLabels === 'object'
+              ? { ...s.enumLabels }
+              : undefined
+        };
+      });
       c.slots = slots;
       c.fields = slots;
       c.expectedSlots = slots.length;
@@ -1193,11 +1305,29 @@ onMounted(() => {
   width: 80px;
 }
 
-.gps-settings-cell {
+.gps-settings-cell,
+.ctrl-constraints-cell {
   display: flex;
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+.ctrl-widget-select {
+  width: 112px;
+}
+
+.ctrl-bound-input {
+  width: 72px;
+}
+
+.ctrl-enum-input {
+  width: 76px;
+}
+
+.bound-sep {
+  color: var(--text-muted);
+  font-size: 12px;
 }
 
 .gps-role-select {

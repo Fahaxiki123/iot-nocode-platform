@@ -92,6 +92,8 @@ type subscriber struct {
 	id               uint64
 	account          string
 	allowedSiteGroup string
+	sessionToken     string
+	closeFn          func()
 	ch               chan RealtimeEvent
 }
 
@@ -456,6 +458,12 @@ func (h *Hub) BuildScopedSnapshot(account string, allowedGroup string) ([]Termin
 
 // Subscribe registers an authenticated WebSocket listener scoped strictly to (account, allowedSiteGroup).
 func (h *Hub) Subscribe(account string, allowedSiteGroup string) (uint64, <-chan RealtimeEvent, func()) {
+	return h.SubscribeWithSession(account, allowedSiteGroup, "", nil)
+}
+
+// SubscribeWithSession binds a WebSocket listener to its server sessionToken and close callback
+// so logout, user deactivation, or site-group scope changes terminate the socket immediately (<50ms).
+func (h *Hub) SubscribeWithSession(account string, allowedSiteGroup string, sessionToken string, closeFn func()) (uint64, <-chan RealtimeEvent, func()) {
 	ch := make(chan RealtimeEvent, 32)
 	h.subMu.Lock()
 	h.nextSubID++
@@ -464,6 +472,8 @@ func (h *Hub) Subscribe(account string, allowedSiteGroup string) (uint64, <-chan
 		id:               id,
 		account:          strings.ToLower(strings.TrimSpace(account)),
 		allowedSiteGroup: allowedSiteGroup,
+		sessionToken:     strings.TrimSpace(sessionToken),
+		closeFn:          closeFn,
 		ch:               ch,
 	}
 	h.subMu.Unlock()
@@ -494,6 +504,54 @@ func (h *Hub) Subscribe(account string, allowedSiteGroup string) (uint64, <-chan
 		h.subMu.Unlock()
 	}
 	return id, ch, unsub
+}
+
+// DisconnectBySession immediately terminates all active WebSocket listeners bound to sessionToken.
+func (h *Hub) DisconnectBySession(sessionToken string) int {
+	tok := strings.TrimSpace(sessionToken)
+	if tok == "" {
+		return 0
+	}
+	var toClose []func()
+	h.subMu.Lock()
+	for id, sub := range h.subscribers {
+		if sub.sessionToken == tok {
+			delete(h.subscribers, id)
+			close(sub.ch)
+			if sub.closeFn != nil {
+				toClose = append(toClose, sub.closeFn)
+			}
+		}
+	}
+	h.subMu.Unlock()
+	for _, fn := range toClose {
+		fn()
+	}
+	return len(toClose)
+}
+
+// DisconnectByAccount immediately terminates all active WebSocket listeners belonging to account.
+func (h *Hub) DisconnectByAccount(account string) int {
+	acct := strings.ToLower(strings.TrimSpace(account))
+	if acct == "" {
+		return 0
+	}
+	var toClose []func()
+	h.subMu.Lock()
+	for id, sub := range h.subscribers {
+		if sub.account == acct {
+			delete(h.subscribers, id)
+			close(sub.ch)
+			if sub.closeFn != nil {
+				toClose = append(toClose, sub.closeFn)
+			}
+		}
+	}
+	h.subMu.Unlock()
+	for _, fn := range toClose {
+		fn()
+	}
+	return len(toClose)
 }
 
 // SubscriberCount returns the number of currently connected WebSocket clients.

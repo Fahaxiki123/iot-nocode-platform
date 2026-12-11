@@ -239,8 +239,40 @@ export function createDefaultProtocolTemplates() {
           capabilities: ['pump_switch', 'set_pressure'],
           pairedAckCmd: '8101',
           slots: [
-            { slotIndex: 0, fieldKey: 'pump_switch', label: '水泵启停控制', dataType: 'uint32', scale: 1, offset: 0, unit: '', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-            { slotIndex: 1, fieldKey: 'target_pressure', label: '目标压力设定', dataType: 'float32', scale: 1, offset: 0, unit: 'MPa', tolerance: 0.02, gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' }
+            {
+              slotIndex: 0,
+              fieldKey: 'pump_switch',
+              label: '水泵启停控制',
+              dataType: 'uint32',
+              scale: 1,
+              offset: 0,
+              unit: '',
+              controlWidget: 'switch',
+              controlKind: 'switch',
+              min: 0,
+              max: 1,
+              enumLabels: { '0': '停机', '1': '启动' },
+              gpsRole: 'none',
+              gpsFormat: 'float_deg',
+              coordSystem: 'WGS84'
+            },
+            {
+              slotIndex: 1,
+              fieldKey: 'target_pressure',
+              label: '目标压力设定',
+              dataType: 'float32',
+              scale: 1,
+              offset: 0,
+              unit: 'MPa',
+              tolerance: 0.02,
+              controlWidget: 'number',
+              controlKind: 'number',
+              min: 0.05,
+              max: 2.5,
+              gpsRole: 'none',
+              gpsFormat: 'float_deg',
+              coordSystem: 'WGS84'
+            }
           ]
         },
         {
@@ -295,7 +327,23 @@ export function createDefaultProtocolTemplates() {
           expectedSlots: 1,
           capabilities: ['pump_switch'],
           slots: [
-            { slotIndex: 0, fieldKey: 'pump_switch', label: '水泵启停开关', dataType: 'uint32', scale: 1, offset: 0, unit: '', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' }
+            {
+              slotIndex: 0,
+              fieldKey: 'pump_switch',
+              label: '水泵启停开关',
+              dataType: 'uint32',
+              scale: 1,
+              offset: 0,
+              unit: '',
+              controlWidget: 'switch',
+              controlKind: 'switch',
+              min: 0,
+              max: 1,
+              enumLabels: { '0': '停机', '1': '启动' },
+              gpsRole: 'none',
+              gpsFormat: 'float_deg',
+              coordSystem: 'WGS84'
+            }
           ]
         }
       ]

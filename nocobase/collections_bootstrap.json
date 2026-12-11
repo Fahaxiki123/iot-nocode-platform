@@ -1,11 +1,13 @@
 {
   "$schema": "https://docs.nocobase.com/schemas/collections-bootstrap-v1.6.json",
   "meta": {
-    "platform": "分散终端远程监控与无代码配置平台 V2.0",
+    "platform": "分散终端远程监控与无代码配置平台 V2.0.1",
     "nocobaseVersion": "1.6.15",
     "edition": "Community Edition (AGPL-3.0)",
     "license": "AGPL-3.0",
-    "licenseNotice": "NocoBase 1.6.15 社区版采用 AGPL-3.0 开源许可协议；IoT 平台网关与前端通过独立 REST/数据库表契约解耦，平台独立认证使用 public.iot_users 与 public.iot_site_permissions，绝不触碰或覆盖 NocoBase 自有 public.users 系统表。",
+    "accessPolicy": "admin_only_until_container_rbac_verified",
+    "revokedTables": ["iot_users", "iot_site_permissions", "command_logs", "frame_anomaly_logs"],
+    "licenseNotice": "NocoBase 1.6.15 社区版采用 AGPL-3.0 开源许可协议；/nocobase/ 入口由反向代理 auth_request (/api/v1/auth/verify-admin) 强制限定仅限全局管理员访问，且 nocobase_user 已被显式收回 iot_users / iot_site_permissions / command_logs / frame_anomaly_logs 权限，绝不触碰平台认证口令或底层审计表。",
     "dataSourceKey": "main",
     "dbRole": "nocobase_user",
     "database": "iot_platform",

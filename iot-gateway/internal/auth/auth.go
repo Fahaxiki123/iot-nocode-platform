@@ -22,11 +22,21 @@ const (
 )
 
 var (
-	ErrUnauthenticated    = errors.New("unauthenticated: valid server session required")
-	ErrInvalidCredentials = errors.New("invalid account or password")
-	ErrAccountDisabled    = errors.New("account is disabled")
-	ErrForbidden          = errors.New("forbidden: insufficient permissions")
+	ErrUnauthenticated             = errors.New("unauthenticated: valid server session required")
+	ErrInvalidCredentials          = errors.New("invalid account or password")
+	ErrAccountDisabled             = errors.New("account is disabled")
+	ErrForbidden                   = errors.New("forbidden: insufficient permissions")
+	ErrAuthBackendUnavailable      = errors.New("auth store unavailable: waiting for PostgreSQL user directory sync")
+	ErrDemoPasswordForbiddenInProd = errors.New("demo password rotation required in production mode")
 )
+
+// ManagerOptions controls fail-closed cold-start and production password guards.
+type ManagerOptions struct {
+	SessionTTL           time.Duration
+	EmptyUntilDBSynced   bool
+	ProductionMode       bool
+	AllowDemoCredentials bool
+}
 
 // User represents an operator account in public.iot_users joined with public.iot_site_permissions.
 type User struct {
@@ -176,55 +186,118 @@ func HashPasswordWithFixedSalt(plain string, saltHex string) (string, error) {
 
 // Manager manages operator accounts and cryptographically random server-side sessions.
 type Manager struct {
-	mu         sync.RWMutex
-	users      map[string]User // lower(account) -> User
-	order      []string
-	nextUserID int64
-	sessions   map[string]Session // token -> Session
-	sessionTTL time.Duration
+	mu                   sync.RWMutex
+	users                map[string]User // lower(account) -> User
+	order                []string
+	nextUserID           int64
+	sessions             map[string]Session // token -> Session
+	sessionTTL           time.Duration
+	emptyUntilDBSynced   bool
+	dbSynced             bool
+	productionMode       bool
+	allowDemoCredentials bool
+	onAccountRevoked     func(account string)
+	onSessionRevoked     func(token string)
 }
 
-// NewManager creates an auth & session manager seeded with the 3 V2.0 bootstrap users.
+// NewManager creates an auth & session manager seeded with the 3 V2.0 bootstrap users (standalone/unit-test mode).
 func NewManager(ttl time.Duration) *Manager {
+	return NewManagerWithOptions(ManagerOptions{
+		SessionTTL:           ttl,
+		EmptyUntilDBSynced:   false,
+		ProductionMode:       false,
+		AllowDemoCredentials: true,
+	})
+}
+
+// NewManagerWithOptions creates a Manager with explicit fail-closed and production credential settings.
+func NewManagerWithOptions(opts ManagerOptions) *Manager {
+	ttl := opts.SessionTTL
 	if ttl <= 0 {
 		ttl = DefaultSessionTTL
 	}
 	m := &Manager{
-		users:      make(map[string]User),
-		sessions:   make(map[string]Session),
-		sessionTTL: ttl,
+		users:                make(map[string]User),
+		sessions:             make(map[string]Session),
+		sessionTTL:           ttl,
+		emptyUntilDBSynced:   opts.EmptyUntilDBSynced,
+		dbSynced:             !opts.EmptyUntilDBSynced,
+		productionMode:       opts.ProductionMode,
+		allowDemoCredentials: opts.AllowDemoCredentials,
 	}
-	for _, u := range DefaultSeedUsers() {
-		m.upsertUserLocked(u)
+	if !opts.EmptyUntilDBSynced {
+		for _, u := range DefaultSeedUsers() {
+			m.upsertUserLocked(u)
+		}
 	}
 	return m
 }
 
+// SetRevocationHooks registers callbacks fired immediately when a session or account is revoked (e.g. closing active WS sockets).
+func (m *Manager) SetRevocationHooks(onSession func(token string), onAccount func(account string)) {
+	m.mu.Lock()
+	m.onSessionRevoked = onSession
+	m.onAccountRevoked = onAccount
+	m.mu.Unlock()
+}
+
+// IsDBSynced reports whether authoritative user credentials have been loaded (or standalone bootstrap is active).
+func (m *Manager) IsDBSynced() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.dbSynced
+}
+
+func isDefaultDemoPassword(plain string) bool {
+	switch plain {
+	case "Admin@2026!", "SiteA@2026!", "SiteB@2026!":
+		return true
+	default:
+		return false
+	}
+}
+
 // ReplaceUsersFromDB replaces the in-memory user directory with authoritative rows from public.iot_users + iot_site_permissions,
-// updating active sessions' permissions and revoking sessions of disabled/deleted users immediately.
+// revoking sessions of disabled, deleted, or privilege/scope-changed users immediately.
 func (m *Manager) ReplaceUsersFromDB(users []User) {
 	if len(users) == 0 {
 		return
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
+	prevUsers := m.users
 	m.users = make(map[string]User, len(users))
 	m.order = make([]string, 0, len(users))
 	m.nextUserID = 0
 	for _, u := range users {
 		m.upsertUserLocked(u)
 	}
+	m.dbSynced = true
 
-	// Sync live sessions with latest DB user state
+	revokedAccounts := make(map[string]struct{})
 	for tok, sess := range m.sessions {
-		u, exists := m.users[strings.ToLower(sess.User.Account)]
-		if !exists || !u.IsActive {
+		acctKey := strings.ToLower(sess.User.Account)
+		u, exists := m.users[acctKey]
+		prev, hadPrev := prevUsers[acctKey]
+		scopeOrCredChanged := hadPrev && (prev.AllowedSiteGroup != u.AllowedSiteGroup ||
+			prev.Role != u.Role ||
+			prev.PasswordHash != u.PasswordHash ||
+			prev.CanControl != u.CanControl ||
+			prev.CanEditNocode != u.CanEditNocode)
+		if !exists || !u.IsActive || scopeOrCredChanged {
 			delete(m.sessions, tok)
+			revokedAccounts[acctKey] = struct{}{}
 			continue
 		}
 		sess.User = sanitizeUser(u)
 		m.sessions[tok] = sess
+	}
+	hook := m.onAccountRevoked
+	m.mu.Unlock()
+
+	if hook != nil {
+		for acct := range revokedAccounts {
+			hook(acct)
+		}
 	}
 }
 
@@ -235,14 +308,24 @@ func (m *Manager) Login(account string, password string) (Session, error) {
 		return Session{}, ErrInvalidCredentials
 	}
 	m.mu.RLock()
+	synced := m.dbSynced
+	failClosed := m.emptyUntilDBSynced
+	prodMode := m.productionMode
+	allowDemo := m.allowDemoCredentials
 	user, exists := m.users[key]
 	m.mu.RUnlock()
 
+	if failClosed && !synced {
+		return Session{}, ErrAuthBackendUnavailable
+	}
 	if !exists || !VerifyPassword(password, user.PasswordHash) {
 		return Session{}, ErrInvalidCredentials
 	}
 	if !user.IsActive {
 		return Session{}, ErrAccountDisabled
+	}
+	if prodMode && !allowDemo && isDefaultDemoPassword(password) {
+		return Session{}, ErrDemoPasswordForbiddenInProd
 	}
 
 	rawTok := make([]byte, 32)
@@ -265,7 +348,7 @@ func (m *Manager) Login(account string, password string) (Session, error) {
 	return sess, nil
 }
 
-// Logout revokes a session token.
+// Logout revokes a session token and notifies any revocation hook (e.g. closing active WebSocket connections).
 func (m *Manager) Logout(token string) {
 	tok := strings.TrimSpace(token)
 	if tok == "" {
@@ -273,7 +356,33 @@ func (m *Manager) Logout(token string) {
 	}
 	m.mu.Lock()
 	delete(m.sessions, tok)
+	hook := m.onSessionRevoked
 	m.mu.Unlock()
+	if hook != nil {
+		hook(tok)
+	}
+}
+
+// RevokeAccountSessions immediately invalidates every active session belonging to account.
+func (m *Manager) RevokeAccountSessions(account string) []string {
+	key := strings.ToLower(strings.TrimSpace(account))
+	if key == "" {
+		return nil
+	}
+	m.mu.Lock()
+	var revoked []string
+	for tok, sess := range m.sessions {
+		if strings.EqualFold(sess.User.Account, key) {
+			delete(m.sessions, tok)
+			revoked = append(revoked, tok)
+		}
+	}
+	hook := m.onAccountRevoked
+	m.mu.Unlock()
+	if hook != nil {
+		hook(key)
+	}
+	return revoked
 }
 
 // AuthenticateRequest extracts the session token from Cookie `iot_session`, `Authorization: Bearer <token>`,
@@ -336,21 +445,34 @@ func (m *Manager) ListUsers() []User {
 	return out
 }
 
-// UpsertUser creates or updates a user in memory and syncs/revokes live sessions accordingly.
+// UpsertUser creates or updates a user in memory and immediately revokes live sessions when disabled or scope/credentials change.
 func (m *Manager) UpsertUser(u User) User {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	key := strings.ToLower(strings.TrimSpace(u.Account))
+	prev, existed := m.users[key]
 	saved := m.upsertUserLocked(u)
+
+	mustRevoke := !saved.IsActive || (existed && (prev.AllowedSiteGroup != saved.AllowedSiteGroup ||
+		prev.Role != saved.Role ||
+		prev.PasswordHash != saved.PasswordHash ||
+		prev.CanControl != saved.CanControl ||
+		prev.CanEditNocode != saved.CanEditNocode))
 
 	for tok, sess := range m.sessions {
 		if strings.EqualFold(sess.User.Account, saved.Account) {
-			if !saved.IsActive {
+			if mustRevoke {
 				delete(m.sessions, tok)
 			} else {
 				sess.User = sanitizeUser(saved)
 				m.sessions[tok] = sess
 			}
 		}
+	}
+	hook := m.onAccountRevoked
+	m.mu.Unlock()
+
+	if mustRevoke && hook != nil {
+		hook(saved.Account)
 	}
 	return sanitizeUser(saved)
 }

@@ -191,7 +191,10 @@
           :key="node.id"
           class="scada-node"
           :class="{ 'node-editing': editMode, 'node-dragging': draggingIdx === idx }"
-          :style="{ left: `${node.x}%`, top: `${node.y}%` }"
+          :style="{
+            left: `${node.x}%`,
+            top: `${node.type === 'scada_control' && !editMode ? Math.min(node.y, 58) : node.y}%`
+          }"
           @pointerdown="onNodePointerDown($event, idx)"
         >
           <!-- Edit Mode Header: Explicit Device Binding Selector + Delete (#1) -->
@@ -318,51 +321,15 @@
               </span>
             </div>
 
-            <div class="scada-ctrl-btns">
-              <button
-                type="button"
-                class="btn btn-xs btn-success"
-                :disabled="nodeControlLock(node).locked || editMode || busyCmd"
-                @click="issueScadaCmd(node, 1, false)"
-              >
-                启动水泵
-              </button>
-              <button
-                type="button"
-                class="btn btn-xs btn-danger"
-                :disabled="nodeControlLock(node).locked || editMode || busyCmd"
-                @click="issueScadaCmd(node, 0, false)"
-              >
-                停止水泵
-              </button>
+            <DynamicCommandPanel
+              :terminal="nodeTerm(node)"
+              :lock-state="nodeControlLock(node)"
+              :preferred-cmd-hex="node.cmdHex || ''"
+              :compact="true"
+              :disabled-edit="editMode"
+            />
 
-              <!-- Setpoint controls shown ONLY when bound device protocol supports set_pressure (#7) -->
-              <template v-if="nodeSupportsSetPressure(node)">
-                <input
-                  type="number"
-                  step="0.02"
-                  min="0.1"
-                  max="1.2"
-                  class="input num-tabular scada-sp-input"
-                  v-model.number="scadaSetpoint"
-                  :disabled="nodeControlLock(node).locked || editMode"
-                  aria-label="目标压力设定"
-                />
-                <button
-                  type="button"
-                  class="btn btn-xs btn-primary"
-                  :disabled="nodeControlLock(node).locked || editMode || busyCmd"
-                  @click="issueScadaCmd(node, 1, true)"
-                >
-                  设压(MPa)
-                </button>
-              </template>
-              <span v-else-if="nodeTerm(node)" class="legacy-no-sp-tag">
-                老协议仅支持启停
-              </span>
-            </div>
-
-            <div v-if="nodeControlLock(node).locked" class="scada-lock-hint">
+            <div v-if="nodeControlLock(node).locked && nodeTerm(node)" class="scada-lock-hint">
               {{ nodeControlLock(node).reason }}
             </div>
           </div>
@@ -374,15 +341,15 @@
 
 <script setup>
 import { ref, computed, watch } from 'vue';
+import DynamicCommandPanel from './DynamicCommandPanel.vue';
 import {
   store,
   RECEIPT_META,
   normalizeAddr,
   visibleTerminals,
-  getTerminalCapabilities,
+  resolveTerminalMetric,
   getControlLockState,
   formatReceiptBadgeText,
-  dispatchTerminalCommand,
   apiRequest,
   pushToast,
   formatMetricNumber,
@@ -398,8 +365,6 @@ const customBgDataUrl = ref(store.layouts.canvas?.backgroundDataUrl || '');
 
 const draggingIdx = ref(-1);
 const dragOffset = ref({ dx: 0, dy: 0 });
-const scadaSetpoint = ref(0.48);
-const busyCmd = ref(false);
 
 const MAX_BG_BYTES = 5 * 1024 * 1024;
 const ALLOWED_RASTER_MIMES = ['image/png', 'image/jpeg', 'image/webp'];
@@ -485,12 +450,6 @@ function nodeControlLock(node) {
   return { locked: res.locked, reason: res.reason };
 }
 
-function nodeSupportsSetPressure(node) {
-  const t = nodeTerm(node);
-  if (!t) return false;
-  return getTerminalCapabilities(t).supportsSetPressure;
-}
-
 const anyBoundPumpRunning = computed(() => {
   return scadaNodes.value.some((n) => {
     const t = nodeTerm(n);
@@ -543,7 +502,7 @@ function nodeReceiptBadgeClass(node) {
 function getNodeMetric(node) {
   const t = nodeTerm(node);
   if (!t) return '—';
-  const val = t.latestMetrics?.[node.metricKey || 'pressure'];
+  const val = resolveTerminalMetric(t, node.metricKey || 'pressure');
   return formatMetricNumber(val, '—');
 }
 
@@ -557,7 +516,7 @@ function buildSparklinePoints(node) {
   if (!t) return '4,22 146,22';
   const metricKey = node.metricKey || 'pressure';
   const hist = store.historyByDevice[t.deviceAddr] || [];
-  const curVal = Number(t.latestMetrics?.[metricKey] ?? 0);
+  const curVal = Number(resolveTerminalMetric(t, metricKey) ?? 0);
   const vals = hist.length >= 2
     ? hist.slice(-20).map((h) => Number(h[metricKey] ?? curVal))
     : [curVal, curVal];
@@ -697,31 +656,6 @@ async function saveScadaLayout() {
     savingCanvas.value = false;
   }
 }
-
-async function issueScadaCmd(node, pumpSwitch, isSetpoint = false) {
-  const bind = resolveNodeBinding(node);
-  if (!bind.terminal || bind.locked) {
-    pushToast(`已拦截：${bind.reason}`, 'error');
-    return;
-  }
-  busyCmd.value = true;
-  try {
-    await dispatchTerminalCommand({
-      terminal: bind.terminal,
-      actionLabel: isSetpoint
-        ? `设定目标压力 ${scadaSetpoint.value} MPa`
-        : pumpSwitch
-          ? '启动水泵'
-          : '停止水泵',
-      cmdHex: node?.cmdHex,
-      pumpSwitch,
-      targetPressure: scadaSetpoint.value,
-      isSetpoint
-    });
-  } finally {
-    busyCmd.value = false;
-  }
-}
 </script>
 
 <style scoped>
@@ -778,8 +712,9 @@ async function issueScadaCmd(node, pumpSwitch, isSetpoint = false) {
   position: relative;
   width: 100%;
   min-width: 840px;
-  aspect-ratio: 1200 / 600;
-  max-height: 70vh;
+  aspect-ratio: 1200 / 680;
+  min-height: 680px;
+  max-height: none;
   background: linear-gradient(180deg, #f8fafc 0%, #f1f5f9 100%);
   border: 1px solid var(--border-light);
   border-radius: 10px;
@@ -1052,8 +987,8 @@ async function issueScadaCmd(node, pumpSwitch, isSetpoint = false) {
 /* 5. Control Card */
 .scada-ctrl-card {
   min-width: 240px;
-  max-width: 310px;
-  padding: 10px 12px;
+  max-width: 315px;
+  padding: 9px 11px;
   background: rgba(255, 255, 255, 0.98);
   border: 1px solid var(--border-light);
   border-radius: 10px;
@@ -1069,9 +1004,9 @@ async function issueScadaCmd(node, pumpSwitch, isSetpoint = false) {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   font-size: 12.5px;
-  margin-bottom: 8px;
+  margin-bottom: 6px;
   flex-wrap: wrap;
 }
 

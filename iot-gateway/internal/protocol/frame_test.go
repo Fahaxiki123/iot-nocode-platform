@@ -3,6 +3,7 @@ package protocol
 import (
 	"encoding/binary"
 	"math"
+	"sync"
 	"testing"
 	"time"
 )
@@ -368,5 +369,137 @@ func TestDualProtocol10NAndChecksumsAndGPS(t *testing.T) {
 				t.Fatalf("[%s/%s] PreviewHex should be valid: %+v", algo, endian, prev)
 			}
 		}
+	}
+}
+
+// TestConcurrentDecodeAndRegistryHotReloadNoDataRace proves v2.0.1 Deliverable #1:
+// Registry returns deep-cloned immutable templates and NormalizeTemplate/DecodeExactFrame/EncodeFrame
+// never mutate shared slice backing arrays concurrently under `go test -race`.
+func TestConcurrentDecodeAndRegistryHotReloadNoDataRace(t *testing.T) {
+	reg := NewDefaultRegistry()
+	tpl14, ok := reg.GetStrict(DefaultTemplate14ID)
+	if !ok {
+		t.Fatal("missing default 14+4N template")
+	}
+	raw14, err := EncodeFrame(tpl14, 0x0101, CmdTelemetryReport14, 42, []float64{24.5, 0.52, 320.0, 380.0, 1, 0, 120.11, 30.89})
+	if err != nil {
+		t.Fatalf("encode 14+4N: %v", err)
+	}
+	tpl10, _ := reg.GetStrict(DefaultTemplate10ID)
+	raw10, err := EncodeFrame(tpl10, 0x0203, CmdLegacyReport4, 0, []float64{21.2, 0.31, 379.5, 1})
+	if err != nil {
+		t.Fatalf("encode 10+4N: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for w := 0; w < 24; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 60; i++ {
+				if cur14, ok := reg.GetStrict(DefaultTemplate14ID); ok {
+					if _, _, dErr := DecodeExactFrame(cur14, raw14); dErr != nil {
+						t.Errorf("worker %d decode14 failed: %v", id, dErr)
+						return
+					}
+					if _, eErr := EncodeFrame(cur14, 0x0101, CmdControlDownlink14, uint16(i+1), []float64{1, 0.55}); eErr != nil {
+						t.Errorf("worker %d encode14 failed: %v", id, eErr)
+						return
+					}
+				}
+				if cur10, ok := reg.GetStrict(DefaultTemplate10ID); ok {
+					if _, _, dErr := DecodeExactFrame(cur10, raw10); dErr != nil {
+						t.Errorf("worker %d decode10 failed: %v", id, dErr)
+						return
+					}
+				}
+			}
+		}(w)
+	}
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				list := reg.List()
+				reg.ReplaceAll(list)
+				if cur, ok := reg.GetStrict(DefaultTemplate14ID); ok {
+					cur.Name = "hot-reloaded-template"
+					reg.Upsert(cur)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// TestCoexistingLegacy0x002EAndNew46ByteFrames proves v2.0.1 Deliverable #3:
+// When a bound 10+4N device uses address 0x002E (LE bytes [0x2E, 0x00] == 46), BOTH TCP (concatenated
+// and 1-byte fragmented) and UDP unambiguously decode BOTH the 10+4N 0x002E 26B frame AND a 14+4N 46B
+// 8-slot telemetry frame without misframing or dropping either frame.
+func TestCoexistingLegacy0x002EAndNew46ByteFrames(t *testing.T) {
+	reg := NewDefaultRegistry()
+	tpl10, _ := reg.GetStrict(DefaultTemplate10ID)
+	tpl14, _ := reg.GetStrict(DefaultTemplate14ID)
+
+	frame10, err := EncodeFrame(tpl10, 0x002E, CmdLegacyReport4, 0, []float64{22.0, 0.35, 380.0, 1})
+	if err != nil {
+		t.Fatalf("encode 10+4N 0x002E: %v", err)
+	}
+	if len(frame10) != 26 || frame10[2] != 0x2E || frame10[3] != 0x00 {
+		t.Fatalf("expected 10+4N 0x002E bytes[2:4]=2E 00 len=26, got len=%d hdr=%X", len(frame10), frame10[:6])
+	}
+
+	frame14, err := EncodeFrame(tpl14, 0x0101, CmdTelemetryReport14, 77, []float64{25.5, 0.61, 410.0, 381.0, 1, 0, 120.11, 30.89})
+	if err != nil {
+		t.Fatalf("encode 14+4N 46B: %v", err)
+	}
+	if len(frame14) != 46 || frame14[2] != 0x2E || frame14[3] != 0x00 {
+		t.Fatalf("expected 14+4N 46B bytes[2:4]=2E 00 len=46, got len=%d hdr=%X", len(frame14), frame14[:6])
+	}
+
+	lookup := func(deviceAddr string) DeviceBinding {
+		switch NormalizeDeviceAddr(deviceAddr) {
+		case "0x002E":
+			return DeviceBinding{Bound: true, ProtocolVersion: Version10Plus4N, TemplateID: DefaultTemplate10ID}
+		case "0x0101":
+			return DeviceBinding{Bound: true, ProtocolVersion: Version14Plus4N, TemplateID: DefaultTemplate14ID}
+		default:
+			return DeviceBinding{}
+		}
+	}
+
+	parser := NewStreamDecoder(reg, "127.0.0.1:41000", "tcp", lookup)
+	combined := append(append(append([]byte{}, frame14...), frame10...), frame14...)
+
+	var decoded []*DecodedFrame
+	var anomalies []FrameAnomalyLog
+	for i := 0; i < len(combined); i++ {
+		fList, aList := parser.Push(combined[i : i+1])
+		decoded = append(decoded, fList...)
+		anomalies = append(anomalies, aList...)
+	}
+	if len(anomalies) != 0 {
+		t.Fatalf("expected 0 anomalies on 0x002E + 46B TCP stream, got %+v", anomalies)
+	}
+	if len(decoded) != 3 {
+		t.Fatalf("expected 3 decoded TCP frames, got %d", len(decoded))
+	}
+	if decoded[0].VersionType != Version14Plus4N || decoded[0].DeviceAddr != "0x0101" ||
+		decoded[1].VersionType != Version10Plus4N || decoded[1].DeviceAddr != "0x002E" ||
+		decoded[2].VersionType != Version14Plus4N || decoded[2].DeviceAddr != "0x0101" {
+		t.Fatalf("unexpected TCP coexistence sequence: %s/%s, %s/%s, %s/%s",
+			decoded[0].VersionType, decoded[0].DeviceAddr,
+			decoded[1].VersionType, decoded[1].DeviceAddr,
+			decoded[2].VersionType, decoded[2].DeviceAddr)
+	}
+
+	dfs10, anoms10 := DecodeDatagram(reg, "127.0.0.1:42000", frame10, lookup)
+	if len(anoms10) != 0 || len(dfs10) != 1 || dfs10[0].VersionType != Version10Plus4N || dfs10[0].DeviceAddr != "0x002E" {
+		t.Fatalf("UDP 10+4N 0x002E failed: dfs=%+v anoms=%+v", dfs10, anoms10)
+	}
+	dfs14, anoms14 := DecodeDatagram(reg, "127.0.0.1:42001", frame14, lookup)
+	if len(anoms14) != 0 || len(dfs14) != 1 || dfs14[0].VersionType != Version14Plus4N || dfs14[0].DeviceAddr != "0x0101" {
+		t.Fatalf("UDP 14+4N 46B failed: dfs=%+v anoms=%+v", dfs14, anoms14)
 	}
 }

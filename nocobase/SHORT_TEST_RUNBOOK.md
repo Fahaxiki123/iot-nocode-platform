@@ -1,6 +1,6 @@
-# 阶段一两项前置短测与 V2.0 安全架构验证手册 (`SHORT_TEST_RUNBOOK.md`)
+# 阶段一两项前置短测与 V2.0.1 安全架构验证手册 (`SHORT_TEST_RUNBOOK.md`)
 
-> **适用版本**：《分散终端远程监控与无代码配置平台 V2.0》（覆盖 V1.2 阶段一两项前置短测 + 复审 20 项安全/协议/行级隔离闭环加固）  
+> **适用版本**：《分散终端远程监控与无代码配置平台 V2.0.1》（覆盖 V1.2 阶段一两项前置短测 + 全量安全/协议/行级隔离/原位升级加固）  
 > **核心目标**：用最短路径实测验证 **① 统一 PostgreSQL 16 主库无代码增改字段与网关实时入库零丢包联动**，以及 **② 真实 PBKDF2 登录会话 + 非超管 `iot_app` 数据库 `ENABLE + FORCE ROW LEVEL SECURITY` 双账号（`operator_site_a` / `operator_site_b`）按站点分组强制隔离**。
 
 ---
@@ -21,11 +21,14 @@ flowchart LR
 1. **零商业插件 & 开源许可边界清晰 (`#16`)**：
    - `nocobase/nocobase:1.6.15` 社区版采用 **AGPL-3.0** 协议（内部自建运维无需商业授权；若修改 NocoBase 本身源码对外提供 SaaS 服务须遵循 AGPL-3.0 开源义务）。
    - 平台网关认证表独立命名为 `public.iot_users` 与 `public.iot_site_permissions`，**绝不创建 `public.users`**，与 NocoBase 自身管理的 `public.users` 系统表共库零冲突。
-2. **四角色最小权限与 `FORCE ROW LEVEL SECURITY` (`#3`)**：
+2. **四角色最小权限、环境变量口令统一驱动与 `FORCE ROW LEVEL SECURITY` (`#3`)**：
+   - `db/init/00_roles.sh` 与参数化 `db/init/00_roles.sql` 直接从 `.env` (`IOT_MIGRATOR_DB_PASSWORD` / `IOT_INGESTOR_DB_PASSWORD` / `IOT_APP_DB_PASSWORD` / `NOCOBASE_DB_PASSWORD`) 注入角色口令，生产模式 (`APP_ENV=production`) 拒绝弱默认值；
    - `iot_migrator` (`NOSUPERUSER NOBYPASSRLS`)：拥有全部业务表、序列及受控 `SECURITY DEFINER` 桥接函数；
    - `iot_app` (`NOSUPERUSER NOBYPASSRLS`)：处理全部 HTTP/WS 请求，未显式执行事务级 `set_config('app.current_account', acct, true)` 时默认返回空串 `''`（**Deny-All 零行可见**，绝不回退为 `'admin'`）；
    - `iot_ingestor` (`NOSUPERUSER NOBYPASSRLS`)：负责后台 TCP/UDP 批量入库、WAL 幂等重放与 `LISTEN` 热通知；
-   - `nocobase_user` (`NOSUPERUSER NOBYPASSRLS`)：供 NocoBase 容器连接同一主库。
+   - `nocobase_user` (`NOSUPERUSER NOBYPASSRLS`)：已被显式 `REVOKE ALL` 禁止访问 `iot_users`、`iot_site_permissions`、`command_logs`、`frame_anomaly_logs`，且 `/nocobase/` 入口受 Nginx `auth_request` (`GET /api/v1/auth/verify-admin`) 保护，**在完成容器级多角色 RBAC 联调前仅限管理员访问**。
+3. **存量 `v1.2 -> v2.0.1` 原位无损升级**：
+   - 已有 `v1.2` PostgreSQL 数据卷可直接执行 `db/migrations/apply_upgrade.ps1`（Windows）或 `db/migrations/apply_upgrade.sh`（Linux/Docker），自动迁移 `users -> iot_users`、解除 `alarm_code NOT NULL`、补齐 `record_uid` 与 `FORCE RLS`，零数据丢失。
 
 ---
 

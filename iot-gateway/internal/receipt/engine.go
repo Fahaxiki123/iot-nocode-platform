@@ -3,6 +3,7 @@ package receipt
 import (
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -11,9 +12,13 @@ import (
 )
 
 const (
-	ErrCodeOfflineBlindControl  = "TERMINAL_OFFLINE_BLIND_CONTROL_FORBIDDEN"
+	ErrCodeOfflineBlindControl   = "TERMINAL_OFFLINE_BLIND_CONTROL_FORBIDDEN"
 	ErrCodeCapabilityUnsupported = "CAPABILITY_UNSUPPORTED"
 	ErrCodeInvalidCommandParams  = "INVALID_COMMAND_PARAMS"
+	ErrCodeNoControlCommands     = "NO_CONTROL_COMMANDS_DECLARED"
+	ErrCodeCommandNotDeclared    = "COMMAND_NOT_DECLARED"
+	ErrCodeMissingRequiredSlots  = "MISSING_REQUIRED_SLOTS"
+	ErrCodeParamOutOfRange       = "PARAM_OUT_OF_RANGE"
 	ErrCodeTransportSendFailed   = "TRANSPORT_SEND_FAILED"
 
 	StatusRejectedOffline     = "rejected_offline"
@@ -42,6 +47,23 @@ const (
 	MinRetryIntervalMs       = 200
 	MaxRetryIntervalMs       = 30000
 )
+
+// IsTerminalStatus reports whether a command receipt status is terminal and must never regress to pending.
+func IsTerminalStatus(status string) bool {
+	switch status {
+	case StatusRejectedOffline,
+		StatusAppliedConfirmed,
+		StatusVerifiedReadback,
+		StatusUnknownOrTimeout,
+		StatusExecFailed,
+		StatusInvalidReceipt,
+		StatusReadbackMismatch,
+		StatusSessionDisconnected:
+		return true
+	default:
+		return false
+	}
+}
 
 // OfflineControlError is returned (HTTP 409) when attempting to control an offline or session-less terminal.
 type OfflineControlError struct {
@@ -104,6 +126,7 @@ type CommandLog struct {
 	RawHex            string         `json:"rawHex"`
 	ReceiptStatus     string         `json:"receiptStatus"`
 	ReceiptLabel      string         `json:"receiptLabel"`
+	StateVersion      uint64         `json:"stateVersion,omitempty"`
 	RetryCount        int            `json:"retryCount"`
 	DuplicateReceipts int            `json:"duplicateReceipts,omitempty"`
 	IssuedBy          string         `json:"issuedBy"`
@@ -148,17 +171,23 @@ type SendCommandRequest struct {
 	IssuedBy              string            `json:"-"` // ALWAYS populated by server session, NEVER decoded from client JSON!
 }
 
+type setpointExpectation struct {
+	FieldKey     string
+	Unit         string
+	TargetValue  float64
+	Tolerance    float64
+	AckSlotIndex int
+	IsSwitch     bool
+}
+
 type trackedCommand struct {
 	log                   CommandLog
 	sessionID             string
 	pairedAckCmd          uint16
 	rawFrame              []byte
 	targetField           string
-	hasExpectedPump       bool
-	expectedPump          float64
-	hasTargetPressure     bool
-	targetPressure        float64
-	pressureTolerance     float64
+	expectedSetpoints     []setpointExpectation
+	readbackChecks        []setpointExpectation
 	failOnFirstMismatch10 bool
 	expiresAt             time.Time
 	timeoutTimer          *time.Timer
@@ -294,6 +323,7 @@ func (e *Engine) OnSessionBroken(deviceAddr string, brokenSessionID string) {
 	if active != nil && active.sessionID == brokenSessionID && active.log.ReceiptStatus == StatusPending {
 		active.log.ReceiptStatus = StatusSessionDisconnected
 		active.log.ReceiptLabel = LabelSessionDisconnected
+		active.log.StateVersion++
 		active.log.Detail = fmt.Sprintf("终端会话 %s 已断开或重连更换端口，已自动终止跨会话重试", brokenSessionID)
 		active.markDone()
 		cp := cloneLog(active.log)
@@ -395,6 +425,7 @@ func (e *Engine) IssueCommand(req SendCommandRequest, operatorAccount string) (C
 			RawHex:          "",
 			ReceiptStatus:   StatusRejectedOffline,
 			ReceiptLabel:    LabelRejectedOffline,
+			StateVersion:    1,
 			RetryCount:      0,
 			IssuedBy:        issuedBy,
 			IssuedAt:        now,
@@ -436,6 +467,7 @@ func (e *Engine) IssueCommand(req SendCommandRequest, operatorAccount string) (C
 			}
 		}
 		existing.log.RetryCount++
+		existing.log.StateVersion++
 		rawCopy := make([]byte, len(existing.rawFrame))
 		copy(rawCopy, existing.rawFrame)
 		sessID := existing.sessionID
@@ -443,6 +475,9 @@ func (e *Engine) IssueCommand(req SendCommandRequest, operatorAccount string) (C
 		doneCh := existing.doneCh
 		isPending := existing.log.ReceiptStatus == StatusPending
 		e.mu.Unlock()
+
+		// Notify retry state BEFORE transmitting so fast receipts strictly follow and never regress.
+		e.notifyUpdated(logSnapshot)
 
 		if e.cfg.SendFrameSession != nil {
 			if sendErr := e.cfg.SendFrameSession(devAddr, sessID, rawCopy); sendErr != nil {
@@ -454,7 +489,6 @@ func (e *Engine) IssueCommand(req SendCommandRequest, operatorAccount string) (C
 				}
 			}
 		}
-		e.notifyUpdated(logSnapshot)
 
 		if isPending {
 			if waitDur := resolveWaitDuration(req.WaitMs); waitDur > 0 {
@@ -481,7 +515,15 @@ func (e *Engine) IssueCommand(req SendCommandRequest, operatorAccount string) (C
 		return CommandLog{}, err
 	}
 
-	slots, parsedSpec, err := validateAndBuildControlSlots(req, *cmdDef, devAddr)
+	pairedAckCmd := cmdCode | 0x8000
+	if cmdDef.PairedCmdHex != "" {
+		if pc, pErr := protocol.ParseUint16Hex(cmdDef.PairedCmdHex); pErr == nil {
+			pairedAckCmd = pc
+		}
+	}
+	pairedAckDef, _ := protocol.FindCommand(tpl, pairedAckCmd)
+
+	slots, parsedSpec, err := validateAndBuildControlSlots(req, *cmdDef, pairedAckDef, devAddr)
 	if err != nil {
 		return CommandLog{}, err
 	}
@@ -499,13 +541,6 @@ func (e *Engine) IssueCommand(req SendCommandRequest, operatorAccount string) (C
 			timeoutDur = 60 * time.Second
 		} else {
 			timeoutDur = time.Duration(req.TimeoutMs) * time.Millisecond
-		}
-	}
-
-	pairedAckCmd := cmdCode | 0x8000
-	if cmdDef.PairedCmdHex != "" {
-		if pc, pErr := protocol.ParseUint16Hex(cmdDef.PairedCmdHex); pErr == nil {
-			pairedAckCmd = pc
 		}
 	}
 
@@ -537,6 +572,7 @@ func (e *Engine) IssueCommand(req SendCommandRequest, operatorAccount string) (C
 	if prev, hasPrev := e.activeByDevice[devAddr]; hasPrev && prev.log.ReceiptStatus == StatusPending {
 		prev.log.ReceiptStatus = StatusUnknownOrTimeout
 		prev.log.ReceiptLabel = LabelUnknownOrTimeout
+		prev.log.StateVersion++
 		prev.log.Detail = fmt.Sprintf("已被新指令 %s (SeqID=%d) 替代，旧指令结果置为未知/超时", uid, seqID)
 		prev.markDone()
 		cp := cloneLog(prev.log)
@@ -558,6 +594,7 @@ func (e *Engine) IssueCommand(req SendCommandRequest, operatorAccount string) (C
 		RawHex:          protocol.FormatHexSpaced(rawBytes),
 		ReceiptStatus:   StatusPending,
 		ReceiptLabel:    pendingLabel,
+		StateVersion:    1,
 		RetryCount:      0,
 		IssuedBy:        issuedBy,
 		IssuedAt:        now,
@@ -569,11 +606,8 @@ func (e *Engine) IssueCommand(req SendCommandRequest, operatorAccount string) (C
 		pairedAckCmd:          pairedAckCmd,
 		rawFrame:              rawBytes,
 		targetField:           parsedSpec.targetField,
-		hasExpectedPump:       parsedSpec.hasPump,
-		expectedPump:          parsedSpec.pumpVal,
-		hasTargetPressure:     parsedSpec.hasPressure,
-		targetPressure:        parsedSpec.pressureVal,
-		pressureTolerance:     parsedSpec.pressureTol,
+		expectedSetpoints:     parsedSpec.expectedSetpoints,
+		readbackChecks:        parsedSpec.readbackChecks,
 		failOnFirstMismatch10: req.FailOnFirstMismatch10,
 		expiresAt:             now.Add(timeoutDur),
 		stopRetryCh:           make(chan struct{}),
@@ -588,11 +622,16 @@ func (e *Engine) IssueCommand(req SendCommandRequest, operatorAccount string) (C
 	if seqID > 0 {
 		e.byDeviceSeq[deviceSeqKey(devAddr, seqID)] = tc
 	}
+	pendingSnap := cloneLog(tc.log)
 	e.mu.Unlock()
 
 	if superseded != nil {
 		e.notifyUpdated(*superseded)
 	}
+
+	// Publish initial "pending" state BEFORE transmitting on the wire so ultra-fast / synchronous
+	// receipts can NEVER be overwritten by a stale post-send pending notification (#4).
+	e.notifyUpdated(pendingSnap)
 
 	if req.SimulateTimeout {
 		e.onCommandTimeout(uid)
@@ -602,23 +641,30 @@ func (e *Engine) IssueCommand(req SendCommandRequest, operatorAccount string) (C
 	// 4. Transmit over bound session; NEVER swallow transport write failures as HTTP 200!
 	if e.cfg.SendFrameSession != nil {
 		if sendErr := e.cfg.SendFrameSession(devAddr, activeSessionID, rawBytes); sendErr != nil {
+			var failedSnap *CommandLog
 			e.mu.Lock()
-			tc.log.ReceiptStatus = StatusSessionDisconnected
-			tc.log.ReceiptLabel = LabelSessionDisconnected
-			tc.log.Detail = fmt.Sprintf("指令下发链路写入失败: %v", sendErr)
-			tc.markDone()
-			failedSnap := cloneLog(tc.log)
+			if tc.log.ReceiptStatus == StatusPending {
+				tc.log.ReceiptStatus = StatusSessionDisconnected
+				tc.log.ReceiptLabel = LabelSessionDisconnected
+				tc.log.StateVersion++
+				tc.log.Detail = fmt.Sprintf("指令下发链路写入失败: %v", sendErr)
+				tc.markDone()
+				cp := cloneLog(tc.log)
+				failedSnap = &cp
+			}
+			curSnap := cloneLog(tc.log)
 			e.mu.Unlock()
 
-			e.notifyUpdated(failedSnap)
-			return failedSnap, &TransportSendError{
+			if failedSnap != nil {
+				e.notifyUpdated(*failedSnap)
+			}
+			return curSnap, &TransportSendError{
 				Code:    ErrCodeTransportSendFailed,
 				Message: fmt.Sprintf("指令写入终端会话失败: %v", sendErr),
-				Log:     failedSnap,
+				Log:     curSnap,
 			}
 		}
 	}
-	e.notifyUpdated(cmdLog)
 
 	// 5. Optional clamped same-session automatic retry loop for 14+4N
 	autoRetries := clampInt(req.AutoRetries, 0, MaxAutoRetries)
@@ -664,12 +710,15 @@ func (e *Engine) ResendSameSeq(commandUID string, currentSessionID string) (Comm
 		}
 	}
 	tc.log.RetryCount++
+	tc.log.StateVersion++
 	devAddr := tc.log.DeviceAddr
 	sessID := tc.sessionID
 	rawCopy := make([]byte, len(tc.rawFrame))
 	copy(rawCopy, tc.rawFrame)
 	snap := cloneLog(tc.log)
 	e.mu.Unlock()
+
+	e.notifyUpdated(snap)
 
 	if len(rawCopy) > 0 && e.cfg.SendFrameSession != nil {
 		if err := e.cfg.SendFrameSession(devAddr, sessID, rawCopy); err != nil {
@@ -681,8 +730,7 @@ func (e *Engine) ResendSameSeq(commandUID string, currentSessionID string) (Comm
 			}
 		}
 	}
-	e.notifyUpdated(snap)
-	return snap, nil
+	return e.GetCommand(commandUID), nil
 }
 
 // OnIncomingFrame processes uplink 14+4N paired ACK frames and 10+4N post-issuance readback frames.
@@ -725,6 +773,7 @@ func (e *Engine) handle14NReceipt(devAddr string, frame *protocol.DecodedFrame, 
 			if now.After(active.expiresAt) {
 				active.log.ReceiptStatus = StatusUnknownOrTimeout
 				active.log.ReceiptLabel = LabelUnknownOrTimeout
+				active.log.StateVersion++
 				active.log.Detail = "回执到达已超过指令有效期窗口"
 				active.markDone()
 				e.staleReceiptCount++
@@ -740,6 +789,7 @@ func (e *Engine) handle14NReceipt(devAddr string, frame *protocol.DecodedFrame, 
 			if !hasExec || frame.SlotCount < 1 {
 				active.log.ReceiptStatus = StatusInvalidReceipt
 				active.log.ReceiptLabel = LabelInvalidReceipt
+				active.log.StateVersion++
 				active.log.Detail = "回执缺少结果状态码槽位 (exec_code)，拒绝判定为已生效"
 				active.markDone()
 				snap := cloneLog(active.log)
@@ -753,6 +803,7 @@ func (e *Engine) handle14NReceipt(devAddr string, frame *protocol.DecodedFrame, 
 			if codeInt != 1 {
 				active.log.ReceiptStatus = StatusExecFailed
 				active.log.ReceiptLabel = LabelExecFailed
+				active.log.StateVersion++
 				active.log.Detail = fmt.Sprintf("终端返回执行未成功状态码 exec_code=%d (仅 1 代表执行成功)", codeInt)
 				active.markDone()
 				snap := cloneLog(active.log)
@@ -761,44 +812,56 @@ func (e *Engine) handle14NReceipt(devAddr string, frame *protocol.DecodedFrame, 
 				return
 			}
 
-			// 3) Setpoint readback tolerance verification (e.g. target 0.48 vs applied 0.15 MUST be readback_mismatch!)
-			if active.hasTargetPressure {
-				appliedVal, hasApplied := lookupAppliedPressure(frame.Values)
-				if !hasApplied || frame.SlotCount < 2 {
+			// 3) Generic template-driven setpoint readback tolerance verification (target_pressure, target_temp, etc.)
+			appliedSummaries := make([]string, 0, len(active.expectedSetpoints))
+			for _, sp := range active.expectedSetpoints {
+				appliedVal, hasApplied := lookupAppliedSetpoint(frame, sp)
+				if !hasApplied || frame.SlotCount < sp.AckSlotIndex+1 {
 					active.log.ReceiptStatus = StatusInvalidReceipt
 					active.log.ReceiptLabel = LabelInvalidReceipt
-					active.log.Detail = "设定压力回执缺少实际生效压力槽位 (applied_pressure)"
+					active.log.StateVersion++
+					active.log.Detail = fmt.Sprintf("回执缺少 %s 对应的实际生效回读槽位", sp.FieldKey)
 					active.markDone()
 					snap := cloneLog(active.log)
 					e.mu.Unlock()
 					e.notifyUpdated(snap)
 					return
 				}
-				tol := active.pressureTolerance
+				tol := sp.Tolerance
 				if tol <= 0 {
 					tol = DefaultPressureTolerance
 				}
-				diff := math.Abs(appliedVal - active.targetPressure)
+				diff := math.Abs(appliedVal - sp.TargetValue)
 				if diff > tol+1e-9 {
+					unitSuffix := ""
+					if sp.Unit != "" {
+						unitSuffix = " " + sp.Unit
+					}
 					active.log.ReceiptStatus = StatusReadbackMismatch
 					active.log.ReceiptLabel = LabelReadbackMismatch
-					active.log.Detail = fmt.Sprintf("设定值回读不符: 目标 %.3f MPa，实际回读 %.3f MPa (偏差 %.3f > 容差 ±%.3f MPa)",
-						active.targetPressure, appliedVal, diff, tol)
+					active.log.StateVersion++
+					active.log.Detail = fmt.Sprintf("设定值回读不符 (%s): 目标 %.3f%s，实际回读 %.3f%s (偏差 %.3f > 容差 ±%.3f%s)",
+						sp.FieldKey, sp.TargetValue, unitSuffix, appliedVal, unitSuffix, diff, tol, unitSuffix)
 					active.markDone()
 					snap := cloneLog(active.log)
 					e.mu.Unlock()
 					e.notifyUpdated(snap)
 					return
 				}
+				unitSuffix := ""
+				if sp.Unit != "" {
+					unitSuffix = sp.Unit
+				}
+				appliedSummaries = append(appliedSummaries, fmt.Sprintf("%s=%.3f%s", sp.FieldKey, appliedVal, unitSuffix))
 			}
 
-			// All V2.0 causal & tolerance checks passed!
+			// All V2.0/V2.0.1 causal & tolerance checks passed!
 			active.log.ReceiptStatus = StatusAppliedConfirmed
 			active.log.ReceiptLabel = LabelAppliedConfirmed
+			active.log.StateVersion++
 			active.log.ConfirmedAt = &now
-			if active.hasTargetPressure {
-				appliedVal, _ := lookupAppliedPressure(frame.Values)
-				active.log.Detail = fmt.Sprintf("同会话同号回执确认已生效 (SeqID=%d, exec_code=1, 回读压力=%.3f MPa)", frame.SeqID, appliedVal)
+			if len(appliedSummaries) > 0 {
+				active.log.Detail = fmt.Sprintf("同会话同号回执确认已生效 (SeqID=%d, exec_code=1, 回读: %s)", frame.SeqID, strings.Join(appliedSummaries, ", "))
 			} else {
 				active.log.Detail = fmt.Sprintf("同会话同号回执确认已生效 (SeqID=%d, exec_code=1)", frame.SeqID)
 			}
@@ -812,6 +875,7 @@ func (e *Engine) handle14NReceipt(devAddr string, frame *protocol.DecodedFrame, 
 		// Idempotent duplicate ACK on the same session for an already finalized command
 		if active.log.ReceiptStatus == StatusAppliedConfirmed {
 			active.log.DuplicateReceipts++
+			active.log.StateVersion++
 			snap := cloneLog(active.log)
 			e.mu.Unlock()
 			e.notifyUpdated(snap)
@@ -856,21 +920,41 @@ func (e *Engine) verify10NReadback(devAddr string, frame *protocol.DecodedFrame,
 		return
 	}
 
-	field := active.targetField
-	if field == "" {
-		field = "pump_running"
-	}
-	actualVal, ok := frame.Values[field]
-	if !ok {
+	if len(active.readbackChecks) == 0 {
 		e.mu.Unlock()
 		return
 	}
 
-	if active.hasExpectedPump && math.Abs(actualVal-active.expectedPump) <= 1e-3 {
+	allMatched := true
+	matchedParts := make([]string, 0, len(active.readbackChecks))
+	mismatchDetail := ""
+
+	for _, sp := range active.readbackChecks {
+		actualVal, ok := lookupReadbackValue(frame.Values, sp, active.targetField, len(active.readbackChecks) == 1)
+		if !ok {
+			e.mu.Unlock()
+			return
+		}
+		tol := sp.Tolerance
+		if sp.IsSwitch {
+			tol = 1e-3
+		} else if tol <= 0 {
+			tol = DefaultPressureTolerance
+		}
+		if math.Abs(actualVal-sp.TargetValue) > tol+1e-9 {
+			allMatched = false
+			mismatchDetail = fmt.Sprintf("%s 实际 %.3f != 目标 %.3f", sp.FieldKey, actualVal, sp.TargetValue)
+			break
+		}
+		matchedParts = append(matchedParts, fmt.Sprintf("%s=%.3g", sp.FieldKey, actualVal))
+	}
+
+	if allMatched {
 		active.log.ReceiptStatus = StatusVerifiedReadback
 		active.log.ReceiptLabel = LabelVerifiedReadback
+		active.log.StateVersion++
 		active.log.ConfirmedAt = &now
-		active.log.Detail = fmt.Sprintf("10+4N 最新上报回读值 %.0f 与指令目标值 %.0f 吻合（无请求号·仅核对最新上报值）", actualVal, active.expectedPump)
+		active.log.Detail = fmt.Sprintf("10+4N 最新上报回读值 (%s) 与指令目标值吻合（无请求号·仅核对最新上报值）", strings.Join(matchedParts, ", "))
 		active.markDone()
 		snap := cloneLog(active.log)
 		e.mu.Unlock()
@@ -881,7 +965,8 @@ func (e *Engine) verify10NReadback(devAddr string, frame *protocol.DecodedFrame,
 	if active.failOnFirstMismatch10 {
 		active.log.ReceiptStatus = StatusUnknownOrTimeout
 		active.log.ReceiptLabel = LabelUnknownOrTimeout
-		active.log.Detail = fmt.Sprintf("10+4N 最新上报回读值 %.0f 与期望 %.0f 不一致，标记为本次执行未知 / 超时", actualVal, active.expectedPump)
+		active.log.StateVersion++
+		active.log.Detail = fmt.Sprintf("10+4N 最新上报回读值不符 (%s)，标记为本次执行未知 / 超时", mismatchDetail)
 		active.markDone()
 		snap := cloneLog(active.log)
 		e.mu.Unlock()
@@ -900,6 +985,7 @@ func (e *Engine) onCommandTimeout(uid string) {
 	}
 	tc.log.ReceiptStatus = StatusUnknownOrTimeout
 	tc.log.ReceiptLabel = LabelUnknownOrTimeout
+	tc.log.StateVersion++
 	tc.log.Detail = "超过等待期限未收到匹配回执/回读核对，标记为本次执行未知 / 超时"
 	tc.markDone()
 	snap := cloneLog(tc.log)
@@ -938,6 +1024,7 @@ func (e *Engine) runAutoRetries(uid string, boundSessionID string, maxRetries in
 				if !curInfo.Online || curInfo.ActiveSessionID != boundSessionID {
 					tc2.log.ReceiptStatus = StatusSessionDisconnected
 					tc2.log.ReceiptLabel = LabelSessionDisconnected
+					tc2.log.StateVersion++
 					tc2.log.Detail = "自动重试前检测到会话已断开或重连，已终止重试"
 					tc2.markDone()
 					aborted := cloneLog(tc2.log)
@@ -947,11 +1034,14 @@ func (e *Engine) runAutoRetries(uid string, boundSessionID string, maxRetries in
 				}
 			}
 			tc2.log.RetryCount++
+			tc2.log.StateVersion++
 			devAddr := tc2.log.DeviceAddr
 			rawCopy := make([]byte, len(tc2.rawFrame))
 			copy(rawCopy, tc2.rawFrame)
 			snap := cloneLog(tc2.log)
 			e.mu.Unlock()
+
+			e.notifyUpdated(snap)
 
 			if len(rawCopy) > 0 && e.cfg.SendFrameSession != nil {
 				if err := e.cfg.SendFrameSession(devAddr, boundSessionID, rawCopy); err != nil {
@@ -959,7 +1049,6 @@ func (e *Engine) runAutoRetries(uid string, boundSessionID string, maxRetries in
 					return
 				}
 			}
-			e.notifyUpdated(snap)
 		}
 	}
 }
@@ -1107,84 +1196,62 @@ func (d *TerminalSeqDeduplicator) ExecuteOnce(seqID uint16, handler func() []byt
 }
 
 type controlSlotSpec struct {
-	targetField string
-	hasPump     bool
-	pumpVal     float64
-	hasPressure bool
-	pressureVal float64
-	pressureTol float64
+	targetField       string
+	expectedSetpoints []setpointExpectation
+	readbackChecks    []setpointExpectation
+}
+
+func isDownlinkCommand(c protocol.CommandDef) bool {
+	return c.IsControl || strings.EqualFold(c.Direction, "downlink") || strings.EqualFold(c.Direction, "down")
 }
 
 func selectControlCommand(tpl protocol.ProtocolTemplate, requestedCmdHex string) (*protocol.CommandDef, uint16, error) {
+	var downlinks []*protocol.CommandDef
+	for i := range tpl.Commands {
+		if isDownlinkCommand(tpl.Commands[i]) {
+			downlinks = append(downlinks, &tpl.Commands[i])
+		}
+	}
+	if len(downlinks) == 0 {
+		return nil, 0, &ParamValidationError{
+			Code:    ErrCodeNoControlCommands,
+			Message: fmt.Sprintf("终端绑定模板 %s 为只读协议，未声明任何下行控制命令", tpl.ID),
+		}
+	}
 	if strings.TrimSpace(requestedCmdHex) != "" {
 		code, err := protocol.ParseUint16Hex(requestedCmdHex)
 		if err != nil {
 			return nil, 0, &ParamValidationError{Code: ErrCodeInvalidCommandParams, Message: fmt.Sprintf("非法命令码 %q", requestedCmdHex)}
 		}
 		cmdDef, ok := protocol.FindCommand(tpl, code)
-		if !ok || !cmdDef.IsControl {
+		if !ok || !isDownlinkCommand(*cmdDef) {
 			return nil, 0, &ParamValidationError{
-				Code:    ErrCodeInvalidCommandParams,
-				Message: fmt.Sprintf("终端绑定模板 %s 不包含下行控制命令 0x%04X", tpl.ID, code),
+				Code:    ErrCodeCommandNotDeclared,
+				Message: fmt.Sprintf("终端绑定模板 %s 未声明下行控制命令 0x%04X", tpl.ID, code),
 			}
 		}
 		return cmdDef, code, nil
 	}
-	for i := range tpl.Commands {
-		if tpl.Commands[i].IsControl || strings.EqualFold(tpl.Commands[i].Direction, "downlink") {
-			code, err := protocol.ParseUint16Hex(tpl.Commands[i].CmdHex)
-			if err == nil {
-				return &tpl.Commands[i], code, nil
-			}
-		}
+	code, err := protocol.ParseUint16Hex(downlinks[0].CmdHex)
+	if err != nil {
+		return nil, 0, &ParamValidationError{Code: ErrCodeInvalidCommandParams, Message: fmt.Sprintf("模板 %s 下行控制命令码格式无效: %v", tpl.ID, err)}
 	}
-	return nil, 0, &ParamValidationError{Code: ErrCodeInvalidCommandParams, Message: fmt.Sprintf("模板 %s 未定义任何下行控制命令", tpl.ID)}
+	return downlinks[0], code, nil
 }
 
-func validateAndBuildControlSlots(req SendCommandRequest, cmdDef protocol.CommandDef, devAddr string) ([]float64, controlSlotSpec, error) {
+func validateAndBuildControlSlots(req SendCommandRequest, cmdDef protocol.CommandDef, pairedAckDef *protocol.CommandDef, devAddr string) ([]float64, controlSlotSpec, error) {
 	spec := controlSlotSpec{
 		targetField: strings.TrimSpace(req.TargetField),
-		pressureTol: DefaultPressureTolerance,
-	}
-	for _, s := range cmdDef.Slots {
-		if s.Tolerance > 0 {
-			spec.pressureTol = s.Tolerance
-		}
 	}
 
-	// Extract explicit pumpSwitch and targetPressure from typed fields, params, or payload
-	var pumpVal float64
-	hasPump := false
-	if req.PumpSwitch != nil {
-		pumpVal = float64(*req.PumpSwitch)
-		hasPump = true
-	} else if v, ok := lookupNestedNum(req.Params, req.Payload, "pumpSwitch", "pump_switch", "pump_running", "pumpRunning"); ok {
-		pumpVal = v
-		hasPump = true
-	} else if strings.EqualFold(req.Action, "start_pump") {
-		pumpVal = 1
-		hasPump = true
-	} else if strings.EqualFold(req.Action, "stop_pump") {
-		pumpVal = 0
-		hasPump = true
-	}
-
-	var pressureVal float64
-	hasPressure := false
-	if req.TargetPressure != nil {
-		pressureVal = *req.TargetPressure
-		hasPressure = true
-	} else if v, ok := lookupNestedNum(req.Params, req.Payload, "targetPressure", "target_pressure", "target_pressure_setpoint", "pressureSetpoint"); ok {
-		pressureVal = v
-		hasPressure = true
-	}
-
-	wantsSetPressure := strings.EqualFold(req.Action, "set_pressure") || hasPressure
-	if len(req.SlotValues) >= 2 && cmdDef.ExpectedSlots < 2 {
+	// Preserve strict CapabilityError (400 CAPABILITY_UNSUPPORTED) when caller explicitly invokes
+	// set_pressure / targetPressure on a command lacking set_pressure capability (e.g. legacy 10+4N 0x0102).
+	_, hasNestedPressure := lookupNestedNum(req.Params, req.Payload, "targetPressure", "target_pressure", "target_pressure_setpoint", "pressureSetpoint")
+	hasPressureInput := req.TargetPressure != nil || hasNestedPressure
+	wantsSetPressure := strings.EqualFold(req.Action, "set_pressure") || hasPressureInput
+	if len(req.SlotValues) >= 2 && cmdDef.ExpectedSlots < 2 && cmdDef.HasCapability(protocol.CapabilityPumpSwitch) && !cmdDef.HasCapability(protocol.CapabilitySetPressure) {
 		wantsSetPressure = true
 	}
-
-	// #7: Strict template capability gate! Legacy 10+4N (capabilities=["pump_switch"]) MUST reject set_pressure with 400 CAPABILITY_UNSUPPORTED!
 	if wantsSetPressure && !cmdDef.HasCapability(protocol.CapabilitySetPressure) {
 		return nil, spec, &CapabilityError{
 			DeviceAddr: devAddr,
@@ -1194,85 +1261,220 @@ func validateAndBuildControlSlots(req SendCommandRequest, cmdDef protocol.Comman
 		}
 	}
 
-	// If explicit slotValues were supplied, validate exact count & finiteness (never fabricate {1.0, 1.0}!)
+	expectedN := len(cmdDef.Slots)
+	if expectedN == 0 {
+		expectedN = cmdDef.ExpectedSlots
+	}
+
+	var values []float64
 	if len(req.SlotValues) > 0 {
-		if cmdDef.ExpectedSlots > 0 && len(req.SlotValues) != cmdDef.ExpectedSlots {
+		if expectedN > 0 && len(req.SlotValues) != expectedN {
 			return nil, spec, &ParamValidationError{
-				Code:    ErrCodeInvalidCommandParams,
-				Message: fmt.Sprintf("控制命令 %s 需要 %d 个参数槽位，实际收到 %d 个", cmdDef.CmdHex, cmdDef.ExpectedSlots, len(req.SlotValues)),
+				Code:    ErrCodeMissingRequiredSlots,
+				Message: fmt.Sprintf("控制命令 %s 声明了 %d 个必填参数槽位，实际收到 %d 个，严禁隐式补齐或裁剪槽位", cmdDef.CmdHex, expectedN, len(req.SlotValues)),
 			}
 		}
-		for i, sv := range req.SlotValues {
-			if math.IsNaN(sv) || math.IsInf(sv, 0) {
-				return nil, spec, &ParamValidationError{Code: ErrCodeInvalidCommandParams, Message: fmt.Sprintf("槽位 %d 参数非法 (NaN/Inf)", i)}
+		values = make([]float64, len(req.SlotValues))
+		copy(values, req.SlotValues)
+	} else if expectedN == 0 {
+		values = []float64{}
+	} else {
+		values = make([]float64, expectedN)
+		var missing []string
+		for i := 0; i < expectedN; i++ {
+			var slot protocol.SlotDef
+			if i < len(cmdDef.Slots) {
+				slot = cmdDef.Slots[i]
+			}
+			val, ok := resolveExplicitSlotValue(req, slot, expectedN)
+			if !ok {
+				keyName := slot.FieldKey
+				if keyName == "" {
+					keyName = fmt.Sprintf("slot_%d", i)
+				}
+				missing = append(missing, keyName)
+				continue
+			}
+			values[i] = val
+		}
+		if len(missing) > 0 {
+			return nil, spec, &ParamValidationError{
+				Code:    ErrCodeMissingRequiredSlots,
+				Message: fmt.Sprintf("控制命令 %s 缺少必填槽位参数: %s（严禁隐式补齐或覆盖其他槽位）", cmdDef.CmdHex, strings.Join(missing, ", ")),
 			}
 		}
-		spec.hasPump = true
-		spec.pumpVal = req.SlotValues[0]
-		if spec.targetField == "" {
-			spec.targetField = "pump_running"
-		}
-		if len(req.SlotValues) >= 2 && cmdDef.HasCapability(protocol.CapabilitySetPressure) {
-			spec.hasPressure = true
-			spec.pressureVal = req.SlotValues[1]
-		}
-		if req.ExpectedValue != nil {
-			spec.hasPump = true
-			spec.pumpVal = *req.ExpectedValue
-		}
-		return req.SlotValues, spec, nil
 	}
 
-	// Otherwise assemble slotValues strictly from validated explicit parameters (NEVER default to {1.0, 1.0}!)
-	if !hasPump && !hasPressure && req.ExpectedValue == nil {
-		return nil, spec, &ParamValidationError{
-			Code:    ErrCodeInvalidCommandParams,
-			Message: "缺少明确的控制参数 (pumpSwitch / targetPressure / slotValues)，严禁使用默认兜底值下发",
+	// Validate every slot value strictly against declared type, switch enum, and min..max bounds.
+	ackSlotCursor := 1 // paired ACK slot 0 is always exec_code
+	for i, v := range values {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, spec, &ParamValidationError{
+				Code:    ErrCodeParamOutOfRange,
+				Message: fmt.Sprintf("槽位 %d 参数非法 (NaN/Inf)", i),
+			}
+		}
+		var slot protocol.SlotDef
+		if i < len(cmdDef.Slots) {
+			slot = cmdDef.Slots[i]
+		}
+		keyName := slot.FieldKey
+		if keyName == "" {
+			keyName = fmt.Sprintf("slot_%d", i)
+		}
+		isSwitch := isSwitchSlot(slot)
+		if isSwitch && v != 0 && v != 1 {
+			return nil, spec, &ParamValidationError{
+				Code:    ErrCodeParamOutOfRange,
+				Message: fmt.Sprintf("开关槽位 %s 仅允许 0 或 1，收到 %v", keyName, v),
+			}
+		}
+		if strings.EqualFold(slot.DataType, protocol.SlotTypeUint32) && v < 0 {
+			return nil, spec, &ParamValidationError{
+				Code:    ErrCodeParamOutOfRange,
+				Message: fmt.Sprintf("无符号整型槽位 %s 不允许负值 %v", keyName, v),
+			}
+		}
+		if slot.Min != nil && v < *slot.Min-1e-9 {
+			return nil, spec, &ParamValidationError{
+				Code:    ErrCodeParamOutOfRange,
+				Message: fmt.Sprintf("槽位 %s 设定值 %v 超出允许下限 %v%s", keyName, v, *slot.Min, slot.Unit),
+			}
+		}
+		if slot.Max != nil && v > *slot.Max+1e-9 {
+			return nil, spec, &ParamValidationError{
+				Code:    ErrCodeParamOutOfRange,
+				Message: fmt.Sprintf("槽位 %s 设定值 %v 超出允许上限 %v%s", keyName, v, *slot.Max, slot.Unit),
+			}
+		}
+		if keyName == "target_pressure" && slot.Min == nil && slot.Max == nil && (v < 0 || v > 10.0) {
+			return nil, spec, &ParamValidationError{
+				Code:    ErrCodeParamOutOfRange,
+				Message: "目标压力设定值超出安全允许范围 (0 ~ 10.0 MPa)",
+			}
+		}
+
+		// Record 10+4N readback check for every slot
+		rbTarget := v
+		if req.ExpectedValue != nil && expectedN == 1 {
+			rbTarget = *req.ExpectedValue
+		}
+		spec.readbackChecks = append(spec.readbackChecks, setpointExpectation{
+			FieldKey:    keyName,
+			Unit:        slot.Unit,
+			TargetValue: rbTarget,
+			Tolerance:   slot.Tolerance,
+			IsSwitch:    isSwitch,
+		})
+
+		// Record 14+4N paired-ACK setpoint tolerance expectation for numeric setpoint slots
+		tol := slot.Tolerance
+		hasMatchingAckSlot := false
+		ackIdx := ackSlotCursor
+		if pairedAckDef != nil {
+			if idx, ackTol, found := findPairedAckSlot(pairedAckDef, keyName); found {
+				hasMatchingAckSlot = true
+				ackIdx = idx
+				if tol <= 0 && ackTol > 0 {
+					tol = ackTol
+				}
+			}
+		}
+		if !isSwitch && (tol > 0 || hasMatchingAckSlot || keyName == "target_pressure") {
+			if tol <= 0 {
+				tol = DefaultPressureTolerance
+			}
+			spec.expectedSetpoints = append(spec.expectedSetpoints, setpointExpectation{
+				FieldKey:     keyName,
+				Unit:         slot.Unit,
+				TargetValue:  v,
+				Tolerance:    tol,
+				AckSlotIndex: ackIdx,
+				IsSwitch:     false,
+			})
+			ackSlotCursor++
 		}
 	}
 
-	if pumpVal != 0 && pumpVal != 1 && hasPump {
-		return nil, spec, &ParamValidationError{Code: ErrCodeInvalidCommandParams, Message: "水泵启停参数 pumpSwitch 仅允许 0 或 1"}
-	}
-	if hasPressure && (math.IsNaN(pressureVal) || math.IsInf(pressureVal, 0) || pressureVal < 0 || pressureVal > 10.0) {
-		return nil, spec, &ParamValidationError{Code: ErrCodeInvalidCommandParams, Message: "目标压力设定值超出安全允许范围 (0 ~ 10.0 MPa)"}
+	if spec.targetField == "" && len(spec.readbackChecks) == 1 && spec.readbackChecks[0].FieldKey == "pump_switch" {
+		spec.targetField = "pump_running"
 	}
 
-	if cmdDef.ExpectedSlots == 1 {
-		if !hasPump && req.ExpectedValue != nil {
-			hasPump = true
-			pumpVal = *req.ExpectedValue
-		}
-		if !hasPump {
-			return nil, spec, &ParamValidationError{Code: ErrCodeInvalidCommandParams, Message: "启停控制缺少 pumpSwitch 参数"}
-		}
-		spec.hasPump = true
-		spec.pumpVal = pumpVal
-		if spec.targetField == "" {
-			spec.targetField = "pump_running"
-		}
-		return []float64{pumpVal}, spec, nil
-	}
+	return values, spec, nil
+}
 
-	if cmdDef.ExpectedSlots == 2 {
-		if !hasPump {
-			// When set_pressure is issued while keeping pump running
-			pumpVal = 1
-			hasPump = true
-		}
-		spec.hasPump = true
-		spec.pumpVal = pumpVal
-		if hasPressure {
-			spec.hasPressure = true
-			spec.pressureVal = pressureVal
-		}
-		return []float64{pumpVal, pressureVal}, spec, nil
+func isSwitchSlot(slot protocol.SlotDef) bool {
+	if strings.EqualFold(slot.ControlKind, "switch") || strings.EqualFold(slot.ControlWidget, "switch") {
+		return true
 	}
+	return slot.FieldKey == "pump_switch"
+}
 
-	return nil, spec, &ParamValidationError{
-		Code:    ErrCodeInvalidCommandParams,
-		Message: fmt.Sprintf("命令 %s 需要显式提供 %d 个 slotValues", cmdDef.CmdHex, cmdDef.ExpectedSlots),
+func resolveExplicitSlotValue(req SendCommandRequest, slot protocol.SlotDef, expectedN int) (float64, bool) {
+	key := strings.TrimSpace(slot.FieldKey)
+	if key != "" {
+		camel := snakeToCamel(key)
+		if v, ok := lookupNestedNum(req.Params, req.Payload, key, camel); ok {
+			return v, true
+		}
 	}
+	if key == "pump_switch" {
+		if req.PumpSwitch != nil {
+			return float64(*req.PumpSwitch), true
+		}
+		if v, ok := lookupNestedNum(req.Params, req.Payload, "pumpSwitch", "pump_switch", "pump_running", "pumpRunning"); ok {
+			return v, true
+		}
+		if strings.EqualFold(req.Action, "start_pump") {
+			return 1, true
+		}
+		if strings.EqualFold(req.Action, "stop_pump") {
+			return 0, true
+		}
+	}
+	if key == "target_pressure" {
+		if req.TargetPressure != nil {
+			return *req.TargetPressure, true
+		}
+		if v, ok := lookupNestedNum(req.Params, req.Payload, "targetPressure", "target_pressure", "target_pressure_setpoint", "pressureSetpoint"); ok {
+			return v, true
+		}
+	}
+	if expectedN == 1 && req.ExpectedValue != nil {
+		return *req.ExpectedValue, true
+	}
+	return 0, false
+}
+
+func findPairedAckSlot(ackDef *protocol.CommandDef, fieldKey string) (int, float64, bool) {
+	if ackDef == nil {
+		return 0, 0, false
+	}
+	candidates := appliedKeyCandidates(fieldKey)
+	for i, s := range ackDef.Slots {
+		for _, c := range candidates {
+			if strings.EqualFold(s.FieldKey, c) {
+				return i, s.Tolerance, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+func appliedKeyCandidates(fieldKey string) []string {
+	key := strings.ToLower(strings.TrimSpace(fieldKey))
+	var out []string
+	if strings.HasPrefix(key, "target_") {
+		suffix := strings.TrimPrefix(key, "target_")
+		out = append(out, "applied_"+suffix, "actual_"+suffix)
+		if suffix == "temp" {
+			out = append(out, "applied_temperature", "actual_temperature")
+		} else if suffix == "temperature" {
+			out = append(out, "applied_temp", "actual_temp")
+		}
+	}
+	out = append(out, "applied_"+key, "actual_"+key, "applied_value")
+	return out
 }
 
 func lookupExecCode(vals map[string]float64) (float64, bool) {
@@ -1285,14 +1487,67 @@ func lookupExecCode(vals map[string]float64) (float64, bool) {
 	return 0, false
 }
 
-func lookupAppliedPressure(vals map[string]float64) (float64, bool) {
-	if v, ok := vals["applied_pressure"]; ok {
-		return v, true
+func lookupAppliedSetpoint(frame *protocol.DecodedFrame, sp setpointExpectation) (float64, bool) {
+	for _, key := range appliedKeyCandidates(sp.FieldKey) {
+		if v, ok := frame.Values[key]; ok {
+			return v, true
+		}
 	}
-	if v, ok := vals["applied_value"]; ok {
-		return v, true
+	if sp.AckSlotIndex > 0 && sp.AckSlotIndex < len(frame.Fields) {
+		f := frame.Fields[sp.AckSlotIndex]
+		if f.Key != "exec_code" && f.Key != "exec_result_code" {
+			return f.Value, true
+		}
 	}
 	return 0, false
+}
+
+func lookupReadbackValue(vals map[string]float64, sp setpointExpectation, customField string, isSingle bool) (float64, bool) {
+	if isSingle && customField != "" {
+		if v, ok := vals[customField]; ok {
+			return v, true
+		}
+	}
+	key := strings.ToLower(strings.TrimSpace(sp.FieldKey))
+	var candidates []string
+	if key == "pump_switch" {
+		candidates = append(candidates, "pump_running", "pump_switch", "pump_state")
+	} else if strings.HasPrefix(key, "target_") {
+		suffix := strings.TrimPrefix(key, "target_")
+		candidates = append(candidates, suffix, key, "actual_"+suffix)
+		if suffix == "temp" {
+			candidates = append(candidates, "temperature")
+		} else if suffix == "temperature" {
+			candidates = append(candidates, "temp")
+		}
+	} else {
+		candidates = append(candidates, key)
+	}
+	for _, c := range candidates {
+		if v, ok := vals[c]; ok {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+func snakeToCamel(s string) string {
+	parts := strings.Split(strings.TrimSpace(s), "_")
+	if len(parts) <= 1 {
+		return s
+	}
+	var b strings.Builder
+	b.WriteString(parts[0])
+	for _, p := range parts[1:] {
+		if p == "" {
+			continue
+		}
+		b.WriteString(strings.ToUpper(p[:1]))
+		if len(p) > 1 {
+			b.WriteString(p[1:])
+		}
+	}
+	return b.String()
 }
 
 func lookupNestedNum(m1, m2 map[string]any, keys ...string) (float64, bool) {
@@ -1365,6 +1620,10 @@ func numFromAny(v any) (float64, bool) {
 		return float64(n), true
 	case int64:
 		return float64(n), true
+	case string:
+		if p, err := strconv.ParseFloat(strings.TrimSpace(n), 64); err == nil {
+			return p, true
+		}
 	case bool:
 		if n {
 			return 1, true

@@ -1,6 +1,6 @@
 # ==============================================================================
-# 分散终端远程监控与无代码配置平台 (V2.0 Production Hardened)
-# Caddy 自动 HTTPS 云端可选配置
+# 分散终端远程监控与无代码配置平台 (v2.0.1 Production Hardened)
+# Caddy 自动 HTTPS 云端可选配置（脱敏日志 + /nocobase/ 仅管理员鉴权门禁）
 # ==============================================================================
 {
 	email {$ACME_EMAIL:ops@example.com}
@@ -8,6 +8,20 @@
 
 {$CLOUD_DOMAIN:localhost} {
 	encode zstd gzip
+
+	# 脱敏访问日志：剥离 URL 查询参数与敏感 Cookie / Authorization 头
+	log {
+		format filter {
+			wrap console
+			fields {
+				request>uri query {
+					replace REDACTED
+				}
+				request>headers>Cookie delete
+				request>headers>Authorization delete
+			}
+		}
+	}
 
 	header {
 		X-Content-Type-Options "nosniff"
@@ -21,7 +35,7 @@
 		respond `{"status":"ok","service":"caddy-web-proxy"}` 200
 	}
 
-	# 1. Go 协议网关 REST API & 1秒实时 WebSocket（强制剥离客户端伪造 X-User-Account）
+	# 1. Go 协议网关 REST API & WebSocket（剥离伪造 X-User-Account）
 	handle /api/v1/* {
 		reverse_proxy iot-gateway:8090 {
 			header_up -X-User-Account
@@ -34,13 +48,18 @@
 		}
 	}
 
-	# 2. NocoBase 1.6.15 社区版底座（容器内 :80）
-	redir /nocobase /nocobase/ 301
-	handle /nocobase/* {
+	# 2. NocoBase 1.6.15 (AGPL-3.0) 强制仅管理员可访问（forward_auth 校验 /api/v1/auth/verify-admin）
+	handle /nocobase* {
+		forward_auth iot-gateway:8090 {
+			uri /api/v1/auth/verify-admin
+			header_up -X-User-Account
+		}
+		@nocobaseRoot path /nocobase
+		redir @nocobaseRoot /nocobase/ 301
 		reverse_proxy nocobase-app:80
 	}
 
-	# 3. 本地离线 GIS 地图瓦片静态分发（禁止暴露 .mjs 脚本，且越界 fallback 不设 30 天长缓存）
+	# 3. 本地离线 GIS 地图瓦片静态分发
 	@blockedTiles path /tiles/*.mjs /tiles/*.js /tiles/*.sh /tiles/.*
 	handle @blockedTiles {
 		respond 404

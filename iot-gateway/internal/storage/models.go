@@ -15,6 +15,16 @@ const (
 	PolicyHighFreq = "high_freq"
 )
 
+// IngestStats exposes exact per-frame ingestion accounting for 100% stress reconciliation (#8).
+type IngestStats struct {
+	TotalFramesReceived int64 `json:"totalFramesReceived"`
+	PersistedRows       int64 `json:"persistedRows"`
+	ThrottledByPolicy   int64 `json:"throttledByPolicy"`
+	WALQueued           int64 `json:"walQueued"`
+	FailedFrames        int64 `json:"failedFrames"`
+	InFlightQueue       int   `json:"inFlightQueue"`
+}
+
 // StoragePolicy defines per-table decoupled persistence rules (supporting combined periodic + onChange + onAlarm).
 type StoragePolicy struct {
 	Mode                  string             `json:"mode"`                  // periodic | on_change | on_alarm | high_freq

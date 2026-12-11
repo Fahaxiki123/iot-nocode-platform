@@ -1,9 +1,11 @@
 {
   "$schema": "https://docs.nocobase.com/schemas/acl-roles-v1.6.json",
   "meta": {
-    "platform": "分散终端远程监控与无代码配置平台 V2.0",
+    "platform": "分散终端远程监控与无代码配置平台 V2.0.1",
     "nocobaseVersion": "1.6.15",
     "license": "AGPL-3.0",
+    "ingressGate": "Nginx auth_request /_auth_admin -> GET /api/v1/auth/verify-admin (200 only for authenticated global_admin; 401/403 otherwise). Non-admin NocoBase UI login remains locked until full Docker container RBAC verification completes.",
+    "dbRoleRestriction": "nocobase_user has REVOKE ALL on public.iot_users, public.iot_site_permissions, public.command_logs, and public.frame_anomaly_logs.",
     "authTableSeparation": "NocoBase 使用其自身管理的 public.users / public.roles 系统表；IoT 平台网关与统一 Web 门户使用独立的 public.iot_users (PBKDF2-SHA256) 与 public.iot_site_permissions，双方共库无任何表结构冲突。",
     "description": "基于站点组 (site_group = SITE_GROUP_A / SITE_GROUP_B) 的多角色行级数据隔离配置，与 PostgreSQL iot_site_permissions 表、iot_app FORCE RLS 策略及 Web Portal 服务端会话保持 100% 同口径隔离。"
   },

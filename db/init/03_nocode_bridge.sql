@@ -917,7 +917,7 @@ CREATE POLICY rls_command_logs_app_isolation ON public.command_logs
 
 DROP POLICY IF EXISTS rls_command_logs_service_access ON public.command_logs;
 CREATE POLICY rls_command_logs_service_access ON public.command_logs
-    FOR ALL TO iot_ingestor, nocobase_user, iot_migrator
+    FOR ALL TO iot_ingestor, iot_migrator
     USING (true) WITH CHECK (true);
 
 -- =============================================================================

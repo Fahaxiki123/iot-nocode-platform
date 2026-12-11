@@ -823,11 +823,14 @@ async function runSuite() {
       assert.ok(termA.data.terminals.length > 0 && termA.data.terminals.every((t) => t.siteGroup === 'SITE_GROUP_A'));
       assert.ok(termB.data.terminals.length > 0 && termB.data.terminals.every((t) => t.siteGroup === 'SITE_GROUP_B'));
 
-      const targetBAddr = termB.data.terminals[0].deviceAddr;
+      const targetB = termB.data.terminals[0];
       const crossCtrl = await apiCall(baseUrl, '/api/v1/commands/send', {
         method: 'POST',
         token: siteAToken,
-        body: { deviceAddr: targetBAddr, params: { pumpSwitch: 0 } },
+        body: {
+          deviceAddr: targetB.deviceAddr,
+          params: targetB.protocolVersion === '10+4N' ? { pumpSwitch: 0 } : { pumpSwitch: 0, targetPressure: 0.45 },
+        },
       });
       assert.equal(crossCtrl.status, 403);
 
@@ -841,7 +844,10 @@ async function runSuite() {
       const blindCtrl = await apiCall(baseUrl, '/api/v1/commands/send', {
         method: 'POST',
         token: adminToken,
-        body: { deviceAddr: offlineTarget.deviceAddr, params: { pumpSwitch: 1 } },
+        body: {
+          deviceAddr: offlineTarget.deviceAddr,
+          params: offlineTarget.protocolVersion === '10+4N' ? { pumpSwitch: 1 } : { pumpSwitch: 1, targetPressure: 0.45 },
+        },
       });
       assert.equal(blindCtrl.status, 409);
 

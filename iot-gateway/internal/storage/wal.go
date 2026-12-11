@@ -182,7 +182,7 @@ func (w *DiskWAL) Replay(handler func(rec WALRecord) (permanentReject bool, err 
 		return 0, int(w.count.Load()), openErr
 	}
 
-	var records []WALRecord
+	var rawLines []string
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for sc.Scan() {
@@ -190,16 +190,7 @@ func (w *DiskWAL) Replay(handler func(rec WALRecord) (permanentReject bool, err 
 		if raw == "" {
 			continue
 		}
-		var rec WALRecord
-		if uErr := json.Unmarshal([]byte(raw), &rec); uErr != nil {
-			_ = w.appendQuarantineLocked(quarantineEntry{
-				QuarantinedAt: time.Now().UTC(),
-				Reason:        "corrupt_jsonl_line: " + uErr.Error(),
-				RawLine:       raw,
-			})
-			continue
-		}
-		records = append(records, rec)
+		rawLines = append(rawLines, raw)
 	}
 	scanErr := sc.Err()
 	_ = f.Close()
@@ -209,6 +200,36 @@ func (w *DiskWAL) Replay(handler func(rec WALRecord) (permanentReject bool, err 
 		w.writeErrors.Add(1)
 		w.lastError = "wal scan error: " + scanErr.Error()
 		return 0, int(w.count.Load()), scanErr
+	}
+
+	var records []WALRecord
+	for i, raw := range rawLines {
+		var rec WALRecord
+		if uErr := json.Unmarshal([]byte(raw), &rec); uErr != nil {
+			// Sync-first quarantine invariant (#6): NEVER remove/discard a corrupt line unless quarantine write+sync succeeded!
+			if qErr := w.appendQuarantineLocked(quarantineEntry{
+				QuarantinedAt: time.Now().UTC(),
+				Reason:        "corrupt_jsonl_line: " + uErr.Error(),
+				RawLine:       raw,
+			}); qErr != nil {
+				if i > 0 {
+					// Preserve this corrupt line + all unread lines + already parsed valid records cleanly.
+					keptRaw := make([]string, 0, len(records)+len(rawLines)-i)
+					for _, validRec := range records {
+						if b, mErr := json.Marshal(validRec); mErr == nil {
+							keptRaw = append(keptRaw, string(b))
+						}
+					}
+					keptRaw = append(keptRaw, rawLines[i:]...)
+					_ = w.rewriteRawLinesLocked(keptRaw)
+					return 0, len(keptRaw), qErr
+				}
+				w.count.Store(int64(len(rawLines)))
+				return 0, len(rawLines), qErr
+			}
+			continue
+		}
+		records = append(records, rec)
 	}
 
 	if len(records) == 0 {
@@ -238,12 +259,18 @@ func (w *DiskWAL) Replay(handler func(rec WALRecord) (permanentReject bool, err 
 		}
 
 		if permReject {
-			// Quarantine permanent SQL data/constraint poisoned record so it doesn't block all subsequent valid data
-			_ = w.appendQuarantineLocked(quarantineEntry{
+			// Sync-first quarantine invariant (#6): persist to wal_quarantine.jsonl BEFORE removing from wal_buffer.jsonl!
+			if qErr := w.appendQuarantineLocked(quarantineEntry{
 				QuarantinedAt: time.Now().UTC(),
 				Reason:        "permanent_db_reject: " + hErr.Error(),
 				Record:        rec,
-			})
+			}); qErr != nil {
+				kept := records[idx:]
+				if rwErr := w.rewriteLocked(kept); rwErr != nil {
+					return replayed, len(kept), rwErr
+				}
+				return replayed, len(kept), qErr
+			}
 			continue
 		}
 
@@ -378,6 +405,60 @@ func (w *DiskWAL) rewriteLocked(records []WALRecord) error {
 	return nil
 }
 
+func (w *DiskWAL) rewriteRawLinesLocked(lines []string) error {
+	tmpPath := w.filePath + ".tmp"
+	tf, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		w.writeErrors.Add(1)
+		w.lastError = err.Error()
+		return err
+	}
+	bw := bufio.NewWriter(tf)
+	for _, line := range lines {
+		if _, wErr := bw.WriteString(line); wErr != nil {
+			_ = tf.Close()
+			_ = os.Remove(tmpPath)
+			w.writeErrors.Add(1)
+			w.lastError = wErr.Error()
+			return wErr
+		}
+		if bErr := bw.WriteByte('\n'); bErr != nil {
+			_ = tf.Close()
+			_ = os.Remove(tmpPath)
+			w.writeErrors.Add(1)
+			w.lastError = bErr.Error()
+			return bErr
+		}
+	}
+	if fErr := bw.Flush(); fErr != nil {
+		_ = tf.Close()
+		_ = os.Remove(tmpPath)
+		w.writeErrors.Add(1)
+		w.lastError = fErr.Error()
+		return fErr
+	}
+	if sErr := tf.Sync(); sErr != nil {
+		_ = tf.Close()
+		_ = os.Remove(tmpPath)
+		w.writeErrors.Add(1)
+		w.lastError = sErr.Error()
+		return sErr
+	}
+	if cErr := tf.Close(); cErr != nil {
+		_ = os.Remove(tmpPath)
+		w.writeErrors.Add(1)
+		w.lastError = cErr.Error()
+		return cErr
+	}
+	if rErr := os.Rename(tmpPath, w.filePath); rErr != nil {
+		w.writeErrors.Add(1)
+		w.lastError = rErr.Error()
+		return rErr
+	}
+	w.count.Store(int64(len(lines)))
+	return nil
+}
+
 func (w *DiskWAL) evictOldestToQuarantineLocked(dropCount int) {
 	f, err := os.Open(w.filePath)
 	if err != nil {
@@ -387,6 +468,7 @@ func (w *DiskWAL) evictOldestToQuarantineLocked(dropCount int) {
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	idx := 0
+	quarantineFailed := false
 	for sc.Scan() {
 		raw := strings.TrimSpace(sc.Text())
 		if raw == "" {
@@ -394,28 +476,34 @@ func (w *DiskWAL) evictOldestToQuarantineLocked(dropCount int) {
 		}
 		idx++
 		if idx <= dropCount {
-			w.droppedEvicted.Add(1)
-			_ = w.appendQuarantineLocked(quarantineEntry{
+			if qErr := w.appendQuarantineLocked(quarantineEntry{
 				QuarantinedAt: time.Now().UTC(),
 				Reason:        "max_capacity_evicted",
 				RawLine:       raw,
-			})
+			}); qErr != nil {
+				quarantineFailed = true
+				break
+			}
+			w.droppedEvicted.Add(1)
 			continue
 		}
 		var rec WALRecord
 		if uErr := json.Unmarshal([]byte(raw), &rec); uErr == nil {
 			kept = append(kept, rec)
 		} else {
-			_ = w.appendQuarantineLocked(quarantineEntry{
+			if qErr := w.appendQuarantineLocked(quarantineEntry{
 				QuarantinedAt: time.Now().UTC(),
 				Reason:        "corrupt_jsonl_line: " + uErr.Error(),
 				RawLine:       raw,
-			})
+			}); qErr != nil {
+				quarantineFailed = true
+				break
+			}
 		}
 	}
 	scanErr := sc.Err()
 	_ = f.Close()
-	if scanErr == nil {
+	if scanErr == nil && !quarantineFailed {
 		_ = w.rewriteLocked(kept)
 	}
 }
@@ -423,6 +511,8 @@ func (w *DiskWAL) evictOldestToQuarantineLocked(dropCount int) {
 func (w *DiskWAL) appendQuarantineLocked(entry quarantineEntry) error {
 	b, err := json.Marshal(entry)
 	if err != nil {
+		w.writeErrors.Add(1)
+		w.lastError = err.Error()
 		return err
 	}
 	b = append(b, '\n')
@@ -436,12 +526,18 @@ func (w *DiskWAL) appendQuarantineLocked(entry quarantineEntry) error {
 	sErr := qf.Sync()
 	cErr := qf.Close()
 	if wErr != nil {
+		w.writeErrors.Add(1)
+		w.lastError = wErr.Error()
 		return wErr
 	}
 	if sErr != nil {
+		w.writeErrors.Add(1)
+		w.lastError = sErr.Error()
 		return sErr
 	}
 	if cErr != nil {
+		w.writeErrors.Add(1)
+		w.lastError = cErr.Error()
 		return cErr
 	}
 	w.quarantinedCount.Add(1)

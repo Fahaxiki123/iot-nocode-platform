@@ -60,17 +60,25 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// 1. V2.0 Golden Dual-Protocol Template Registry (10+4N & 14+4N)
+	// 1. V2.0.1 Golden Dual-Protocol Template Registry (10+4N & 14+4N)
 	registry := protocol.NewDefaultRegistry()
 
-	// 2. PBKDF2-SHA256 Authentication & Server-Side Session Manager
-	authMgr := auth.NewManager(time.Duration(sessionTTLHours) * time.Hour)
+	// 2. Role-Separated PostgreSQL Config & Fail-Closed PBKDF2-SHA256 Authentication Manager (#5)
+	pgConfigs := storage.ResolveMultiRolePGConfigsFromEnv()
+	pgConfigured := pgConfigs.App.Enabled || pgConfigs.Ingest.Enabled || pgConfigs.Migrator.Enabled
+	prodMode := strings.EqualFold(strings.TrimSpace(os.Getenv("APP_ENV")), "production")
+	allowDemoCreds := !prodMode || strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_DEMO_CREDENTIALS")), "true")
+	authMgr := auth.NewManagerWithOptions(auth.ManagerOptions{
+		SessionTTL:           time.Duration(sessionTTLHours) * time.Hour,
+		EmptyUntilDBSynced:   pgConfigured || prodMode,
+		ProductionMode:       prodMode,
+		AllowDemoCredentials: allowDemoCreds,
+	})
 
 	// 3. 1-Second Realtime Snapshot Hub (200+ terminals + RBAC site-group broadcaster + nullable GPS)
 	hub := snapshot.NewHub(time.Duration(offlineSec) * time.Second)
 
 	// 4. Role-Separated PostgreSQL 16 (iot_app / iot_ingestor / iot_migrator) + Controlled No-Code DDL + Durable WAL Manager
-	pgConfigs := storage.ResolveMultiRolePGConfigsFromEnv()
 	store, err := storage.NewManager(storage.ManagerConfig{
 		PGConfigs:         pgConfigs,
 		WALPath:           walPath,
@@ -181,6 +189,7 @@ func main() {
 				}
 			}
 
+			projectedVals := store.ProjectMappedAliases(frame.TemplateID, frame.CmdHex, frame.Values)
 			liveSnap := hub.ApplyTelemetryIngest(
 				frame.DeviceAddr,
 				frame.VersionType,
@@ -188,7 +197,7 @@ func main() {
 				frame.SeqID,
 				meta.Transport,
 				meta.SessionID,
-				frame.Values,
+				projectedVals,
 				frame.GPS.HasGPS,
 				frame.GPS.WGS84Lon,
 				frame.GPS.WGS84Lat,
@@ -222,8 +231,8 @@ func main() {
 		log.Fatalf("[iot-gateway] failed to start HTTP/WS API %s: %v", httpAddr, err)
 	}
 
-	log.Printf("[iot-gateway] V2.0 running | HTTP/WS=%s | TCP+UDP=%s | PGConfigured=%v (app=%s,ingest=%s,ddl=%s) | WAL=%s | PublicDir=%s | AllowedCIDRs=%v",
-		httpAddr, ingressAddr, store.PGEnabled(), pgConfigs.App.User, pgConfigs.Ingest.User, pgConfigs.Migrator.User, walPath, publicDir, guard.AllowedCIDRs())
+	log.Printf("[iot-gateway] V2.0.1 running | HTTP/WS=%s | TCP+UDP=%s | PGConfigured=%v (app=%s,ingest=%s,ddl=%s) | FailClosedAuth=%v | ProdMode=%v | WAL=%s | PublicDir=%s | AllowedCIDRs=%v",
+		httpAddr, ingressAddr, store.PGEnabled(), pgConfigs.App.User, pgConfigs.Ingest.User, pgConfigs.Migrator.User, pgConfigured || prodMode, prodMode, walPath, publicDir, guard.AllowedCIDRs())
 
 	<-ctx.Done()
 	log.Printf("[iot-gateway] shutting down cleanly...")

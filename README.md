@@ -1,23 +1,23 @@
-# 分散终端远程监控与无代码配置平台（V2.0 生产加固版）
+# 分散终端远程监控与无代码配置平台（V2.0.1 生产加固版）
 
-面向分散现场终端（4G 通讯模块 + LAN 口）的远程数据集中存取、无代码数据库、浅色企业级双模式工作台与离线 GIS 地图监控平台。
+面向分散现场终端（4G 通讯模块 + LAN 口）的远程数据集中存取、无代码数据库、100% 模板驱动动态控制、浅色企业级双模式工作台与离线 GIS 地图监控平台。
 
 ---
 
 ## 一、核心架构与四容器职责分工
 
-| 模块 / 容器 | 技术组件与开源协议 | 默认监听（默认仅绑定 `127.0.0.1`） | 核心职责与 V2.0 安全边界 |
+| 模块 / 容器 | 技术组件与开源协议 | 默认监听（默认仅绑定 `127.0.0.1`） | 核心职责与 V2.0.1 安全边界 |
 | :--- | :--- | :--- | :--- |
-| **协议网关服务** (`iot-gateway`) | Go 1.23 标准库单服务 | TCP & UDP `127.0.0.1:9100` / HTTP `127.0.0.1:8090` | 双协议接入（`14+4N` 与 `10+4N`）、按终端绑定模板路由、500ms 半帧超时滑动恢复、连接会话纪元 (`sessionID`) 隔离、严格回执容差核对（`exec_code == 1` 且 `±0.02 MPa`）、PBKDF2 密码会话鉴权、`record_uid` 幂等 WAL 断库补写与坏行隔离 |
-| **统一关系与时序主库** (`postgres-db`) | PostgreSQL 16 (`postgres:16-alpine`) | `127.0.0.1:5432`（本地原生开发默认 `:15432`） | 最小权限角色分离：`iot_migrator`（表所有者/受控无代码 DDL）、`iot_ingestor`（遥测批量入库）、`iot_app`（严格受 `FORCE ROW LEVEL SECURITY` 行级站点隔离约束）、`nocobase_user`（独立连接角色，与 `public.iot_users` 零表名冲突）；原生按月分区 + 180 天保留调度 |
-| **无代码数据底座** (`nocobase-app`) | NocoBase `1.6.15` 社区版 (**AGPL-3.0**) | 容器内 `:80`（经 `/nocobase/` 统一代理） | 直连同一 PostgreSQL 16 主库（无需外部数据源商业插件），提供多表关联管理与扩展表单 |
-| **统一企业工作台** (`web-portal` + `web-proxy`) | Vue 3 浅色企业工作台 + Nginx `1.27` / Caddy | `http://127.0.0.1:8080` (`:8443` HTTPS) | 统一单入口分发 `/`（运行总览 / 工艺画面 / 地图分布 / 数据与台账 / 系统接入设置）、`/api/v1/`（剥离客户端伪造头）、`/ws/realtime`、`/nocobase/` 及 `/tiles/` 本地离线地图瓦片 |
+| **协议网关服务** (`iot-gateway`) | Go 1.23 标准库单服务 | TCP & UDP `127.0.0.1:9100` / HTTP `127.0.0.1:8090` | 双协议多候选解析（`14+4N` 与 `10+4N`，完整解决 `0x002E=46B` 地址/帧长碰撞）、500ms 半帧超时滑动恢复、**100% 模板驱动动态控制校验（零隐式槽位补全）**、单调终态回执锁与容差核对、Cookie/Bearer-Only WebSocket（禁用 `?token=` 并支持登出/停用即时踢线）、`/api/v1/auth/verify-admin` 管理员门禁、逐帧精确入库记账 (`ingestStats`) 与 `record_uid` 幂等 WAL |
+| **统一关系与时序主库** (`postgres-db`) | PostgreSQL 16 (`postgres:16-alpine`) | `127.0.0.1:5432`（本地原生开发默认 `:15432`） | `.env` 环境变量统一注入最小权限角色口令（生产模式禁止弱口令）：`iot_migrator`（表所有者/受控无代码 DDL）、`iot_ingestor`（遥测入库）、`iot_app`（严格 `FORCE ROW LEVEL SECURITY` 行级站点隔离）、`nocobase_user`（已显式收回 `iot_users` / `iot_site_permissions` / `command_logs` / `frame_anomaly_logs` 权限）；原生按月分区 + `v1.2 → v2.0.1` 幂等原地升级迁移脚本 |
+| **无代码数据底座** (`nocobase-app`) | NocoBase `1.6.15` 社区版 (**AGPL-3.0**) | 容器内 `:80`（经 `/nocobase/` 管理员门禁代理） | 直连同一 PostgreSQL 16 主库（无需外部数据源商业插件），仅允许已认证的 `global_admin` 通过反向代理访问 |
+| **统一企业工作台** (`web-portal` + `web-proxy`) | Vue 3 浅色企业工作台 + Nginx `1.27` / Caddy | `http://127.0.0.1:8080` + **`https://127.0.0.1:8443`** | 统一单入口分发 `/`（零硬编码按钮的动态模板控制工作台）、`/api/v1/`（剥离 `X-User-Account`）、`/ws/realtime`（不记录 URL 查询参数防日志泄密）、`/nocobase/`（`auth_request /api/v1/auth/verify-admin` 强制管理员鉴权）及 `/tiles/` 离线地图瓦片 |
 
 ---
 
-## 二、预置登录账号（PBKDF2-SHA256 服务端会话鉴权）
+## 二、预置登录账号（PBKDF2-SHA256 服务端会话与 WS 即时吊销）
 
-平台启用真实服务端密码登录（`POST /api/v1/auth/login`，签发 `HttpOnly; SameSite=Lax` 会话 Cookie `iot_session` 与 Bearer Token），**完全不信任任何客户端伪造的 `X-User-Account` 或 URL 账号参数**。
+平台启用真实服务端密码登录（`POST /api/v1/auth/login`，签发 `HttpOnly; SameSite=Lax` 会话 Cookie `iot_session` 与 Bearer Token），**完全不信任任何客户端伪造的 `X-User-Account` 或 URL 账号参数**；WebSocket `/ws/realtime` **禁用 `?token=` URL 传参**（仅认 Cookie / Bearer），并在用户登出、停用或变更权限后即时主动踢线。生产模式（`APP_ENV=production`）下若未将 `ALLOW_DEMO_CREDENTIALS=false` 或未替换初始角色口令，启动将强制 fail-fast 报错。
 
 | 账号 (`account`) | 初始密码（上线前请修改） | 站点数据权限范围 | 远程控制权限 | 无代码改表/改协议权限 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -70,7 +70,10 @@ node simulator/local_all_in_one_dev.mjs
 # 运行 V2.0 全套协议四场景 + 502B残帧超时 + 0.48/0.15容差拦截 + 会话隔离 + 分页全量导出 E2E 验收
 node simulator/test_4_scenarios.mjs
 
-# 运行 200 条真实独立 TCP 长连接 + UDP 10+4N 混合并发压测
+# 运行 V2.0.1 三类设备模板驱动控制 + 0x002E共存 + WS即时吊销 + 映射别名实时投影 + 改列类型拦截验收
+node simulator/test_v201_acceptance.mjs
+
+# 运行 200 条真实独立 TCP 长连接 + >=200 终端 WS 快照 + 880 帧逐帧会计对账压测
 node simulator/bench_200_terminals.mjs
 ```
 
@@ -78,9 +81,22 @@ node simulator/bench_200_terminals.mjs
 
 ```bash
 cp .env.example .env
-# 上云前务必修改 .env 中的数据库角色强口令、SESSION_SECRET、NOCOBASE_APP_KEY 与 ALLOWED_CIDRS 专网白名单
+# 上云前务必修改 .env 中的单源数据库角色强口令 (IOT_*_DB_PASSWORD)、SESSION_SECRET、NOCOBASE_APP_KEY 与 ALLOWED_CIDRS 专网白名单
+# 可将正式证书挂载至 deploy/nginx/certs/{fullchain,privkey}.pem；未挂载时 web-proxy 自动生成自签回退证书启用 :8443 HTTPS
 docker compose up -d --build
 docker compose ps
+```
+
+### 方式 D：存量 `v1.2 → v2.0.1` 幂等原地升级（保留全部历史数据、自定义表与模板）
+
+```powershell
+# Windows 原生 PG16（可重复执行，完全幂等，自动归档旧 public.users 至 legacy_v1_2_users_backup）
+powershell -ExecutionPolicy Bypass -File db\migrations\apply_upgrade.ps1 -PgHost 127.0.0.1 -PgPort 15432 -DbName iot_platform
+```
+
+```bash
+# Linux / Docker Compose
+bash db/migrations/apply_upgrade.sh
 ```
 
 ---
@@ -92,10 +108,14 @@ docker compose ps
 ### 1. 基础成帧、校验与安全恢复规则
 - **帧头 / 帧尾 / 字节序**：固定帧头 `AA 55`（2B），固定帧尾 `55 AA`（2B），默认全字段小端序（`uint16_le` / `uint32_le` / `float32_le`）。
 - **CRC16-MODBUS**：多项式 `0xA001`、初值 `0xFFFF`，覆盖 `Header` 至 `Data` 末尾（`frame[0 .. FrameLen-5]`），小端 2 字节存放。
-- **严谨回执核对口径（`#4, #5, #7`）**：
-  - 新版 `14+4N`（`0x0101` 下发 → 配对 `0x8101` 回执）：**仅当同一连接会话 `sessionID` + 相同 `SeqID` + 配对回执命令 `0x8101` + `exec_code == 1` + 设定值容差 `|applied_pressure - target_pressure| <= 0.02 MPa` 全部满足时**，才标定为 **`已生效` (`applied_confirmed`)**；若返回 `0.15 MPa` 而目标为 `0.48 MPa`，严格标为 **`回读值不符` (`readback_mismatch`)**；断线重连后立即中止旧会话重试（`session_disconnected`）。
+- **100% 模板驱动控制与零隐式补全（`V2.0.1`）**：
+  - **纯监测只读传感器**（模板未声明任何 `downlink` 命令）：前端零控制按钮、显示只读提示；API 强发返回 `HTTP 400` 且 **0 字节**触网。
+  - **单槽独立设定/开关设备**（如 1 槽温度设定 `0x0103` `[-40..80°C]` 或 1 槽开关 `0x0102`）：严格校验数据类型、`[min, max]` 与 `enumLabels`，仅编码并发送该 1 个槽位（`14+4×1=18B` 或 `10+4×1=14B`），越界返回 `HTTP 400` 且 0 字节触网。
+  - **多槽组合控制板**（如 `0x0101` `[pump_switch, target_pressure]`）：前端组合表单强制明确选择开关状态与填写全部数值，网关拒绝任何缺失槽位的请求（`HTTP 400` + 0 字节），绝不隐式默认填 `pump_switch=1` 误启停机设备。
+- **严谨回执核对与单调终态锁（`#4, #5, #7`）**：
+  - 新版 `14+4N`（下发 → 配对回执，如 `0x0101 → 0x8101` / `0x0103 → 0x8103`）：**仅当同一连接会话 `sessionID` + 相同 `SeqID` + 配对回执命令 + `exec_code == 1` + 设定值容差全部满足时**，才标定为 **`已生效` (`applied_confirmed`)**；已进入终态的指令受单调锁保护，永不因并发回调或日志同步回退为 `pending`；断线重连后立即中止旧会话重试（`session_disconnected`）。
   - 旧版 `10+4N`（`0x0102` 下发）：**仅支持开关启停 (`pump_switch`)，不支持远程设压**（请求设压返回 HTTP `400 CAPABILITY_UNSUPPORTED`）；仅在下发时刻之后收到匹配开关状态的新上报帧时标 **`当前值已核对` (`verified_readback`)**。
-- **1 字节滑动与 500ms 半帧超时解锁（`#10`）**：非法帧长（`<14`、`>512`、非 `14+4N`）、帧尾失配、CRC 失败、`NaN/±Inf` 畸形浮点或**超过 `500ms` 仍未收齐的合法帧长残帧（记 `incomplete_frame_timeout`）**，均立即记录 `/api/v1/anomalies` 并向右滑动 1 字节重同步，绝不卡死后续正常帧。
+- **多候选拆帧、1 字节滑动与 500ms 半帧超时解锁（`#10` + `0x002E` 共存）**：当存量 `10+4N` 设备地址恰好等于 `14+4N` 合法帧长（如 `0x002E == 46B`）时，TCP/UDP 双候选评估引擎同时校验两条路径，确保两者共存零误切；非法帧长、帧尾失配、CRC 失败、`NaN/±Inf` 畸形浮点或超过 `500ms` 的残帧（`incomplete_frame_timeout`），均立即记录 `/api/v1/anomalies` 并向右滑动 1 字节重同步。
 
 ### 2. 标准十六进制联调样例
 
@@ -132,8 +152,10 @@ AA 55 03 02 02 00 66 66 DE 41 EC 51 B8 3E 9A 99 C1 41 01 00 00 00 85 BD 55 AA
   ```bash
   sudo ALLOWED_CIDRS="10.64.0.0/16,127.0.0.0/8" bash deploy/security/cloud_firewall_allowlist.sh
   ```
-- **一致性备份与停服务安全恢复**（支持 Docker 卷 `nocobase_storage` 与原生 PostgreSQL 16 双模式，恢复前自动先停网关防冲刷 WAL，强制校验无 BOM `MANIFEST_SHA256.txt`）：
+- **零明文备份与隔离预演库原子恢复（`V2.0.1`）**：
+  - 备份快照在独立子目录 `backup_<timestamp>_<rand>` 生成（失败仅清理本次新建子目录，绝不误删父目录）；**严禁打包明文 `.env`**，默认输出脱敏 `.env.redacted`，设置 `BACKUP_PASSPHRASE` 时额外生成 OpenSSL AES-256-CBC PBKDF2 加密 `.env.enc`；支持 `-Compress` 生成 `.sql.gz` 并统一写入无 BOM `MANIFEST_SHA256.txt`。
+  - 恢复脚本支持目录 / `.tar` / `.tar.gz` 与 `.sql` / `.sql.gz`，先校验 `MANIFEST_SHA256.txt`，再于**隔离临时库 `<DbName>_restore_staging`** 内完整恢复并校验 `iot_schema_meta.init_complete = true` 与表数量；**若预演失败则自动回滚临时库，原主库与 WAL 零损伤**；仅预演 100% 通过后才停网关执行原子 `ALTER DATABASE RENAME` 切换并替换 WAL 与存储卷：
   ```powershell
-  powershell -ExecutionPolicy Bypass -File deploy\ops\backup.ps1
+  powershell -ExecutionPolicy Bypass -File deploy\ops\backup.ps1 -Compress
   powershell -ExecutionPolicy Bypass -File deploy\ops\restore.ps1 -SnapshotDir <snapshot_path>
   ```
