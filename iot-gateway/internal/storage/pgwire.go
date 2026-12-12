@@ -27,12 +27,15 @@ import (
 
 // PGConfig holds connection parameters for one PostgreSQL 16 role.
 type PGConfig struct {
-	Host     string
-	Port     int
-	User     string
-	Password string
-	Database string
-	Enabled  bool
+	Host        string
+	Port        int
+	User        string
+	Password    string
+	Database    string
+	Enabled     bool
+	SSLMode     string
+	SSLRootCert string
+	configErr   error
 }
 
 // MultiRolePGConfigs separates migrator/owner DDL, background telemetry ingestor, and RLS-enforced app query roles (#3).
@@ -52,9 +55,7 @@ func ResolveMultiRolePGConfigsFromEnv() MultiRolePGConfigs {
 	parseOverride := func(dsnKeys []string, userKey, passKey, defaultRoleUser, defaultRolePass string) PGConfig {
 		for _, k := range dsnKeys {
 			if raw := strings.TrimSpace(os.Getenv(k)); raw != "" {
-				if parsed, err := ParsePGDSN(raw); err == nil {
-					return parsed
-				}
+				return pgConfigFromDSN(raw)
 			}
 		}
 		if !base.Enabled {
@@ -89,9 +90,7 @@ func ResolveMultiRolePGConfigsFromEnv() MultiRolePGConfigs {
 func ResolvePGConfigFromEnv() PGConfig {
 	for _, key := range []string{"DATABASE_URL", "PG_DSN", "POSTGRES_URL"} {
 		if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
-			if cfg, err := ParsePGDSN(raw); err == nil {
-				return cfg
-			}
+			return pgConfigFromDSN(raw)
 		}
 	}
 	host := firstEnv("DB_HOST", "POSTGRES_HOST", "PGHOST")
@@ -114,12 +113,14 @@ func ResolvePGConfigFromEnv() PGConfig {
 		db = "iot_platform"
 	}
 	return PGConfig{
-		Host:     host,
-		Port:     port,
-		User:     user,
-		Password: pass,
-		Database: db,
-		Enabled:  true,
+		SSLMode:     firstEnv("DB_SSLMODE", "PGSSLMODE"),
+		SSLRootCert: firstEnv("DB_SSLROOTCERT", "PGSSLROOTCERT"),
+		Host:        host,
+		Port:        port,
+		User:        user,
+		Password:    pass,
+		Database:    db,
+		Enabled:     true,
 	}
 }
 
@@ -135,8 +136,14 @@ func ParsePGDSN(dsn string) (PGConfig, error) {
 	}
 
 	if rest != "" {
+		var opts url.Values
 		// Split authority+path from ?query BEFORE '#' can be misinterpreted as a URL fragment!
 		if qIdx := strings.LastIndexByte(rest, '?'); qIdx >= 0 && !strings.Contains(rest[qIdx:], "@") {
+			var err error
+			opts, err = url.ParseQuery(rest[qIdx+1:])
+			if err != nil || len(opts["sslmode"]) > 1 || len(opts["sslrootcert"]) > 1 {
+				return PGConfig{}, errors.New("invalid postgres URL options")
+			}
 			rest = rest[:qIdx]
 		}
 		user := "postgres"
@@ -188,12 +195,14 @@ func ParsePGDSN(dsn string) (PGConfig, error) {
 			return PGConfig{}, errors.New("missing host in postgres URL")
 		}
 		return PGConfig{
-			Host:     host,
-			Port:     port,
-			User:     user,
-			Password: pass,
-			Database: db,
-			Enabled:  true,
+			SSLMode:     opts.Get("sslmode"),
+			SSLRootCert: opts.Get("sslrootcert"),
+			Host:        host,
+			Port:        port,
+			User:        user,
+			Password:    pass,
+			Database:    db,
+			Enabled:     true,
 		}, nil
 	}
 
@@ -215,6 +224,10 @@ func ParsePGDSN(dsn string) (PGConfig, error) {
 			cfg.User = val
 		case "password":
 			cfg.Password = val
+		case "sslmode":
+			cfg.SSLMode = val
+		case "sslrootcert":
+			cfg.SSLRootCert = val
 		case "dbname", "database":
 			cfg.Database = val
 		}
@@ -566,11 +579,31 @@ type pgConn struct {
 }
 
 func dialPGConn(ctx context.Context, cfg PGConfig) (*pgConn, error) {
+	if cfg.configErr != nil {
+		return nil, cfg.configErr
+	}
+	tlsConfig, err := cfg.tlsConfig()
+	if err != nil {
+		return nil, err
+	}
 	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
 	dialer := net.Dialer{Timeout: 4 * time.Second}
 	nc, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	_ = nc.SetDeadline(deadline)
+	if tlsConfig != nil {
+		secure, err := pgStartTLS(ctx, nc, tlsConfig)
+		if err != nil {
+			_ = nc.Close()
+			return nil, err
+		}
+		nc = secure
 	}
 	c := &pgConn{
 		netConn: nc,
@@ -580,12 +613,14 @@ func dialPGConn(ctx context.Context, cfg PGConfig) (*pgConn, error) {
 		_ = nc.Close()
 		return nil, err
 	}
+	_ = nc.SetDeadline(time.Time{})
 	return c, nil
 }
 
 func (c *pgConn) close() error {
 	c.broken = true
 	if c.netConn != nil {
+		_ = c.netConn.SetWriteDeadline(time.Now().Add(time.Second))
 		_, _ = c.netConn.Write([]byte{'X', 0, 0, 0, 4})
 		return c.netConn.Close()
 	}
@@ -593,9 +628,6 @@ func (c *pgConn) close() error {
 }
 
 func (c *pgConn) handshake(cfg PGConfig) error {
-	_ = c.netConn.SetDeadline(time.Now().Add(8 * time.Second))
-	defer func() { _ = c.netConn.SetDeadline(time.Time{}) }()
-
 	var startup bytes.Buffer
 	_ = binary.Write(&startup, binary.BigEndian, int32(196608)) // Protocol 3.0
 	writeCString(&startup, "user")

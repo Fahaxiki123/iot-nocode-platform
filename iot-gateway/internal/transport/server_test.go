@@ -12,9 +12,9 @@ import (
 )
 
 // TestTCPHalfFrameTimeoutUDPDedupAndSessionEpochs verifies real TCP+UDP socket behavior (#5, #10):
-// 1) Live TCP connection receives monotonic sessionID, expires a 502B truncated half-frame via periodic idle sweep,
-//    recovers the trailing valid 46B frame, and fires OnSessionBroken immediately when the TCP socket closes.
-// 2) Live UDP listener decodes legacy 10+4N datagrams and tracks duplicate / out-of-order SeqIDs on 14+4N datagrams.
+//  1. Live TCP connection receives monotonic sessionID, expires a 502B truncated half-frame via periodic idle sweep,
+//     recovers the trailing valid 46B frame, and fires OnSessionBroken immediately when the TCP socket closes.
+//  2. Live UDP listener decodes legacy 10+4N datagrams and tracks duplicate / out-of-order SeqIDs on 14+4N datagrams.
 func TestTCPHalfFrameTimeoutUDPDedupAndSessionEpochs(t *testing.T) {
 	reg := protocol.NewDefaultRegistry()
 	tpl14, _ := reg.Get(protocol.DefaultTemplate14ID)

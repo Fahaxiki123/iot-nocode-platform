@@ -12,7 +12,7 @@
  */
 
 export function cleanHex(hexStr) {
-  return String(hexStr || '').replace(/[^0-9a-fA-F]/g, '').toUpperCase();
+  return String(hexStr || '').replace(/0x/gi, '').replace(/[^0-9a-fA-F]/g, '').toUpperCase();
 }
 
 export function hexToBytes(hexStr) {
@@ -171,7 +171,8 @@ export function buildFrameHex({
     view.setUint16(offset, totalLen, little);
     offset += 2;
   }
-  view.setUint16(offset, deviceAddr & 0xffff, little);
+  if (!Number.isInteger(deviceAddr) || deviceAddr < 0 || deviceAddr > 65535) throw new RangeError('当前协议设备地址须为 16 位');
+  view.setUint16(offset, deviceAddr, little);
   offset += 2;
   view.setUint16(offset, cmd & 0xffff, little);
   offset += 2;
@@ -199,330 +200,32 @@ export function buildFrameHex({
   return bytesToHex(u8, true);
 }
 
-/**
- * Golden V2.0 Protocol Templates (1:1 identical across Go, PG16, Node, Portal, README)
- */
-export function createDefaultProtocolTemplates() {
-  return [
-    {
-      id: 'tpl-14n-default',
-      name: '标准双向确认协议',
-      versionType: '14+4N',
-      specStatus: 'pending_board_lock',
-      headerHex: 'AA55',
-      tailHex: '55AA',
-      endianness: 'little',
-      checksumAlgo: 'CRC16-MODBUS',
-      isActive: true,
-      commands: [
-        {
-          cmdHex: '0001',
-          name: '周期遥测与定位上报 (8项)',
-          direction: 'uplink',
-          expectedSlots: 8,
-          slots: [
-            { slotIndex: 0, fieldKey: 'temperature', label: '出水温度', dataType: 'float32', scale: 1, offset: 0, unit: '°C', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-            { slotIndex: 1, fieldKey: 'pressure', label: '出水压力', dataType: 'float32', scale: 1, offset: 0, unit: 'MPa', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-            { slotIndex: 2, fieldKey: 'flow_rate', label: '瞬时流量', dataType: 'float32', scale: 1, offset: 0, unit: 'm³/h', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-            { slotIndex: 3, fieldKey: 'voltage', label: '供电电压', dataType: 'float32', scale: 1, offset: 0, unit: 'V', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-            { slotIndex: 4, fieldKey: 'pump_running', label: '水泵运行状态', dataType: 'uint32', scale: 1, offset: 0, unit: '', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-            { slotIndex: 5, fieldKey: 'alarm_code', label: '告警状态码', dataType: 'uint32', scale: 1, offset: 0, unit: '', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-            { slotIndex: 6, fieldKey: 'lon', label: '设备经度', dataType: 'float32', scale: 1, offset: 0, unit: '°E', gpsRole: 'lon', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-            { slotIndex: 7, fieldKey: 'lat', label: '设备纬度', dataType: 'float32', scale: 1, offset: 0, unit: '°N', gpsRole: 'lat', gpsFormat: 'float_deg', coordSystem: 'WGS84' }
-          ]
-        },
-        {
-          cmdHex: '0101',
-          name: '远程启停与目标压力下发',
-          direction: 'downlink',
-          expectedSlots: 2,
-          capabilities: ['pump_switch', 'set_pressure'],
-          pairedAckCmd: '8101',
-          slots: [
-            {
-              slotIndex: 0,
-              fieldKey: 'pump_switch',
-              label: '水泵启停控制',
-              dataType: 'uint32',
-              scale: 1,
-              offset: 0,
-              unit: '',
-              controlWidget: 'switch',
-              controlKind: 'switch',
-              min: 0,
-              max: 1,
-              enumLabels: { '0': '停机', '1': '启动' },
-              gpsRole: 'none',
-              gpsFormat: 'float_deg',
-              coordSystem: 'WGS84'
-            },
-            {
-              slotIndex: 1,
-              fieldKey: 'target_pressure',
-              label: '目标压力设定',
-              dataType: 'float32',
-              scale: 1,
-              offset: 0,
-              unit: 'MPa',
-              tolerance: 0.02,
-              controlWidget: 'number',
-              controlKind: 'number',
-              min: 0.05,
-              max: 2.5,
-              gpsRole: 'none',
-              gpsFormat: 'float_deg',
-              coordSystem: 'WGS84'
-            }
-          ]
-        },
-        {
-          cmdHex: '8101',
-          name: '设备同序号执行回执',
-          direction: 'receipt',
-          expectedSlots: 2,
-          pairedDownCmd: '0101',
-          slots: [
-            { slotIndex: 0, fieldKey: 'exec_code', label: '执行结果码 (1=成功)', dataType: 'uint32', scale: 1, offset: 0, unit: '', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-            { slotIndex: 1, fieldKey: 'applied_pressure', label: '实际生效压力', dataType: 'float32', scale: 1, offset: 0, unit: 'MPa', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' }
-          ]
-        }
-      ]
-    },
-    {
-      id: 'tpl-10n-legacy',
-      name: '存量老设备兼容协议',
-      versionType: '10+4N',
-      specStatus: 'pending_board_lock',
-      headerHex: 'AA55',
-      tailHex: '55AA',
-      endianness: 'little',
-      checksumAlgo: 'CRC16-MODBUS',
-      isActive: true,
-      commands: [
-        {
-          cmdHex: '0002',
-          name: '老设备常规四项上报',
-          direction: 'uplink',
-          expectedSlots: 4,
-          slots: [
-            { slotIndex: 0, fieldKey: 'temperature', label: '设备温度', dataType: 'float32', scale: 1, offset: 0, unit: '°C', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-            { slotIndex: 1, fieldKey: 'pressure', label: '出水压力', dataType: 'float32', scale: 1, offset: 0, unit: 'MPa', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-            { slotIndex: 2, fieldKey: 'voltage', label: '供电电压', dataType: 'float32', scale: 1, offset: 0, unit: 'V', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-            { slotIndex: 3, fieldKey: 'pump_running', label: '水泵状态', dataType: 'uint32', scale: 1, offset: 0, unit: '', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' }
-          ]
-        },
-        {
-          cmdHex: '0003',
-          name: '老设备仅开关状态上报',
-          direction: 'uplink',
-          expectedSlots: 1,
-          slots: [
-            { slotIndex: 0, fieldKey: 'pump_running', label: '水泵状态', dataType: 'uint32', scale: 1, offset: 0, unit: '', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' }
-          ]
-        },
-        {
-          cmdHex: '0102',
-          name: '老设备水泵启停开关 (不支持设压)',
-          direction: 'downlink',
-          expectedSlots: 1,
-          capabilities: ['pump_switch'],
-          slots: [
-            {
-              slotIndex: 0,
-              fieldKey: 'pump_switch',
-              label: '水泵启停开关',
-              dataType: 'uint32',
-              scale: 1,
-              offset: 0,
-              unit: '',
-              controlWidget: 'switch',
-              controlKind: 'switch',
-              min: 0,
-              max: 1,
-              enumLabels: { '0': '停机', '1': '启动' },
-              gpsRole: 'none',
-              gpsFormat: 'float_deg',
-              coordSystem: 'WGS84'
-            }
-          ]
-        }
-      ]
-    }
-  ];
-}
-
+// Test frames are derived only from the selected template, including unsaved edits.
 export function getBuiltInHexPresets(templates) {
-  const list = Array.isArray(templates) && templates.length > 0 ? templates : createDefaultProtocolTemplates();
-  const tpl14 = list.find((t) => (t.versionType || t.version_type) === '14+4N') || createDefaultProtocolTemplates()[0];
-  const tpl10 = list.find((t) => (t.versionType || t.version_type) === '10+4N') || createDefaultProtocolTemplates()[1];
-
-  const cmd14Up = (tpl14.commands || []).find((c) => c.direction === 'uplink') || tpl14.commands?.[0];
-  const cmd14Down = (tpl14.commands || []).find((c) => c.direction === 'downlink' || c.isControl) || tpl14.commands?.[1] || cmd14Up;
-  const cmd14Rcpt = (tpl14.commands || []).find((c) => c.direction === 'receipt' || c.direction === 'ack' || c.isReceipt) || tpl14.commands?.[2] || cmd14Down;
-  const cmd10Up = (tpl10.commands || []).find((c) => cleanHex(c.cmdHex) === '0002' || c.direction === 'uplink') || tpl10.commands?.[0];
-
-  const sampleValuesByKey = {
-    temperature: 24.6,
-    pressure: 0.42,
-    flow_rate: 128.5,
-    voltage: 24.1,
-    pump_running: 1,
-    alarm_code: 0,
-    lon: 120.1551,
-    lat: 30.2741,
-    pump_switch: 1,
-    target_pressure: 0.48,
-    exec_code: 1,
-    applied_pressure: 0.48
-  };
-
-  const buildSlotsForCmd = (cmd, fallbackSlots) => {
-    if (!cmd || !Array.isArray(cmd.slots) || cmd.slots.length === 0) return fallbackSlots;
-    return cmd.slots.map((s, idx) => {
-      const key = s.fieldKey || s.field_key || '';
-      const role = s.gpsRole || s.gps_role || '';
-      let val = sampleValuesByKey[key];
-      if (val === undefined) {
-        if (role === 'lon') val = 120.1551;
-        else if (role === 'lat') val = 30.2741;
-        else val = idx === 0 ? 1 : 0.48;
-      }
-      return {
-        type: s.dataType || s.data_type || 'float32',
-        value: val
-      };
-    });
-  };
-
-  const parseCmdNum = (cmd, fallback) => {
-    const h = cleanHex(cmd?.cmdHex || cmd?.cmd_hex || '');
-    return h ? parseInt(h, 16) : fallback;
-  };
-
-  const slots14Up = buildSlotsForCmd(cmd14Up, [
-    { type: 'float32', value: 24.6 },
-    { type: 'float32', value: 0.42 },
-    { type: 'float32', value: 128.5 },
-    { type: 'float32', value: 24.1 },
-    { type: 'uint32', value: 1 },
-    { type: 'uint32', value: 0 },
-    { type: 'float32', value: 120.1551 },
-    { type: 'float32', value: 30.2741 }
-  ]);
-  const slots14Down = buildSlotsForCmd(cmd14Down, [
-    { type: 'uint32', value: 1 },
-    { type: 'float32', value: 0.48 }
-  ]);
-  const slots14Rcpt = buildSlotsForCmd(cmd14Rcpt, [
-    { type: 'uint32', value: 1 },
-    { type: 'float32', value: 0.48 }
-  ]);
-  const slots10Up = buildSlotsForCmd(cmd10Up, [
-    { type: 'float32', value: 27.8 },
-    { type: 'float32', value: 0.36 },
-    { type: 'float32', value: 24.2 },
-    { type: 'uint32', value: 1 }
-  ]);
-
-  const sample14UplinkGps = buildFrameHex({
-    versionType: '14+4N',
-    headerHex: tpl14.headerHex || 'AA55',
-    tailHex: tpl14.tailHex || '55AA',
-    endianness: tpl14.endianness || 'little',
-    checksumAlgo: tpl14.checksumAlgo || 'CRC16-MODBUS',
-    deviceAddr: 0x0101,
-    cmd: parseCmdNum(cmd14Up, 0x0001),
-    seqId: 108,
-    slots: slots14Up
-  });
-
-  const sample14Control = buildFrameHex({
-    versionType: '14+4N',
-    headerHex: tpl14.headerHex || 'AA55',
-    tailHex: tpl14.tailHex || '55AA',
-    endianness: tpl14.endianness || 'little',
-    checksumAlgo: tpl14.checksumAlgo || 'CRC16-MODBUS',
-    deviceAddr: 0x0101,
-    cmd: parseCmdNum(cmd14Down, 0x0101),
-    seqId: 42,
-    slots: slots14Down
-  });
-
-  const sample14Receipt = buildFrameHex({
-    versionType: '14+4N',
-    headerHex: tpl14.headerHex || 'AA55',
-    tailHex: tpl14.tailHex || '55AA',
-    endianness: tpl14.endianness || 'little',
-    checksumAlgo: tpl14.checksumAlgo || 'CRC16-MODBUS',
-    deviceAddr: 0x0101,
-    cmd: parseCmdNum(cmd14Rcpt, 0x8101),
-    seqId: 42,
-    slots: slots14Rcpt
-  });
-
-  const sample10Legacy = buildFrameHex({
-    versionType: '10+4N',
-    headerHex: tpl10.headerHex || 'AA55',
-    tailHex: tpl10.tailHex || '55AA',
-    endianness: tpl10.endianness || 'little',
-    checksumAlgo: tpl10.checksumAlgo || 'CRC16-MODBUS',
-    deviceAddr: 0x0203,
-    cmd: parseCmdNum(cmd10Up, 0x0002),
-    slots: slots10Up
-  });
-
-  const validBytes = hexToBytes(sample14Receipt);
-  const badBytes = new Uint8Array(validBytes);
-  badBytes[badBytes.length - 4] = 0xde;
-  badBytes[badBytes.length - 3] = 0xad;
-  const sampleBadCrcWithTrailingValid = `${bytesToHex(badBytes, true)} ${sample14Receipt}`;
-
-  return [
-    {
-      key: '14n_gps_uplink',
-      label: '标准上报样例（含经纬度）',
-      versionType: '14+4N',
-      templateId: tpl14.id || 'tpl-14n-default',
-      description: `总帧长 ${14 + slots14Up.length * 4}B，命令 0x0001 (8项)，含温度/压力/流量/电压/状态/告警码及经纬度`,
-      hex: sample14UplinkGps
-    },
-    {
-      key: '14n_ctrl_down',
-      label: '远程控制下发样例',
-      versionType: '14+4N',
-      templateId: tpl14.id || 'tpl-14n-default',
-      description: `总帧长 ${14 + slots14Down.length * 4}B，命令 0x0101，请求序号 #42，启泵=1 + 目标压力 0.48 MPa`,
-      hex: sample14Control
-    },
-    {
-      key: '14n_seq_receipt',
-      label: '设备执行回执样例',
-      versionType: '14+4N',
-      templateId: tpl14.id || 'tpl-14n-default',
-      description: `总帧长 ${14 + slots14Rcpt.length * 4}B，回执命令 0x8101，同序号 #42，执行结果码=1 且生效压力=0.48 MPa`,
-      hex: sample14Receipt
-    },
-    {
-      key: '10n_legacy_uplink',
-      label: '老设备上报样例',
-      versionType: '10+4N',
-      templateId: tpl10.id || 'tpl-10n-legacy',
-      description: `总帧长 ${10 + slots10Up.length * 4}B，老设备命令 0x0002 (4项常规遥测，无定位坐标)`,
-      hex: sample10Legacy
-    },
-    {
-      key: 'bad_crc_sliding',
-      label: '损坏报文自动恢复样例',
-      versionType: '14+4N',
-      templateId: tpl14.id || 'tpl-14n-default',
-      description: '首帧校验码损坏被拦截记录，系统向后逐字节滑动重同步并完整恢复后方正常帧',
-      hex: sampleBadCrcWithTrailingValid
+  const presets = [];
+  for (const tpl of templates || []) {
+    for (const cmd of tpl.commands || []) {
+      if (!/^(?:0x)?[a-f0-9]{1,4}$/i.test(cmd.cmdHex)) continue;
+      const slots = (cmd.slots || []).map((slot, i) => ({
+        type: slot.dataType,
+        value: slot.gpsRole === 'lon' ? 120.1551 : slot.gpsRole === 'lat' ? 30.2741 :
+          Number(Object.keys(slot.enumLabels || {})[0] ?? (slot.dataType === 'float32' ? i + 0.25 : 1))
+      }));
+      const hex = buildFrameHex({ ...tpl, cmd: parseInt(cmd.cmdHex, 16), slots, seqId: 42 });
+      presets.push({ key: tpl.id + '-' + cmd.cmdHex, templateId: tpl.id, label: cmd.name + ' · ' + cmd.cmdHex, hex });
     }
-  ];
+  }
+  if (presets.length) {
+    const bytes = hexToBytes(presets[0].hex);
+    bytes[bytes.length - 4] ^= 1;
+    presets.push({ ...presets[0], key: 'bad_crc', label: '校验失败样例', hex: bytesToHex(bytes) });
+  }
+  return presets;
 }
 
 export function decodeHexPreviewLocal(rawHexInput, template) {
-  const tpl = template || createDefaultProtocolTemplates()[0];
+  if (!template) throw new Error('请先选择或新建协议模板');
+  const tpl = template;
   const versionType = tpl.versionType || tpl.version_type || '14+4N';
   const is14 = versionType === '14+4N';
   const little = (tpl.endianness || 'little') !== 'big';
@@ -579,7 +282,12 @@ export function decodeHexPreviewLocal(rawHexInput, template) {
       const cmdDef = (tpl.commands || []).find((c) => cleanHex(c.cmdHex || c.cmd_hex) === cmdHex);
       const actualSlots = (frameLen - 14) / 4;
 
-      if (cmdDef && Number(cmdDef.expectedSlots ?? cmdDef.slots?.length ?? actualSlots) !== actualSlots) {
+      if (!cmdDef) {
+        anomalies.push({ offset: cursor, reason: 'unknown_cmd', message: '模板未定义该命令' });
+        cursor++;
+        continue;
+      }
+      if (Number(cmdDef.expectedSlots ?? cmdDef.slots?.length ?? actualSlots) !== actualSlots) {
         anomalies.push({
           offset: cursor,
           reason: 'slot_count_mismatch',

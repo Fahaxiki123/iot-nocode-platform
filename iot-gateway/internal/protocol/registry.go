@@ -25,6 +25,7 @@ const (
 type Registry struct {
 	mu        sync.RWMutex
 	templates map[string]ProtocolTemplate
+	enabled   []ProtocolTemplate
 	order     []string
 }
 
@@ -186,14 +187,12 @@ func (r *Registry) Upsert(tpl ProtocolTemplate) ProtocolTemplate {
 		r.order = append(r.order, norm.ID)
 	}
 	r.templates[norm.ID] = norm
+	r.rebuildEnabled()
 	return CloneTemplate(norm)
 }
 
 // ReplaceAll replaces registry templates atomically on DB sync using deep-copied immutable templates.
 func (r *Registry) ReplaceAll(list []ProtocolTemplate) {
-	if len(list) == 0 {
-		return
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.templates = make(map[string]ProtocolTemplate, len(list))
@@ -203,6 +202,7 @@ func (r *Registry) ReplaceAll(list []ProtocolTemplate) {
 		r.templates[norm.ID] = norm
 		r.order = append(r.order, norm.ID)
 	}
+	r.rebuildEnabled()
 }
 
 // List returns deep-copied immutable templates in deterministic insertion order.
@@ -218,23 +218,30 @@ func (r *Registry) List() []ProtocolTemplate {
 	return out
 }
 
-// ActiveTemplates returns deep-copied enabled templates.
-func (r *Registry) ActiveTemplates() []ProtocolTemplate {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	all := make([]ProtocolTemplate, 0, len(r.order))
-	out := make([]ProtocolTemplate, 0, len(r.order))
+// Registry writes publish a new immutable slice. The decoder can share an
+// old view without cloning every slot and label map for every TCP fragment.
+func (r *Registry) rebuildEnabled() {
+	enabled := make([]ProtocolTemplate, 0, len(r.order))
 	for _, id := range r.order {
-		if t, ok := r.templates[id]; ok {
-			cp := CloneTemplate(t)
-			all = append(all, cp)
-			if cp.IsActive {
-				out = append(out, cp)
-			}
+		if t, ok := r.templates[id]; ok && t.IsActive {
+			enabled = append(enabled, t)
 		}
 	}
-	if len(out) == 0 {
-		return all
+	r.enabled = enabled
+}
+
+func (r *Registry) activeView() []ProtocolTemplate {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.enabled
+}
+
+// ActiveTemplates returns independent, externally editable template copies.
+func (r *Registry) ActiveTemplates() []ProtocolTemplate {
+	view := r.activeView()
+	out := make([]ProtocolTemplate, len(view))
+	for i, t := range view {
+		out[i] = CloneTemplate(t)
 	}
 	return out
 }
@@ -260,28 +267,19 @@ func (r *Registry) Get(idOrVersion string) (ProtocolTemplate, bool) {
 	}
 	for _, id := range r.order {
 		t := r.templates[id]
-		if strings.EqualFold(t.VersionType, key) {
+		if t.IsActive && strings.EqualFold(t.VersionType, key) {
 			return CloneTemplate(t), true
 		}
-	}
-	if len(r.order) > 0 {
-		return CloneTemplate(r.templates[r.order[0]]), true
 	}
 	return ProtocolTemplate{}, false
 }
 
 // PresetSamples generates the 5 canonical 1-click hex examples aligned 1:1 with V2.0 Golden Spec.
 func (r *Registry) PresetSamples() []PresetSample {
-	tpl14, ok14 := r.Get(DefaultTemplate14ID)
-	if !ok14 {
-		tpl14 = DefaultTemplates()[0]
-	}
-	tpl10, ok10 := r.Get(DefaultTemplate10ID)
-	if !ok10 {
-		tpl10 = DefaultTemplates()[1]
-	}
-
-	report14, _ := EncodeFrame(tpl14, 0x0101, CmdTelemetryReport14, 0, []float64{24.6, 0.42, 128.5, 24.1, 1, 0, 120.1551, 30.2741})
+	// Presets always describe the canonical wire examples, never a replacement template.
+	defaults := DefaultTemplates()
+	tpl14, tpl10 := defaults[0], defaults[1]
+	report14, _ := EncodeFrame(tpl14, 0x0101, CmdTelemetryReport14, 0, []float64{24.6, 0.42, 128.5, 380.2, 1, 0, 120.1551, 30.2741})
 	ctrl14, _ := EncodeFrame(tpl14, 0x0101, CmdControlDownlink14, 42, []float64{1, 0.48})
 	rcpt14, _ := EncodeFrame(tpl14, 0x0101, CmdControlReceipt14, 42, []float64{1, 0.48})
 	report10, _ := EncodeFrame(tpl10, 0x0203, CmdLegacyReport4, 0, []float64{27.8, 0.36, 24.2, 1})

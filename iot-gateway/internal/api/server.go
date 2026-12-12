@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -26,16 +27,20 @@ var validTilePathRe = regexp.MustCompile(`^(fallback\.png|[0-9]{1,2}/[0-9]{1,7}/
 
 // Config wires all domain engines into the :8090 HTTP/WebSocket API server.
 type Config struct {
-	ListenAddr  string
-	IngressAddr string
-	PublicDir   string
-	TilesDir    string
-	Auth        *auth.Manager
-	Registry    *protocol.Registry
-	Hub         *snapshot.Hub
-	Storage     *storage.Manager
-	Receipts    *receipt.Engine
-	Guard       *transport.SecurityGuard
+	LocalPreview    bool
+	Production      bool
+	NocoBaseEnabled func() bool
+	AllowedOrigins  string
+	ListenAddr      string
+	IngressAddr     string
+	PublicDir       string
+	TilesDir        string
+	Auth            *auth.Manager
+	Registry        *protocol.Registry
+	Hub             *snapshot.Hub
+	Storage         *storage.Manager
+	Receipts        *receipt.Engine
+	Guard           *transport.SecurityGuard
 }
 
 // Server exposes the V2.0 session-authenticated /api/v1/* REST endpoints, /ws/realtime WebSocket stream,
@@ -72,7 +77,7 @@ func NewServer(cfg Config) *Server {
 
 	s.httpServer = &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           corsMiddleware(mux),
+		Handler:           corsMiddleware(mux, cfg),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	return s
@@ -150,6 +155,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	// 6. Multi-Table Relational Ledgers (projects, sites, terminals, maintenance_records — RLS-scoped)
 	mux.HandleFunc("GET /api/v1/ledgers/{entity}", s.handleListLedger)
 	mux.HandleFunc("POST /api/v1/ledgers/{entity}", s.handleCreateLedger)
+	mux.HandleFunc("POST /api/v1/ledgers/terminals/{id}/claim", s.handleUpdateLedger)
 	mux.HandleFunc("PUT /api/v1/ledgers/{entity}/{id}", s.handleUpdateLedger)
 	mux.HandleFunc("PATCH /api/v1/ledgers/{entity}/{id}", s.handleUpdateLedger)
 	mux.HandleFunc("DELETE /api/v1/ledgers/{entity}/{id}", s.handleDeleteLedger)
@@ -190,12 +196,7 @@ func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request, allowQueryT
 }
 
 func toUserResponse(u auth.User) map[string]any {
-	var groups []string
-	if strings.EqualFold(u.AllowedSiteGroup, snapshot.SiteGroupAll) {
-		groups = []string{snapshot.SiteGroupA, snapshot.SiteGroupB}
-	} else if u.AllowedSiteGroup != "" {
-		groups = []string{u.AllowedSiteGroup}
-	}
+	groups := strings.Split(u.AllowedSiteGroup, ",")
 	return map[string]any{
 		"id":                u.ID,
 		"account":           u.Account,
@@ -203,10 +204,11 @@ func toUserResponse(u auth.User) map[string]any {
 		"role":              u.Role,
 		"allowedSiteGroup":  u.AllowedSiteGroup,
 		"allowedSiteGroups": groups,
-		"canControl":        u.CanControl,
-		"canEditNocode":     u.CanEditNocode,
-		"isActive":          u.IsActive,
-		"updatedAt":         u.UpdatedAt,
+		"scopes":            u.Scopes, "canManageAssets": u.CanManageAssets, "canAckAlarm": u.CanAckAlarm,
+		"canControl":    u.CanControl,
+		"canEditNocode": u.CanEditNocode,
+		"isActive":      u.IsActive,
+		"updatedAt":     u.UpdatedAt,
 	}
 }
 
@@ -218,13 +220,18 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	if s.cfg.Guard != nil {
 		cidrs = s.cfg.Guard.AllowedCIDRs()
 	}
+	minBytes := 8
+	if s.cfg.Production {
+		minBytes = 16
+	}
 	walStats := s.cfg.Storage.WALStats()
 	ingestStats := s.cfg.Storage.IngestStats()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                           true,
 		"status":                       "ok",
 		"service":                      "iot-gateway",
-		"version":                      "2.0.1",
+		"version":                      "2.0.2",
+		"capabilities":                 map[string]any{"localPreview": s.cfg.LocalPreview, "passwordMinBytes": minBytes, "nocobaseEnabled": s.cfg.NocoBaseEnabled != nil && s.cfg.NocoBaseEnabled(), "templatesReady": s.cfg.Storage.TemplatesReady()},
 		"specStatus":                   protocol.SpecStatusPendingBoardLock,
 		"specStatusLabel":              protocol.SpecStatusLabelPending,
 		"timestamp":                    time.Now().UTC().Format(time.RFC3339),
@@ -290,7 +297,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		Name:     auth.SessionCookieName,
 		Value:    sess.Token,
 		Path:     "/",
-		HttpOnly: true,
+		HttpOnly: true, Secure: s.cfg.Production || r.TLS != nil,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   maxAge,
 	})
@@ -306,7 +313,10 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	tok := auth.ExtractToken(r, false)
 	if tok != "" {
-		s.cfg.Auth.Logout(tok)
+		if err := s.cfg.Auth.Logout(tok); err != nil {
+			writeError(w, 503, "LOGOUT_UNAVAILABLE", "会话注销失败，请重试")
+			return
+		}
 		if s.cfg.Hub != nil {
 			s.cfg.Hub.DisconnectBySession(tok)
 		}
@@ -315,7 +325,7 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		Name:     auth.SessionCookieName,
 		Value:    "",
 		Path:     "/",
-		HttpOnly: true,
+		HttpOnly: true, Secure: s.cfg.Production || r.TLS != nil,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})
@@ -390,17 +400,22 @@ func (s *Server) handleCreateAuthUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Account          string `json:"account"`
-		DisplayName      string `json:"displayName"`
-		Role             string `json:"role"`
-		Password         string `json:"password"`
-		AllowedSiteGroup string `json:"allowedSiteGroup"`
-		CanControl       *bool  `json:"canControl"`
-		CanEditNocode    *bool  `json:"canEditNocode"`
-		IsActive         *bool  `json:"isActive"`
+		Account          string       `json:"account"`
+		DisplayName      string       `json:"displayName"`
+		Role             string       `json:"role"`
+		Password         string       `json:"password"`
+		Scopes           []auth.Scope `json:"scopes"`
+		AllowedSiteGroup string       `json:"allowedSiteGroup"`
+		CanControl       *bool        `json:"canControl"`
+		CanEditNocode    *bool        `json:"canEditNocode"`
+		IsActive         *bool        `json:"isActive"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	if s.cfg.Production && !auth.StrongSecret(req.Password, 16) {
+		writeError(w, 400, "WEAK_PASSWORD", "正式环境请使用至少 16 字节的非示例口令")
 		return
 	}
 	if len(req.Password) < 8 {
@@ -414,14 +429,15 @@ func (s *Server) handleCreateAuthUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	grp := strings.ToUpper(strings.TrimSpace(req.AllowedSiteGroup))
-	if grp == "" {
-		grp = snapshot.SiteGroupA
+	if (req.Scopes != nil && len(req.Scopes) == 0) || (req.Scopes == nil && grp == "") {
+		writeError(w, 400, "INVALID_SCOPE", "请选择站点组")
+		return
 	}
-	canControl := true
+	canControl := false
 	if req.CanControl != nil {
 		canControl = *req.CanControl
 	}
-	canEdit := grp == snapshot.SiteGroupAll
+	canEdit := false
 	if req.CanEditNocode != nil {
 		canEdit = *req.CanEditNocode
 	}
@@ -431,22 +447,17 @@ func (s *Server) handleCreateAuthUser(w http.ResponseWriter, r *http.Request) {
 	}
 	role := strings.TrimSpace(req.Role)
 	if role == "" {
-		if grp == snapshot.SiteGroupAll {
-			role = "global_admin"
-		} else {
-			role = "site_operator"
-		}
+		role = "site_operator"
 	}
-
 	saved, err := s.cfg.Storage.SaveAuthUser(r.Context(), auth.User{
 		Account:          req.Account,
 		DisplayName:      req.DisplayName,
 		Role:             role,
-		AllowedSiteGroup: grp,
-		CanControl:       canControl,
-		CanEditNocode:    canEdit,
-		IsActive:         isActive,
-		PasswordHash:     pwHash,
+		AllowedSiteGroup: grp, Scopes: req.Scopes,
+		CanControl:    canControl,
+		CanEditNocode: canEdit,
+		IsActive:      isActive,
+		PasswordHash:  pwHash,
 	}, true)
 	if err != nil {
 		switch {
@@ -486,13 +497,14 @@ func (s *Server) handlePatchAuthUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		DisplayName      *string `json:"displayName"`
-		Role             *string `json:"role"`
-		Password         *string `json:"password"`
-		AllowedSiteGroup *string `json:"allowedSiteGroup"`
-		CanControl       *bool   `json:"canControl"`
-		CanEditNocode    *bool   `json:"canEditNocode"`
-		IsActive         *bool   `json:"isActive"`
+		DisplayName      *string      `json:"displayName"`
+		Role             *string      `json:"role"`
+		Password         *string      `json:"password"`
+		Scopes           []auth.Scope `json:"scopes"`
+		AllowedSiteGroup *string      `json:"allowedSiteGroup"`
+		CanControl       *bool        `json:"canControl"`
+		CanEditNocode    *bool        `json:"canEditNocode"`
+		IsActive         *bool        `json:"isActive"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
@@ -508,6 +520,19 @@ func (s *Server) handlePatchAuthUser(w http.ResponseWriter, r *http.Request) {
 	if req.Role != nil && strings.TrimSpace(*req.Role) != "" {
 		existing.Role = strings.TrimSpace(*req.Role)
 	}
+	if req.Scopes != nil {
+		if len(req.Scopes) == 0 {
+			writeError(w, 400, "INVALID_SCOPE", "至少选择一组或停用该账号")
+			return
+		}
+		existing.Scopes = req.Scopes
+	} else if req.AllowedSiteGroup != nil || req.CanControl != nil || req.CanEditNocode != nil {
+		if len(existing.Scopes) > 1 {
+			writeError(w, 400, "INVALID_SCOPE", "请逐组设置多组权限")
+			return
+		}
+		existing.Scopes = nil
+	}
 	if req.AllowedSiteGroup != nil && strings.TrimSpace(*req.AllowedSiteGroup) != "" {
 		existing.AllowedSiteGroup = strings.ToUpper(strings.TrimSpace(*req.AllowedSiteGroup))
 	}
@@ -521,6 +546,10 @@ func (s *Server) handlePatchAuthUser(w http.ResponseWriter, r *http.Request) {
 		existing.IsActive = *req.IsActive
 	}
 	if req.Password != nil && strings.TrimSpace(*req.Password) != "" {
+		if s.cfg.Production && !auth.StrongSecret(*req.Password, 16) {
+			writeError(w, 400, "WEAK_PASSWORD", "正式环境请使用至少 16 字节的非示例口令")
+			return
+		}
 		if len(*req.Password) < 8 {
 			writeError(w, http.StatusBadRequest, "WEAK_PASSWORD", "新密码长度至少需要 8 位")
 			return
@@ -536,6 +565,8 @@ func (s *Server) handlePatchAuthUser(w http.ResponseWriter, r *http.Request) {
 	saved, err := s.cfg.Storage.SaveAuthUser(r.Context(), existing, false)
 	if err != nil {
 		switch {
+		case errors.Is(err, storage.ErrInvalidIdentifier), errors.Is(err, storage.ErrForbiddenSiteGroup):
+			writeError(w, 400, "INVALID_SCOPE", err.Error())
 		case errors.Is(err, storage.ErrNotFound):
 			writeError(w, http.StatusNotFound, "USER_NOT_FOUND", err.Error())
 		case errors.Is(err, storage.ErrDatabaseUnavailable):
@@ -558,7 +589,7 @@ func (s *Server) handleAdminPartitionMaintenance(w http.ResponseWriter, r *http.
 	if !ok {
 		return
 	}
-	if !user.CanEditNocode && !auth.IsAdmin(user) {
+	if !user.CanEditSchema() && !auth.IsAdmin(user) {
 		writeError(w, http.StatusForbidden, "FORBIDDEN_ADMIN_ONLY", "当前账号无数据库分区维护权限")
 		return
 	}
@@ -593,6 +624,10 @@ func (s *Server) handleListProtocols(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAuth(w, r, false); !ok {
 		return
 	}
+	if !s.cfg.Storage.TemplatesReady() {
+		writeError(w, 503, "TEMPLATES_UNAVAILABLE", "模板状态未知，已暂停控制")
+		return
+	}
 	items := s.cfg.Registry.List()
 	presets := s.cfg.Registry.PresetSamples()
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -611,7 +646,7 @@ func (s *Server) handleCreateProtocol(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !user.CanEditNocode {
+	if !user.CanEditSchema() {
 		writeError(w, http.StatusForbidden, "NOCODE_EDIT_FORBIDDEN", "当前账号无协议模板创建/编辑权限")
 		return
 	}
@@ -627,8 +662,8 @@ func (s *Server) handleCreateProtocol(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var activeFlag struct {
-		IsActive       *bool `json:"isActive"`
-		IsActiveSnake  *bool `json:"is_active"`
+		IsActive      *bool `json:"isActive"`
+		IsActiveSnake *bool `json:"is_active"`
 	}
 	_ = json.Unmarshal(raw, &activeFlag)
 	if activeFlag.IsActive != nil {
@@ -639,7 +674,16 @@ func (s *Server) handleCreateProtocol(w http.ResponseWriter, r *http.Request) {
 		tpl.IsActive = true
 	}
 
+	tpl.Revision = 0
 	saved, err := s.cfg.Storage.SaveProtocolTemplate(r.Context(), tpl)
+	if errors.Is(err, storage.ErrInvalidIdentifier) {
+		writeError(w, 400, "INVALID_TEMPLATE", err.Error())
+		return
+	}
+	if errors.Is(err, storage.ErrTemplateStale) {
+		writeError(w, 409, "TEMPLATE_STALE", err.Error())
+		return
+	}
 	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, storage.ErrDatabaseUnavailable) {
@@ -662,7 +706,7 @@ func (s *Server) handleUpdateProtocol(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !user.CanEditNocode {
+	if !user.CanEditSchema() {
 		writeError(w, http.StatusForbidden, "NOCODE_EDIT_FORBIDDEN", "当前账号无协议模板修改权限")
 		return
 	}
@@ -676,8 +720,10 @@ func (s *Server) handleUpdateProtocol(w http.ResponseWriter, r *http.Request) {
 	var tpl protocol.ProtocolTemplate
 	if existing, exists := s.cfg.Registry.GetStrict(id); exists {
 		tpl = existing
+		tpl.Revision = 0
 	} else {
-		tpl.IsActive = true
+		writeError(w, 409, "TEMPLATE_STALE", "模板已删除")
+		return
 	}
 	if err := json.Unmarshal(raw, &tpl); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
@@ -694,7 +740,19 @@ func (s *Server) handleUpdateProtocol(w http.ResponseWriter, r *http.Request) {
 		tpl.IsActive = *activeFlag.IsActiveSnake
 	}
 	tpl.ID = id
+	if tpl.Revision <= 0 {
+		writeError(w, 409, "TEMPLATE_STALE", "模板修订号缺失，请刷新")
+		return
+	}
 	saved, err := s.cfg.Storage.SaveProtocolTemplate(r.Context(), tpl)
+	if errors.Is(err, storage.ErrInvalidIdentifier) {
+		writeError(w, 400, "INVALID_TEMPLATE", err.Error())
+		return
+	}
+	if errors.Is(err, storage.ErrTemplateStale) {
+		writeError(w, 409, "TEMPLATE_STALE", err.Error())
+		return
+	}
 	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, storage.ErrDatabaseUnavailable) {
@@ -751,6 +809,12 @@ func (s *Server) handlePreviewProtocol(w http.ResponseWriter, r *http.Request) {
 			explicitSelection = true
 			if found, ok := s.cfg.Registry.Get(key); ok {
 				tpl = found
+			} else if len(req.Commands) == 0 {
+				writeError(w, 400, "TEMPLATE_UNKNOWN", "找不到该模板，请提供完整的预览定义")
+				return
+			} else {
+				tpl.ID = key
+				tpl.IsActive = true
 			}
 		}
 		if tpl.ID == "" {
@@ -772,7 +836,7 @@ func (s *Server) handlePreviewProtocol(w http.ResponseWriter, r *http.Request) {
 		if req.ChecksumAlgo != "" {
 			tpl.ChecksumAlgo = req.ChecksumAlgo
 		}
-		if len(req.Commands) > 0 {
+		if req.Commands != nil {
 			tpl.Commands = req.Commands
 		}
 		tpl = protocol.NormalizeTemplate(tpl)
@@ -786,7 +850,14 @@ func (s *Server) handlePreviewProtocol(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, res)
+	frames := []protocol.PreviewResult{}
+	if res.Valid {
+		frames = append(frames, res)
+	}
+	writeJSON(w, 200, struct {
+		protocol.PreviewResult
+		Frames []protocol.PreviewResult `json:"frames"`
+	}{res, frames})
 }
 
 // --- Controlled No-Code Tables, Dynamic Columns, Policies & Mappings ---
@@ -810,7 +881,7 @@ func (s *Server) handleCreateNoCodeTable(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	if !user.CanEditNocode {
+	if !user.CanEditSchema() {
 		writeError(w, http.StatusForbidden, "NOCODE_EDIT_FORBIDDEN", "当前账号无新建业务表权限")
 		return
 	}
@@ -846,7 +917,7 @@ func (s *Server) handleAddNoCodeColumn(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !user.CanEditNocode {
+	if !user.CanEditSchema() {
 		writeError(w, http.StatusForbidden, "NOCODE_EDIT_FORBIDDEN", "当前账号无修改表字段结构权限")
 		return
 	}
@@ -909,7 +980,7 @@ func (s *Server) handlePatchNoCodeColumn(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	if !user.CanEditNocode {
+	if !user.CanEditSchema() {
 		writeError(w, http.StatusForbidden, "NOCODE_EDIT_FORBIDDEN", "当前账号无修改字段元数据权限")
 		return
 	}
@@ -960,7 +1031,7 @@ func (s *Server) handleUpdateTablePolicy(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	if !user.CanEditNocode {
+	if !user.CanEditSchema() {
 		writeError(w, http.StatusForbidden, "NOCODE_EDIT_FORBIDDEN", "当前账号无修改存储策略权限")
 		return
 	}
@@ -971,17 +1042,25 @@ func (s *Server) handleUpdateTablePolicy(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var wrapper struct {
-		StoragePolicy *storage.StoragePolicy `json:"storagePolicy"`
-		Policy        *storage.StoragePolicy `json:"policy"`
+		StoragePolicy json.RawMessage `json:"storagePolicy"`
+		Policy        json.RawMessage `json:"policy"`
 	}
-	_ = json.Unmarshal(raw, &wrapper)
-
-	var pol storage.StoragePolicy
+	if err := json.Unmarshal(raw, &wrapper); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	existing, found := s.cfg.Storage.GetNoCodeTable(tableName)
+	if !found {
+		writeNoCodeError(w, "UPDATE_POLICY_FAILED", storage.ErrNotFound)
+		return
+	}
+	pol := existing.StoragePolicy
 	if wrapper.StoragePolicy != nil {
-		pol = *wrapper.StoragePolicy
+		raw = wrapper.StoragePolicy
 	} else if wrapper.Policy != nil {
-		pol = *wrapper.Policy
-	} else if err := json.Unmarshal(raw, &pol); err != nil {
+		raw = wrapper.Policy
+	}
+	if err := json.Unmarshal(raw, &pol); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -1018,11 +1097,15 @@ func (s *Server) handleUpsertMappings(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !user.CanEditNocode {
+	if !user.CanEditSchema() {
 		writeError(w, http.StatusForbidden, "NOCODE_EDIT_FORBIDDEN", "当前账号无修改协议字段映射权限")
 		return
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
+	if _, tooBig := err.(*http.MaxBytesError); tooBig {
+		writeError(w, 413, "MAPPING_TOO_LARGE", "映射内容超过 2 MB")
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "READ_BODY_FAILED", err.Error())
 		return
@@ -1080,7 +1163,7 @@ func (s *Server) handleDeleteMapping(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !user.CanEditNocode {
+	if !user.CanEditSchema() {
 		writeError(w, http.StatusForbidden, "NOCODE_EDIT_FORBIDDEN", "当前账号无删除协议字段映射权限")
 		return
 	}
@@ -1121,7 +1204,7 @@ func writeNoCodeError(w http.ResponseWriter, code string, err error) {
 			writeError(w, http.StatusBadRequest, code, pgErr.Message)
 		case "42P01":
 			writeError(w, http.StatusBadRequest, "UNREGISTERED_TABLE", pgErr.Message)
-		case "23505":
+		case "23505", "42701":
 			writeError(w, http.StatusConflict, "CONFLICT", pgErr.Message)
 		default:
 			writeError(w, http.StatusBadRequest, code, pgErr.Error())
@@ -1217,7 +1300,12 @@ func (s *Server) handleUpdateLedger(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "READ_BODY_FAILED", err.Error())
 		return
 	}
-	updated, err := s.cfg.Storage.UpdateLedger(r.Context(), user.Account, entity, id, raw)
+	var updated any
+	if r.Method == http.MethodPost {
+		updated, err = s.cfg.Storage.ClaimTerminal(r.Context(), user.Account, id, raw)
+	} else {
+		updated, err = s.cfg.Storage.UpdateLedger(r.Context(), user.Account, entity, id, raw)
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, storage.ErrForbiddenSiteGroup):
@@ -1369,7 +1457,7 @@ func (s *Server) handleRealtimeSnapshots(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	terms, sum := s.cfg.Hub.BuildScopedSnapshot(user.Account, user.AllowedSiteGroup)
+	terms, sum := s.cfg.Hub.BuildSnapshotFor(user.Account, user.AllowedSiteGroup, auth.IsAdmin(user))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":               true,
 		"account":          user.Account,
@@ -1389,11 +1477,6 @@ func (s *Server) handleSendCommand(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !user.CanControl {
-		writeError(w, http.StatusForbidden, "CONTROL_PERMISSION_FORBIDDEN", "当前账号无远程控制下发权限")
-		return
-	}
-
 	var req receipt.SendCommandRequest
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
@@ -1405,17 +1488,31 @@ func (s *Server) handleSendCommand(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "MISSING_DEVICE_ADDR", "控制请求必须明确指定目标设备地址 deviceAddr")
 		return
 	}
+	if req.AutoRetries != 0 {
+		writeError(w, 400, "CAPABILITY_UNSUPPORTED", "当前协议未确认设备端去重能力，禁止自动重发")
+		return
+	}
+	if s.cfg.Storage.PGEnabled() && strings.TrimSpace(req.CommandUID) == "" && req.RetryOfCommandUID == "" && req.RetryCommandUID == "" {
+		writeError(w, 400, "MISSING_COMMAND_UID", "请提供唯一请求号")
+		return
+	}
 	devAddr := protocol.NormalizeDeviceAddr(rawAddr)
 	req.DeviceAddr = devAddr
 
 	// Enforce RBAC site-group isolation BEFORE touching transport or receipt engine!
-	if term, exists := s.cfg.Hub.GetTerminal(devAddr); exists {
-		if !snapshot.IsSiteGroupAllowed(user.AllowedSiteGroup, term.SiteGroup) {
-			writeError(w, http.StatusForbidden, "FORBIDDEN_SITE_GROUP", fmt.Sprintf("账号 %s 无权跨站点分组控制终端 %s (%s)", user.Account, devAddr, term.SiteGroup))
-			return
-		}
+	term, exists := s.cfg.Hub.GetTerminal(devAddr)
+	if exists && term.ClaimStatus == snapshot.ClaimPending && auth.IsAdmin(user) {
+		writeError(w, 409, "TERMINAL_UNCLAIMED", "设备尚未认领，禁止控制")
+		return
 	}
-
+	if !exists || !user.Grant(term.SiteGroup).CanControl {
+		writeError(w, 403, "CONTROL_PERMISSION_FORBIDDEN", "当前账号无权控制该终端")
+		return
+	}
+	if !s.cfg.Storage.TemplatesReady() {
+		writeError(w, 503, "TEMPLATES_UNAVAILABLE", "模板状态未知，已暂停控制")
+		return
+	}
 	// Default HTTP wait behavior: wait for live receipt/timeout unless caller requested async (`waitForReceipt: false` or `waitMs < 0`)
 	if req.WaitForReceipt != nil && !*req.WaitForReceipt {
 		req.WaitMs = -1
@@ -1453,8 +1550,13 @@ func (s *Server) handleSendCommand(w http.ResponseWriter, r *http.Request) {
 		var paramErr *receipt.ParamValidationError
 		if errors.As(err, &paramErr) {
 			status := http.StatusBadRequest
-			if paramErr.Code == "CROSS_SESSION_RETRY_FORBIDDEN" {
-				status = http.StatusConflict
+			switch paramErr.Code {
+			case "CROSS_SESSION_RETRY_FORBIDDEN", "COMMAND_RETRY_FORBIDDEN", "TEMPLATE_STALE", "DEVICE_COMMAND_IN_FLIGHT", "TERMINAL_UNCLAIMED", "INTERLOCK_PRECONDITION_FAILED", "IDEMPOTENCY_KEY_CONFLICT":
+				status = 409
+			case "CONTROL_PERMISSION_FORBIDDEN":
+				status = 403
+			case "COMMAND_PERSISTENCE_UNAVAILABLE":
+				status = 503
 			}
 			writeError(w, status, paramErr.Code, paramErr.Message)
 			return
@@ -1507,22 +1609,16 @@ func (s *Server) handleListCommandLogs(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 {
 		limit = 100
 	}
-	rawLogs := s.cfg.Receipts.ListLogs(q.Get("deviceAddr"), limit*3)
-	filtered := make([]receipt.CommandLog, 0, len(rawLogs))
-	for _, l := range rawLogs {
-		if term, exists := s.cfg.Hub.GetTerminal(l.DeviceAddr); exists {
-			if !snapshot.IsSiteGroupAllowed(user.AllowedSiteGroup, term.SiteGroup) {
-				continue
-			}
-		} else if !strings.EqualFold(user.AllowedSiteGroup, snapshot.SiteGroupAll) {
-			continue
-		}
-		filtered = append(filtered, l)
-		if len(filtered) >= limit {
-			break
-		}
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	filtered, err := s.cfg.Storage.ListCommandLogsFor(r.Context(), user.Account, limit, offset, q.Get("deviceAddr"))
+	if err != nil {
+		writeError(w, 503, "COMMAND_LOG_UNAVAILABLE", "暂时无法查询指令记录")
+		return
 	}
 	staleCnt := s.cfg.Receipts.StaleReceiptCount()
+	if !auth.IsAdmin(user) {
+		staleCnt = 0
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                   true,
 		"items":                filtered,
@@ -1543,21 +1639,16 @@ func (s *Server) handleListAnomalies(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 {
 		limit = 100
 	}
-	rawItems := s.cfg.Storage.ListAnomalies(r.Context(), limit*2)
-	items := make([]protocol.FrameAnomalyLog, 0, len(rawItems))
-	for _, a := range rawItems {
-		if !strings.EqualFold(user.AllowedSiteGroup, snapshot.SiteGroupAll) {
-			term, exists := s.cfg.Hub.GetTerminal(a.SourceAddr)
-			if !exists || !snapshot.IsSiteGroupAllowed(user.AllowedSiteGroup, term.SiteGroup) {
-				continue
-			}
-		}
-		items = append(items, a)
-		if len(items) >= limit {
-			break
-		}
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	items, err := s.cfg.Storage.ListAnomaliesFor(r.Context(), user.Account, limit, offset)
+	if err != nil {
+		writeError(w, 503, "ANOMALY_LOG_UNAVAILABLE", "暂时无法查询异常记录")
+		return
 	}
 	staleCnt := s.cfg.Receipts.StaleReceiptCount()
+	if !auth.IsAdmin(user) {
+		staleCnt = 0
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                   true,
 		"items":                items,
@@ -1570,12 +1661,18 @@ func (s *Server) handleListAnomalies(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListLayouts(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireAuth(w, r, false); !ok {
+	user, ok := s.requireAuth(w, r, false)
+	if !ok {
 		return
 	}
+
 	mode := strings.TrimSpace(r.URL.Query().Get("mode"))
 	layoutKey := strings.TrimSpace(r.URL.Query().Get("layoutKey"))
-	items := s.cfg.Storage.ListLayouts(mode)
+	items, err := s.cfg.Storage.ListLayouts(r.Context(), user, mode)
+	if err != nil {
+		writeError(w, 503, "LAYOUT_LOAD_FAILED", "无法加载当前组布局")
+		return
+	}
 	if layoutKey != "" {
 		filtered := make([]storage.UILayout, 0, 1)
 		for _, it := range items {
@@ -1595,15 +1692,23 @@ func (s *Server) handleListLayouts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSaveLayout(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireAuth(w, r, false); !ok {
+	user, ok := s.requireAuth(w, r, false)
+	if !ok {
 		return
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
+	if _, tooBig := err.(*http.MaxBytesError); tooBig {
+		writeError(w, 413, "LAYOUT_TOO_LARGE", "页面内容超过 2 MB")
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "READ_BODY_FAILED", err.Error())
 		return
 	}
 	var payload struct {
+		SiteGroup  string         `json:"siteGroup"`
+		IsGlobal   bool           `json:"isGlobal"`
 		LayoutKey  string         `json:"layoutKey"`
 		LayoutKeyS string         `json:"layout_key"`
 		Mode       string         `json:"mode"`
@@ -1627,12 +1732,16 @@ func (s *Server) handleSaveLayout(w http.ResponseWriter, r *http.Request) {
 	if cfgMap == nil {
 		_ = json.Unmarshal(raw, &cfgMap)
 	}
-	saved, err := s.cfg.Storage.SaveLayout(r.Context(), storage.UILayout{
+	saved, err := s.cfg.Storage.SaveLayout(r.Context(), user, storage.UILayout{SiteGroup: payload.SiteGroup, IsGlobal: payload.IsGlobal,
 		LayoutKey:  key,
 		Mode:       payload.Mode,
 		Title:      payload.Title,
 		ConfigJSON: cfgMap,
 	})
+	if errors.Is(err, storage.ErrForbiddenSiteGroup) {
+		writeError(w, 403, "LAYOUT_FORBIDDEN", "没有该站点组的布局编辑权限")
+		return
+	}
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, storage.ErrDatabaseUnavailable) {
@@ -1664,7 +1773,7 @@ func (s *Server) handleRealtimeWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = ws.Close() }()
 
-	_, eventCh, unsub := s.cfg.Hub.SubscribeWithSession(user.Account, user.AllowedSiteGroup, sessionToken, func() {
+	_, eventCh, unsub := s.cfg.Hub.SubscribeFor(user.Account, user.AllowedSiteGroup, sessionToken, auth.IsAdmin(user), func() {
 		_ = ws.CloseWithCode(4401, "session revoked or permissions changed")
 	})
 	defer unsub()
@@ -1703,6 +1812,10 @@ func (s *Server) handleRealtimeWS(w http.ResponseWriter, r *http.Request) {
 			}
 		case evt, ok := <-eventCh:
 			if !ok {
+				return
+			}
+			if _, _, err := s.cfg.Auth.AuthenticateRequest(r, false); err != nil {
+				_ = ws.CloseWithCode(4401, "session expired")
 				return
 			}
 			if err := ws.WriteJSON(evt); err != nil {
@@ -1763,7 +1876,7 @@ func (s *Server) handleStaticFallback(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"service":    "iot-gateway",
-		"version":    "2.0.1",
+		"version":    "2.0.2",
 		"specStatus": protocol.SpecStatusPendingBoardLock,
 		"apiPrefix":  "/api/v1",
 		"wsPath":     "/ws/realtime",
@@ -1820,15 +1933,26 @@ func (s *Server) serveOfflineTile(w http.ResponseWriter, r *http.Request) {
 	http.NotFound(w, r)
 }
 
-func corsMiddleware(next http.Handler) http.Handler {
+func corsMiddleware(next http.Handler, cfg Config) http.Handler {
+	origins := map[string]bool{}
+	for _, v := range strings.Split(cfg.AllowedOrigins, ",") {
+		origins[strings.TrimSpace(v)] = true
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
 		if origin != "" {
+			u, err := url.Parse(origin)
+			scheme := "http"
+			if cfg.Production || r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
+				scheme = "https"
+			}
+			if err != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && u.Scheme != "http") || (!origins[origin] && (!strings.EqualFold(u.Host, r.Host) || u.Scheme != scheme)) {
+				writeError(w, 403, "ORIGIN_FORBIDDEN", "不允许来自该来源的请求")
+				return
+			}
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
-		} else {
-			w.Header().Set("Access-Control-Allow-Origin", "*")
 		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With")

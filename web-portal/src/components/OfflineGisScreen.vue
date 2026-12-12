@@ -204,11 +204,7 @@
                 <h3>{{ popupTerminal.name }}</h3>
                 <span class="badge" :class="markerBadgeClass(popupTerminal)">
                   {{
-                    popupTerminal.onlineStatus !== 'online'
-                      ? '离线'
-                      : popupTerminal.alarmActive
-                        ? '告警'
-                        : '正常'
+                    terminalStatus(popupTerminal)
                   }}
                 </span>
               </div>
@@ -221,7 +217,8 @@
             <button type="button" class="btn btn-xs" @click="popupTerminalAddr = ''">关闭</button>
           </div>
 
-          <div v-if="popupTerminal.onlineStatus !== 'online'" class="stale-cache-notice">
+          <CommunicationSummary :terminal="popupTerminal" />
+          <div v-if="popupTerminal.onlineStatus === 'offline'" class="stale-cache-notice">
             该设备当前处于离线状态，下方展示的是断线前最后一次记录，请勿视作实时数据。
           </div>
           <div v-else-if="popupTerminal.alarmActive" class="active-alarm-notice">
@@ -230,46 +227,18 @@
 
           <!-- Readings Grid -->
           <div class="popup-metrics-grid num-tabular">
-            <div class="p-metric">
-              <span>出水压力</span>
-              <strong>
-                {{ formatMetricNumber(resolveTerminalMetric(popupTerminal, 'pressure')) }}
-                <small v-if="resolveTerminalMetric(popupTerminal, 'pressure') !== undefined && resolveTerminalMetric(popupTerminal, 'pressure') !== null">MPa</small>
+            <div class="p-metric" v-for="m in dynamicNumericMetrics" :key="m.key">
+              <span>{{ m.label }}</span>
+              <strong>{{ formatMetricNumber(resolveTerminalMetric(popupTerminal, m.key)) }}
+                <small v-if="resolveTerminalMetric(popupTerminal, m.key) != null">{{ m.unit }}</small>
               </strong>
-            </div>
-            <div class="p-metric">
-              <span>瞬时流量</span>
-              <strong>
-                {{ formatMetricNumber(resolveTerminalMetric(popupTerminal, 'flow_rate')) }}
-                <small v-if="resolveTerminalMetric(popupTerminal, 'flow_rate') !== undefined && resolveTerminalMetric(popupTerminal, 'flow_rate') !== null">m³/h</small>
-              </strong>
-            </div>
-            <div class="p-metric">
-              <span>设备温度</span>
-              <strong>
-                {{ formatMetricNumber(resolveTerminalMetric(popupTerminal, 'temperature')) }}
-                <small v-if="resolveTerminalMetric(popupTerminal, 'temperature') !== undefined && resolveTerminalMetric(popupTerminal, 'temperature') !== null">°C</small>
-              </strong>
-            </div>
-            <div class="p-metric">
-              <span>水泵状态</span>
-              <strong>
-                {{
-                  popupTerminal.onlineStatus !== 'online'
-                    ? '离线未知'
-                    : popupTerminal.latestMetrics?.pump_running === undefined
-                      ? '—'
-                      : popupTerminal.latestMetrics.pump_running
-                        ? '运行中'
-                        : '已停机'
-                }}
-              </strong>
+              <small>{{ metricTime(popupTerminal, m.key) }}</small>
             </div>
           </div>
 
           <!-- Exact Acquisition Timestamp + Nullable WGS-84 Location & Real locationUpdatedAt (#17, #32) -->
           <div class="popup-ts-box num-tabular">
-            <div>遥测最后采集：<strong>{{ formatDateTime(popupTerminal.lastSeenAt) }}</strong></div>
+            <div>最近通信：<strong>{{ formatDateTime(popupTerminal.lastCommAt) }}</strong></div>
             <template v-if="hasTerminalCoords(popupTerminal)">
               <div>
                 WGS-84 坐标：东经 {{ popupTerminal.lon.toFixed(6) }}°，北纬 {{ popupTerminal.lat.toFixed(6) }}°
@@ -354,9 +323,9 @@
             <div class="roster-item-top">
               <span
                 class="status-dot"
-                :class="t.onlineStatus !== 'online' ? 'offline' : t.alarmActive ? 'alarm' : 'online'"
+                :class="t.onlineStatus === 'offline' ? 'offline' : t.alarmActive ? 'alarm' : 'online'"
               ></span>
-              <span class="roster-name">{{ t.name }}</span>
+              <span class="roster-name">{{ t.name }} · {{ terminalStatus(t) }}</span>
             </div>
             <div class="roster-item-sub num-tabular">
               <span class="code-text">{{ t.deviceAddr }}</span>
@@ -376,13 +345,14 @@
 
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue';
+import CommunicationSummary from './CommunicationSummary.vue';
 import DynamicCommandPanel from './DynamicCommandPanel.vue';
 import {
   store,
   RECEIPT_META,
   hasTerminalCoords,
   getCoordSourceLabel,
-  resolveTerminalMetric,
+  resolveTerminalMetric, dynamicNumericMetrics, metricTime, terminalStatus,
   formatReceiptBadgeText,
   visibleProjects,
   visibleTerminals,
@@ -575,9 +545,9 @@ const filteredGisTerminals = computed(() => {
   const kw = rosterSearch.value.trim().toLowerCase();
   return visibleTerminals.value.filter((t) => {
     if (projectFilter.value && String(t.projectId) !== projectFilter.value) return false;
-    if (statusFilter.value === 'online' && (t.onlineStatus !== 'online' || t.alarmActive)) return false;
-    if (statusFilter.value === 'offline' && t.onlineStatus === 'online') return false;
-    if (statusFilter.value === 'alarm' && !(t.onlineStatus === 'online' && t.alarmActive)) return false;
+    if (statusFilter.value === 'online' && (t.onlineStatus === 'offline' || t.alarmActive)) return false;
+    if (statusFilter.value === 'offline' && t.onlineStatus !== 'offline') return false;
+    if (statusFilter.value === 'alarm' && !(t.onlineStatus !== 'offline' && t.alarmActive)) return false;
     if (statusFilter.value === 'unknown_gps' && hasTerminalCoords(t)) return false;
     if (kw) {
       if (!t.deviceAddr.toLowerCase().includes(kw) && !t.name.toLowerCase().includes(kw)) return false;
@@ -593,11 +563,10 @@ const filteredGisTerminals = computed(() => {
 const projectedMarkers = computed(() => {
   return filteredGisTerminals.value
     .filter((t) => hasTerminalCoords(t))
-    .slice(0, 220)
     .map((t) => {
       const pos = projectLonLatToScreen(t.lon, t.lat);
       const statusClass =
-        t.onlineStatus !== 'online'
+        t.onlineStatus === 'offline'
           ? 'marker-offline'
           : t.alarmActive
             ? 'marker-alarm'
@@ -626,7 +595,7 @@ const popupReceiptObj = computed(() => {
 });
 
 const popupReceiptText = computed(() => {
-  if (popupControlLock.value.locked) return '设备离线·已禁控';
+  if (popupControlLock.value.locked) return '当前不可下发';
   return formatReceiptBadgeText(popupReceiptObj.value, '可远程操作');
 });
 
@@ -637,7 +606,7 @@ const popupReceiptBadgeClass = computed(() => {
 });
 
 function markerBadgeClass(t) {
-  if (!t || t.onlineStatus !== 'online') return 'badge-offline';
+  if (!t || t.onlineStatus === 'offline') return 'badge-offline';
   if (t.alarmActive) return 'badge-alarm';
   return 'badge-online';
 }

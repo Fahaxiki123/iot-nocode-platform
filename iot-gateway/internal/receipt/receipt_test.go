@@ -93,9 +93,9 @@ func TestOfflineOrSessionlessTerminalRejected409(t *testing.T) {
 }
 
 // TestScenario4_StaleSeqReceiptDiscardedAndSameSeqRetryIdempotent verifies Appendix Scenario 4 + V2.0 Golden Spec:
-// 1) Stale/late receipt carrying an older timed-out SeqID is discarded & logged without marking a newer command applied_confirmed.
-// 2) Retrying the active command on the SAME session reuses the exact same SeqID, terminal deduplicator executes once,
-//    and exec_code=1 + matching applied_pressure confirms idempotently.
+//  1. Stale/late receipt carrying an older timed-out SeqID is discarded & logged without marking a newer command applied_confirmed.
+//  2. Retrying the active command on the SAME session reuses the exact same SeqID, terminal deduplicator executes once,
+//     and exec_code=1 + matching applied_pressure confirms idempotently.
 func TestScenario4_StaleSeqReceiptDiscardedAndSameSeqRetryIdempotent(t *testing.T) {
 	reg := protocol.NewDefaultRegistry()
 	tpl14, _ := reg.Get(protocol.DefaultTemplate14ID)
@@ -495,11 +495,11 @@ func TestLegacy10NCapabilityGateAndPostIssuanceReadback(t *testing.T) {
 }
 
 // TestThreeDeviceArchetypesZeroImplicitSlotFill proves v2.0.1 Deliverable #2:
-// 1) Read-only sensor (0 downlink cmds) -> NO_CONTROL_COMMANDS_DECLARED, 0 wire bytes.
-// 2) Independent 1-slot setpoint controller (0x0103 target_temp float32 -40..80°C tol 0.5) ->
-//    exact 18B frame, out-of-range PARAM_OUT_OF_RANGE, generic paired ACK tolerance match & mismatch.
-// 3) 2-slot combo board (0x0101 [pump_switch, target_pressure]) -> partial payload MISSING_REQUIRED_SLOTS (0 wire bytes),
-//    explicit [0, 0.61] emits pump_switch=0 & target_pressure=0.61 (ZERO implicit pump_switch=1 fill!).
+//  1. Read-only sensor (0 downlink cmds) -> NO_CONTROL_COMMANDS_DECLARED, 0 wire bytes.
+//  2. Independent 1-slot setpoint controller (0x0103 target_temp float32 -40..80°C tol 0.5) ->
+//     exact 18B frame, out-of-range PARAM_OUT_OF_RANGE, generic paired ACK tolerance match & mismatch.
+//  3. 2-slot combo board (0x0101 [pump_switch, target_pressure]) -> partial payload MISSING_REQUIRED_SLOTS (0 wire bytes),
+//     explicit [0, 0.61] emits pump_switch=0 & target_pressure=0.61 (ZERO implicit pump_switch=1 fill!).
 func TestThreeDeviceArchetypesZeroImplicitSlotFill(t *testing.T) {
 	reg := protocol.NewDefaultRegistry()
 	fPtr := func(v float64) *float64 { return &v }

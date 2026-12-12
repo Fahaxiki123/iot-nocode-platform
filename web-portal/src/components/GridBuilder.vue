@@ -1,5 +1,11 @@
 <template>
   <div class="overview-page">
+    <section v-if="!visibleTerminals.length && !customLayoutMode" class="card">
+      <h2 class="card-title">当前范围暂无已登记设备</h2>
+      <p>先创建项目和站点，按报文说明测试协议模板，再预登记设备或审核待认领地址。</p>
+      <button class="btn btn-primary btn-sm" @click="store.activeTab = 'nocode'; store.nocodeSubTab = 'ledger'; store.ledgerEntityTab = 'projects'">项目与设备台账</button>
+      <button class="btn btn-sm" @click="store.activeTab = 'protocol'">协议与测包</button>
+    </section>
     <!-- ==================== 标准简洁总览视图 ==================== -->
     <template v-if="!customLayoutMode">
       <!-- Row 1: 3-Second Focus — 4 Clickable KPI Summary Cards -->
@@ -29,7 +35,7 @@
             <span class="kpi-tag green">在线率 {{ stats.onlineRate }}%</span>
           </div>
           <div class="kpi-number text-green num-tabular">{{ normalRunningCount }} <small>台</small></div>
-          <div class="kpi-foot">通讯与监测指标均正常</div>
+          <div class="kpi-foot">含 {{ stats.sleeping }} 台按计划等待</div>
         </button>
 
         <button
@@ -191,15 +197,15 @@
               <div class="att-left">
                 <span
                   class="status-dot"
-                  :class="item.onlineStatus !== 'online' ? 'offline' : 'alarm'"
+                  :class="item.onlineStatus === 'offline' ? 'offline' : 'alarm'"
                 ></span>
                 <div>
                   <div class="att-name">{{ item.name }}（{{ item.deviceAddr }}）</div>
                   <div class="att-reason">
                     {{
-                      item.onlineStatus !== 'online'
+                      item.onlineStatus === 'offline'
                         ? `通讯中断 · 最后在线 ${formatShortTime(item.lastSeenAt)}`
-                        : item.alarmMessage || `出水压力偏高 (${formatMetricNumber(item.latestMetrics?.pressure, '-')} MPa)`
+                        : item.alarmMessage || '设备告警'
                     }}
                   </div>
                 </div>
@@ -212,8 +218,8 @@
 
           <div v-else class="calm-empty-state">
             <div class="calm-check">✓</div>
-            <div class="calm-title">当前所有设备运行平稳</div>
-            <div class="calm-desc">未检测到压力超限告警或离线失联设备</div>
+            <div class="calm-title">{{ stats.total ? "当前没有待处理提醒" : "暂无已登记设备" }}</div>
+            <div class="calm-desc">{{ stats.total ? '以设备最近的通信与告警状态为准' : '请先完成设备接入' }}</div>
           </div>
         </div>
       </section>
@@ -275,10 +281,8 @@
                 <th>所属站点</th>
                 <th>协议</th>
                 <th>运行状态</th>
-                <th>出水压力</th>
-                <th>瞬时流量</th>
-                <th>设备温度</th>
-                <th>水泵状态</th>
+                <th v-for="m in dynamicNumericMetrics.slice(0, 4)" :key="m.key">{{ m.label }}</th>
+                <th>下行通道</th>
                 <th>最后更新时间</th>
                 <th style="text-align: right">操作</th>
               </tr>
@@ -296,31 +300,12 @@
                     {{ termStatusText(t) }}
                   </span>
                 </td>
-                <td class="num-tabular">
-                  <strong>{{ formatMetricNumber(t.latestMetrics?.pressure) }}</strong>
-                  <span v-if="t.latestMetrics?.pressure !== undefined && t.latestMetrics?.pressure !== null" class="unit-muted"> MPa</span>
+                <td v-for="m in dynamicNumericMetrics.slice(0, 4)" :key="m.key" class="num-tabular" :title="metricTime(t, m.key)">
+                  <small class="badge badge-warn" v-if="isMetricStale(t, m.key)">过期</small>
+                  {{ formatMetricNumber(resolveTerminalMetric(t, m.key)) }}
+                  <small v-if="resolveTerminalMetric(t, m.key) != null">{{ m.unit }}</small>
                 </td>
-                <td class="num-tabular">
-                  {{ formatMetricNumber(t.latestMetrics?.flow_rate) }}
-                  <span v-if="t.latestMetrics?.flow_rate !== undefined && t.latestMetrics?.flow_rate !== null" class="unit-muted"> m³/h</span>
-                </td>
-                <td class="num-tabular">
-                  {{ formatMetricNumber(t.latestMetrics?.temperature) }}
-                  <span v-if="t.latestMetrics?.temperature !== undefined && t.latestMetrics?.temperature !== null" class="unit-muted"> °C</span>
-                </td>
-                <td>
-                  <span class="pump-text" :class="{ running: t.onlineStatus === 'online' && t.latestMetrics?.pump_running }">
-                    {{
-                      t.onlineStatus !== 'online'
-                        ? '未知（离线）'
-                        : t.latestMetrics?.pump_running === undefined
-                          ? '—'
-                          : t.latestMetrics.pump_running
-                            ? '运行中'
-                            : '已停机'
-                    }}
-                  </span>
-                </td>
+                <td>{{ store.wsConnected && t.downlinkSessionAvailable ? '可用' : '不可下发' }}</td>
                 <td class="num-tabular text-muted">{{ formatDateTime(t.lastSeenAt) }}</td>
                 <td style="text-align: right">
                   <button type="button" class="btn btn-sm" @click="openDeviceDrawer(t)">
@@ -360,6 +345,8 @@
         </div>
 
         <div class="editor-bar-right">
+          <LayoutGroupPicker />
+          <template v-if="canEditLayout">
           <select class="select btn-sm" style="width: auto; min-width: 170px" v-model="newWidgetType">
             <option value="stat_card">+ 新增数值卡片</option>
             <option value="radial_gauge">+ 新增环形仪表盘</option>
@@ -373,6 +360,7 @@
           <button type="button" class="btn btn-sm btn-primary" :disabled="savingLayout" @click="saveGridLayout">
             {{ savingLayout ? '保存中...' : '保存排版' }}
           </button>
+          </template>
           <button type="button" class="btn btn-sm" @click="customLayoutMode = false">
             返回标准总览
           </button>
@@ -385,13 +373,14 @@
           :key="w.id"
           class="card widget-card is-editing"
           :class="[`span-${w.colSpan}`, { 'is-drag-over': dragOverIdx === idx }]"
-          draggable="true"
+          :draggable="canEditLayout"
           @dragstart="onDragStart(idx)"
           @dragover.prevent="onDragOver(idx)"
           @dragleave="dragOverIdx = -1"
           @drop="onDrop(idx)"
         >
-          <div class="widget-head">
+          <h3 class="card-title" v-if="!canEditLayout">{{ w.title }}</h3>
+          <div class="widget-head" v-else>
             <div class="widget-title-wrap">
               <span class="drag-handle" title="拖拽排序">⋮⋮</span>
               <input class="input input-compact" v-model="w.title" style="width: 145px" />
@@ -403,21 +392,22 @@
                 v-if="w.type !== 'detail_table'"
                 class="select input-compact"
                 style="min-width: 140px"
-                v-model="w.deviceAddr"
+                v-model="w.deviceAddr" @change="bindCommand(w, null, '')"
                 title="指定绑定设备"
               >
-                <option value="">跟随当前设备</option>
+                <option value="">{{ w.type === 'remote_control' ? '未绑定，禁止控制' : '跟随当前设备' }}</option>
                 <option
-                  v-if="w.deviceAddr && !visibleTerminals.some((t) => t.deviceAddr === w.deviceAddr)"
+                  v-if="w.deviceAddr && !layoutTerminals.some((t) => t.deviceAddr === w.deviceAddr)"
                   :value="w.deviceAddr"
                 >
                   无权限/未知 ({{ w.deviceAddr }})
                 </option>
-                <option v-for="t in visibleTerminals" :key="t.deviceAddr" :value="t.deviceAddr">
+                <option v-for="t in layoutTerminals" :key="t.deviceAddr" :value="t.deviceAddr">
                   {{ t.deviceAddr }} · {{ t.name }}
                 </option>
               </select>
 
+              <ControlBindingEditor v-if="w.type === 'remote_control'" :binding="w" :terminal="widgetTerm(w)" />
               <!-- Dynamic Metric Selector from store.nocodeTables (#14) -->
               <select
                 v-if="['stat_card', 'radial_gauge', 'trend_chart'].includes(w.type)"
@@ -456,7 +446,7 @@
             </div>
             <div class="stat-footer">
               <span>{{ widgetTerm(w) ? `${widgetTerm(w).name} (${widgetTerm(w).deviceAddr})` : resolveWidgetBinding(w).reason }}</span>
-              <span v-if="widgetTerm(w)">更新于 {{ formatShortTime(widgetTerm(w).lastSeenAt) }}</span>
+              <span v-if="widgetTerm(w)">{{ metricTime(widgetTerm(w), w.metricKey) }}</span>
             </div>
           </div>
 
@@ -469,7 +459,7 @@
                 stroke-width="12"
                 stroke-linecap="round"
               />
-              <path
+              <path v-if="resolveTerminalMetric(widgetTerm(w), w.metricKey) != null"
                 :d="describeArc(90, 86, 60, -120, gaugeEndAngle(w.metricKey, widgetTerm(w)))"
                 fill="none"
                 stroke="#2563EB"
@@ -499,7 +489,7 @@
           <!-- Remote Control Widget: Visibly shows bound deviceAddr + protocol badge & honors w.deviceAddr (#1, #7) -->
           <div v-else-if="w.type === 'remote_control'" class="ctrl-widget-body">
             <div class="ctrl-preview-note">
-              <span>绑定设备：</span>
+              <span>绑定设备</span>
               <strong class="code-text">{{ widgetTerm(w)?.deviceAddr || w.deviceAddr || '未绑定' }}</strong>
               <span v-if="widgetTerm(w)" class="badge badge-info" style="margin-left: 6px">
                 {{ widgetTerm(w).protocolVersion }}
@@ -517,7 +507,7 @@
             <DynamicCommandPanel
               :terminal="widgetTerm(w)"
               :lock-state="resolveWidgetBinding(w)"
-              :preferred-cmd-hex="w.cmdHex || ''"
+              :binding="w"
             />
           </div>
 
@@ -527,7 +517,18 @@
           </div>
 
           <div v-else-if="w.type === 'detail_table'" class="detail-table-preview">
-            已嵌入设备实时状态表格（当前可见 {{ visibleTerminals.length }} 台设备）
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead><tr><th>设备</th><th>状态</th><th>最近通信</th></tr></thead>
+                <tbody>
+                  <tr v-for="t in layoutTerminals" :key="t.deviceAddr">
+                    <td>{{ t.name }} · {{ t.deviceAddr }}</td>
+                    <td>{{ terminalStatus(t) }}</td>
+                    <td>{{ formatDateTime(t.lastCommAt) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
           </div>
         </article>
       </div>
@@ -553,7 +554,8 @@
           <button type="button" class="btn btn-sm" @click="drawerAddr = ''">关闭</button>
         </div>
 
-        <div v-if="drawerTerminal.onlineStatus !== 'online'" class="stale-notice">
+        <CommunicationSummary :terminal="drawerTerminal" />
+        <div v-if="drawerTerminal.onlineStatus === 'offline'" class="stale-notice">
           该设备当前处于离线状态，下方展示的是断线前最后一次上报记录（{{ formatDateTime(drawerTerminal.lastSeenAt) }}），并非实时数值。
         </div>
 
@@ -562,6 +564,7 @@
           <div class="drawer-metrics-grid num-tabular">
             <div v-for="m in dynamicNumericMetrics" :key="m.key" class="d-metric">
               <span>{{ m.label }}</span>
+              <small>{{ metricTime(drawerTerminal, m.key) }}</small>
               <strong>
                 {{ formatMetricNumber(resolveTerminalMetric(drawerTerminal, m.key)) }}
                 <small v-if="resolveTerminalMetric(drawerTerminal, m.key) !== undefined && resolveTerminalMetric(drawerTerminal, m.key) !== null">{{ m.unit }}</small>
@@ -619,7 +622,7 @@
             <label>处理情况说明</label>
             <input class="input" v-model="quickLedger.summary" placeholder="填写现场检查或维修处理结果..." />
           </div>
-          <button type="button" class="btn btn-sm btn-primary" @click="submitQuickLedger(drawerTerminal)">
+          <button type="button" class="btn btn-sm btn-primary" :disabled="!hasScope(drawerTerminal.siteGroup, 'canManageAssets')" @click="submitQuickLedger(drawerTerminal)">
             保存至检修台账
           </button>
         </div>
@@ -639,9 +642,12 @@
 
 <script setup>
 import { ref, reactive, computed, watch } from 'vue';
+import CommunicationSummary from './CommunicationSummary.vue';
+import LayoutGroupPicker from './LayoutGroupPicker.vue';
+import ControlBindingEditor from './ControlBindingEditor.vue';
 import DynamicCommandPanel from './DynamicCommandPanel.vue';
 import {
-  store,
+  store, isMetricStale, canEditLayout, layoutTerminals, saveLayout, hasScope, bindCommand, terminalStatus, metricTime,
   RECEIPT_META,
   normalizeAddr,
   visibleSites,
@@ -670,7 +676,10 @@ const newWidgetType = ref('stat_card');
 const dragFromIdx = ref(-1);
 const dragOverIdx = ref(-1);
 
-const overviewMetric = ref('pressure');
+const overviewMetric = ref('');
+watch(dynamicNumericMetrics, list => {
+  if (!overviewMetric.value && list.length) overviewMetric.value = list[0].key;
+}, { immediate: true });
 const statusFilter = ref('all');
 const siteFilter = ref('');
 const tableKeyword = ref('');
@@ -695,8 +704,8 @@ const statusPills = [
 const normalRunningCount = computed(() => Math.max(0, stats.value.online - stats.value.alarm));
 
 const attentionTerminals = computed(() => {
-  const alarms = visibleTerminals.value.filter((t) => t.onlineStatus === 'online' && t.alarmActive);
-  const offlines = visibleTerminals.value.filter((t) => t.onlineStatus !== 'online');
+  const alarms = visibleTerminals.value.filter((t) => t.onlineStatus !== 'offline' && t.alarmActive);
+  const offlines = visibleTerminals.value.filter((t) => t.onlineStatus === 'offline');
   return [...alarms, ...offlines];
 });
 
@@ -704,9 +713,9 @@ const filteredTableTerminals = computed(() => {
   const kw = tableKeyword.value.trim().toLowerCase();
   return visibleTerminals.value.filter((t) => {
     if (siteFilter.value && String(t.siteId) !== siteFilter.value) return false;
-    if (statusFilter.value === 'online' && (t.onlineStatus !== 'online' || t.alarmActive)) return false;
-    if (statusFilter.value === 'alarm' && !(t.onlineStatus === 'online' && t.alarmActive)) return false;
-    if (statusFilter.value === 'offline' && t.onlineStatus === 'online') return false;
+    if (statusFilter.value === 'online' && (t.onlineStatus === 'offline' || t.alarmActive)) return false;
+    if (statusFilter.value === 'alarm' && !(t.onlineStatus !== 'offline' && t.alarmActive)) return false;
+    if (statusFilter.value === 'offline' && t.onlineStatus !== 'offline') return false;
     if (kw) {
       if (!t.deviceAddr.toLowerCase().includes(kw) && !t.name.toLowerCase().includes(kw)) return false;
     }
@@ -734,16 +743,12 @@ function findSiteName(siteId) {
 }
 
 function termStatusBadgeClass(t) {
-  if (!t || t.onlineStatus !== 'online') return 'badge-offline';
+  if (!t || t.onlineStatus === 'offline') return 'badge-offline';
   if (t.alarmActive) return 'badge-alarm';
   return 'badge-online';
 }
 
-function termStatusText(t) {
-  if (!t || t.onlineStatus !== 'online') return '离线';
-  if (t.alarmActive) return '告警';
-  return '正常';
-}
+const termStatusText = terminalStatus;
 
 function formatShortTime(iso) {
   if (!iso) return '-';
@@ -763,7 +768,7 @@ const drawerTerminal = computed(() => {
 const drawerLock = computed(() => getControlLockState(drawerTerminal.value));
 
 const drawerReceiptText = computed(() => {
-  if (drawerLock.value.locked) return '设备离线·已禁控';
+  if (drawerLock.value.locked) return '当前不可下发';
   const r = store.latestReceiptsByDevice[drawerTerminal.value?.deviceAddr];
   return formatReceiptBadgeText(r, '就绪');
 });
@@ -790,7 +795,7 @@ function jumpFromDrawer(targetTab) {
 function resolveWidgetBinding(w) {
   if (w?.deviceAddr) {
     const bound = normalizeAddr(w.deviceAddr);
-    const found = visibleTerminals.value.find((t) => t.deviceAddr === bound) || null;
+    const found = layoutTerminals.value.find(t => t.deviceAddr === bound) || null;
     if (!found) {
       // NEVER fall back to focusTerm when an explicit w.deviceAddr is out-of-scope or missing!
       return {
@@ -802,7 +807,7 @@ function resolveWidgetBinding(w) {
     const lock = getControlLockState(found);
     return { terminal: found, locked: lock.locked, reason: lock.reason };
   }
-  const term = focusTerm.value;
+  const term = w?.type === 'remote_control' ? null : layoutTerminals.value.find(t => t.deviceAddr === store.selectedTerminalAddr);
   const lock = getControlLockState(term);
   return { terminal: term, locked: lock.locked, reason: lock.reason };
 }
@@ -821,7 +826,7 @@ function getWidgetMetricValue(w) {
 function widgetReceiptText(w) {
   const bind = resolveWidgetBinding(w);
   if (!bind.terminal) return '无权限·已禁控';
-  if (bind.locked) return '设备离线·已禁控';
+  if (bind.locked) return '当前不可下发';
   const r = store.latestReceiptsByDevice[bind.terminal.deviceAddr];
   return formatReceiptBadgeText(r, '就绪');
 }
@@ -841,12 +846,7 @@ function getHistorySeries(metricKey, term) {
   const validPts = hist
     .map((h) => Number(h[metricKey]))
     .filter((n) => Number.isFinite(n));
-  if (validPts.length >= 2) {
-    return validPts.slice(-30);
-  }
-  const cur = Number(resolveTerminalMetric(term, metricKey));
-  if (Number.isFinite(cur)) return [cur, cur];
-  return [0, 0];
+  return validPts.slice(-30);
 }
 
 function getTrendPointsCoords(metricKey, term, width = 612, height = 140) {
@@ -882,7 +882,8 @@ function trendStats(metricKey, term) {
     return { last: '—', avg: '—', max: '—' };
   }
   const s = getHistorySeries(metricKey, term);
-  const last = s[s.length - 1] ?? 0;
+  if (!s.length) return { last: formatMetricNumber(curRaw), avg: '—', max: '—' };
+  const last = s[s.length - 1];
   const avg = s.reduce((a, b) => a + b, 0) / (s.length || 1);
   const max = Math.max(...s);
   return {
@@ -914,31 +915,15 @@ function gaugeEndAngle(metricKey, term) {
 
 /* ---------- Custom Grid Mode State & Persistence ---------- */
 function createDefaultWidgets() {
-  const addr = visibleTerminals.value[0]?.deviceAddr || '';
-  return [
-    { id: 'w-stat-p', type: 'stat_card', title: '出水压力', metricKey: 'pressure', colSpan: 1, deviceAddr: addr },
-    { id: 'w-stat-f', type: 'stat_card', title: '瞬时流量', metricKey: 'flow_rate', colSpan: 1, deviceAddr: addr },
-    { id: 'w-stat-t', type: 'stat_card', title: '出水温度', metricKey: 'temperature', colSpan: 1, deviceAddr: addr },
-    { id: 'w-gauge-p', type: 'radial_gauge', title: '压力负载表', metricKey: 'pressure', colSpan: 1, deviceAddr: addr },
-    { id: 'w-trend-1', type: 'trend_chart', title: '实时运行趋势', metricKey: 'pressure', colSpan: 2, deviceAddr: addr },
-    { id: 'w-ctrl-1', type: 'remote_control', title: '水泵受控启停', metricKey: 'pressure', colSpan: 2, deviceAddr: addr }
-  ];
+  const deviceAddr = layoutTerminals.value[0]?.deviceAddr || '';
+  return dynamicNumericMetrics.value.slice(0, 4).map(m => ({
+    id: 'metric-' + m.key, type: 'stat_card', title: m.label, metricKey: m.key, colSpan: 1, deviceAddr
+  }));
 }
-
-const widgets = ref(
-  Array.isArray(store.layouts.grid?.widgets) && store.layouts.grid.widgets.length > 0
-    ? JSON.parse(JSON.stringify(store.layouts.grid.widgets))
-    : createDefaultWidgets()
-);
-
-watch(
-  () => store.layouts.grid,
-  (val) => {
-    if (Array.isArray(val?.widgets) && val.widgets.length > 0) {
-      widgets.value = JSON.parse(JSON.stringify(val.widgets));
-    }
-  }
-);
+const widgets = ref([]);
+watch(() => [store.layouts.grid, store.layoutGroup], ([val]) => {
+  widgets.value = Array.isArray(val?.widgets) ? JSON.parse(JSON.stringify(val.widgets)) : createDefaultWidgets();
+}, { immediate: true });
 
 function onDragStart(idx) {
   dragFromIdx.value = idx;
@@ -967,7 +952,7 @@ function addWidget() {
     stat_card: '实时数值卡片',
     radial_gauge: '环形仪表盘',
     trend_chart: '实时运行曲线',
-    remote_control: '远程启停控制',
+    remote_control: '远程控制',
     quick_ledger_form: '检修记录快捷录入',
     detail_table: '设备状态表格'
   };
@@ -975,8 +960,8 @@ function addWidget() {
     id: `w-${Date.now().toString().slice(-5)}`,
     type: newWidgetType.value,
     title: titleMap[newWidgetType.value] || '监控卡片',
-    metricKey: dynamicNumericMetrics.value[0]?.key || 'pressure',
-    deviceAddr: focusTerm.value?.deviceAddr || '',
+    metricKey: dynamicNumericMetrics.value[0]?.key || '',
+    deviceAddr: newWidgetType.value === 'remote_control' ? '' : layoutTerminals.value[0]?.deviceAddr || '',
     colSpan: ['trend_chart', 'remote_control'].includes(newWidgetType.value) ? 2 : newWidgetType.value === 'detail_table' ? 4 : 1
   });
 }
@@ -994,17 +979,7 @@ async function saveGridLayout() {
   savingLayout.value = true;
   try {
     const configJson = { widgets: widgets.value };
-    store.layouts.grid = JSON.parse(JSON.stringify(configJson));
-    await apiRequest('/api/v1/layouts', {
-      method: 'POST',
-      body: {
-        layoutKey: 'default_grid_overview',
-        layout_key: 'default_grid_overview',
-        mode: 'grid',
-        title: '运行总览自定义卡片布局',
-        configJson
-      }
-    });
+    await saveLayout('grid', configJson);
     pushToast('自定义卡片排版已保存', 'success');
   } catch (err) {
     pushToast(`保存失败：${err.message}`, 'error');
@@ -1018,7 +993,8 @@ async function submitQuickLedger(targetTerm) {
     pushToast('请填写处理情况说明', 'error');
     return;
   }
-  const term = targetTerm || drawerTerminal.value || focusTerm.value;
+  const term = targetTerm;
+  if (!hasScope(term?.siteGroup, 'canManageAssets')) return pushToast('请选择有管理权限的设备', 'error');
   if (!term) {
     pushToast('未关联有效设备，无法保存记录', 'error');
     return;

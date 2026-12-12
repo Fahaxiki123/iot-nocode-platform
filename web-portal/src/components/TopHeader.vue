@@ -3,7 +3,8 @@
     <!-- Left: Current Page Title & Brief Plain-Chinese Subtitle -->
     <div class="topbar-page-heading">
       <h1 class="page-main-title">{{ activePageMeta.title }}</h1>
-      <span class="page-sub-desc">{{ activePageMeta.subtitle }}</span>
+      <span v-if="store.localPreview" role="status" class="preview-note">本机演示 · 模拟数据 · 关闭即重置</span>
+      <span v-else class="page-sub-desc">{{ activePageMeta.subtitle }}</span>
     </div>
 
     <!-- Right: Compact Realtime Status + Current Authenticated Session + Logout -->
@@ -20,6 +21,7 @@
       </div>
 
       <a
+        v-if="store.nocobaseEnabled && store.authUser?.isAdmin"
         href="/nocobase/"
         target="_blank"
         rel="noopener noreferrer"
@@ -48,11 +50,11 @@ import { store, logoutSession } from '../store/platformStore.js';
 const PAGE_HEADERS = {
   grid: {
     title: '运行总览',
-    subtitle: '实时掌握各站点设备在线状态、关键指标走势与告警提醒'
+    subtitle: '查看通信状态、测点趋势与告警'
   },
   canvas: {
     title: '工艺画面',
-    subtitle: '直观查看泵站现场工艺流程、实时仪表读数与远程启停控制'
+    subtitle: '查看工艺流程、测点读数与设备控制'
   },
   gis: {
     title: '地图分布',
@@ -76,7 +78,8 @@ const connClass = computed(() => (store.wsConnected ? 'is-ok' : 'is-down'));
 const connDotClass = computed(() => (store.wsConnected ? 'online' : 'alarm'));
 const connText = computed(() => (store.wsConnected ? '实时连接正常' : '实时连接已断开'));
 const connTooltip = computed(() =>
-  store.wsConnected ? '每秒自动同步现场设备最新状态' : '实时连接中断期间将自动锁定远程控制'
+  store.localPreview ? '仅同步本机模拟数据，不连接现场设备' :
+    store.wsConnected ? '每秒自动同步现场设备最新状态' : '实时连接中断期间将自动锁定远程控制'
 );
 
 async function handleLogout() {
@@ -117,6 +120,17 @@ async function handleLogout() {
 .page-sub-desc {
   font-size: 13px;
   color: var(--text-muted);
+}
+
+.preview-note {
+  padding: 4px 10px;
+  border: 1px solid #f5cb76;
+  border-radius: var(--radius-sm);
+  background: #fffaeb;
+  color: #854d0e;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
 }
 
 .topbar-right-controls {

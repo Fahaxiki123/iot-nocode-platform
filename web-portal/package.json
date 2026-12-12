@@ -1,10 +1,11 @@
 {
   "name": "iot-platform-web-portal",
-  "version": "1.2.0",
+  "version": "2.0.2",
   "private": true,
   "type": "module",
-  "description": "分散终端远程监控与无代码配置平台 V1.2 — 统一 Web 门户 (局部 1~4)",
+  "description": "分散终端远程监控与无代码配置平台 — 统一 Web 门户",
   "scripts": {
+    "test": "node --test tests/*.test.mjs",
     "dev": "vite --host 0.0.0.0 --port 5173",
     "build": "vite build",
     "preview": "vite preview --host 0.0.0.0 --port 4173"

@@ -73,8 +73,8 @@
             <button type="button" class="btn btn-primary" :disabled="queryLoading" @click="onSearchBtnClick">
               {{ queryLoading ? '查询中...' : '查询' }}
             </button>
-            <button type="button" class="btn btn-success" :disabled="exportLoading" @click="exportSameCriteriaCsv">
-              {{ exportLoading ? '正在导出全量...' : '导出 Excel (.csv)' }}
+            <button type="button" class="btn btn-success" :disabled="exportLoading || queryLoading || !!queryError" @click="exportSameCriteriaCsv">
+              {{ exportLoading ? '正在导出全量...' : '导出 CSV' }}
             </button>
           </div>
         </div>
@@ -91,7 +91,7 @@
         <div class="card stat-summary-card">
           <div class="sum-label">匹配记录总条数（全量不截断）</div>
           <div class="sum-val num-tabular">{{ querySummary.count }} <small>条</small></div>
-          <div class="sum-note">点击导出将流式下载全部 {{ querySummary.count }} 条记录</div>
+          <div class="sum-note">点击导出将下载全部 {{ querySummary.count }} 条记录</div>
         </div>
 
         <div class="card stat-summary-card">
@@ -149,10 +149,6 @@
                 <th>记录时间</th>
                 <th>设备名称</th>
                 <th>所属站点</th>
-                <th>设备温度 (°C)</th>
-                <th>出水压力 (MPa)</th>
-                <th>瞬时流量 (m³/h)</th>
-                <th>水泵状态</th>
                 <th v-for="dc in extraDynamicQueryCols" :key="dc.colKey">
                   {{ dc.displayName }}<span v-if="dc.unit"> ({{ dc.unit }})</span>
                 </th>
@@ -167,17 +163,8 @@
                   <div class="cell-sub code-text">{{ row.deviceAddr }}</div>
                 </td>
                 <td>{{ row.siteName }}</td>
-                <td class="num-tabular">{{ formatMetricNumber(row.temperature) }}</td>
-                <td class="num-tabular"><strong>{{ formatMetricNumber(row.pressure) }}</strong></td>
-                <td class="num-tabular">{{ formatMetricNumber(row.flow_rate) }}</td>
-                <td>
-                  <span v-if="row.pump_running === null || row.pump_running === undefined" class="text-muted">—</span>
-                  <span v-else class="badge" :class="row.pump_running ? 'badge-online' : 'badge-offline'">
-                    {{ row.pump_running ? '运行中' : '已停机' }}
-                  </span>
-                </td>
                 <td v-for="dc in extraDynamicQueryCols" :key="dc.colKey" class="num-tabular">
-                  {{ formatMetricNumber(row.dynamicVals?.[dc.colKey]) }}
+                  {{ row.dynamicVals?.[dc.colKey] ?? '—' }}
                 </td>
                 <td>
                   <span class="badge" :class="String(row.triggerReason).includes('alarm') ? 'badge-alarm' : 'badge-info'">
@@ -186,7 +173,7 @@
                 </td>
               </tr>
               <tr v-if="!queryLoading && queryRows.length === 0">
-                <td :colspan="8 + extraDynamicQueryCols.length" class="empty-msg">
+                <td :colspan="4 + extraDynamicQueryCols.length" class="empty-msg">
                   {{ queryError ? '查询请求未成功，请重试' : '当前筛选条件下暂无历史记录（0 条）' }}
                 </td>
               </tr>
@@ -235,6 +222,7 @@
           </div>
 
           <div class="ledger-toolbar-right">
+            <button type="button" class="btn btn-sm" @click="reloadLedgers">刷新台账</button>
             <input
               v-if="store.ledgerEntityTab === 'terminals'"
               class="input"
@@ -250,7 +238,7 @@
             >
               显示全部（当前仅看 {{ store.ledgerFilterAddr }}）
             </button>
-            <button type="button" class="btn btn-primary" @click="openLedgerCreateModal">
+            <button type="button" class="btn btn-primary" :disabled="!mayCreateLedger" @click="openLedgerCreateModal">
               + {{ createButtonLabel }}
             </button>
           </div>
@@ -258,6 +246,19 @@
 
         <!-- 2A. 设备台账 (Nullable GPS + GPS自动定位 vs 人工锁定坐标 vs 位置未知 — #17) -->
         <div v-if="store.ledgerEntityTab === 'terminals'">
+          <div v-if="!activeTemplates.length || !visibleSites.length" class="storage-rule-banner">
+            <strong>接入新设备</strong>
+            <p>先建项目和站点。在系统接入设置中按报文说明建立、测试并启用模板，再预登记设备或认领已发现的地址。未认领前禁止控制。</p>
+            <button class="btn btn-sm" @click="store.activeTab = 'protocol'">进入系统接入设置</button>
+          </div>
+          <section v-if="isAdminUser && store.pendingTerminals.length" class="storage-rule-banner">
+            <strong>待认领设备（{{ store.pendingTerminals.length }}）</strong>
+            <div v-for="p in store.pendingTerminals" :key="p.deviceAddr" class="pending-line">
+              <span>{{ p.deviceAddr }} · {{ p.protocolVersion }} · {{ findProtocolTemplateName(p.templateId) }} · 未分配站点，已禁控</span>
+              <span v-if="claimIssue(p)">{{ claimIssue(p) }}</span>
+              <button class="btn btn-sm" :disabled="!!claimIssue(p)" @click="openTerminalEditModal(p)">审核认领</button>
+            </div>
+          </section>
           <div class="table-wrap">
             <table class="data-table">
               <thead>
@@ -285,8 +286,9 @@
                   </td>
                   <td>
                     <span class="badge" :class="t.onlineStatus !== 'online' ? 'badge-offline' : t.alarmActive ? 'badge-alarm' : 'badge-online'">
-                      {{ t.onlineStatus !== 'online' ? '离线' : t.alarmActive ? '告警' : '正常' }}
+                      {{ terminalStatus(t) }}
                     </span>
+                    <div class="cell-sub">{{ t.downlinkSessionAvailable ? '下行可用' : '不可下发' }}</div>
                   </td>
                   <td class="num-tabular">
                     <template v-if="hasTerminalCoords(t)">
@@ -305,7 +307,7 @@
                   <td class="num-tabular text-muted">{{ formatDateTime(t.lastSeenAt) }}</td>
                   <td style="text-align: right">
                     <div class="row-actions-right">
-                      <button type="button" class="btn btn-xs" @click="openTerminalEditModal(t)">编辑 / 校准坐标</button>
+                      <button type="button" class="btn btn-xs" :disabled="!canManage(t.siteGroup)" @click="openTerminalEditModal(t)">通信 / 坐标</button>
                       <button type="button" class="btn btn-xs" @click="drillDownToTerminal(t.deviceAddr, 'gis')">地图查看</button>
                     </div>
                   </td>
@@ -345,7 +347,7 @@
                 <td>{{ findProjectName(s.projectId) }}</td>
                 <td>
                   <span class="badge badge-info">
-                    {{ s.siteGroup === 'SITE_GROUP_B' ? '二区站点' : '一区站点' }}
+                    {{ s.siteGroup }}
                   </span>
                 </td>
                 <td class="num-tabular">{{ countTerminalsForSite(s.id) }} 台</td>
@@ -353,8 +355,8 @@
                 <td>{{ s.contactPerson }}</td>
                 <td style="text-align: right">
                   <div class="row-actions-right">
-                    <button type="button" class="btn btn-xs" @click="openSiteEditModal(s)">编辑</button>
-                    <button type="button" class="btn btn-xs btn-danger" @click="deleteEntity('sites', s.id)">删除</button>
+                    <button type="button" class="btn btn-xs" :disabled="!canManage(s.siteGroup)" @click="openSiteEditModal(s)">编辑</button>
+                    <button type="button" class="btn btn-xs btn-danger" :disabled="!canManage(s.siteGroup)" @click="deleteEntity('sites', s.id)">删除</button>
                   </div>
                 </td>
               </tr>
@@ -386,8 +388,8 @@
                 <td>{{ p.remark }}</td>
                 <td style="text-align: right">
                   <div class="row-actions-right">
-                    <button type="button" class="btn btn-xs" @click="openProjectEditModal(p)">编辑</button>
-                    <button type="button" class="btn btn-xs btn-danger" @click="deleteEntity('projects', p.id)">删除</button>
+                    <button type="button" class="btn btn-xs" :disabled="!isAdminUser" @click="openProjectEditModal(p)">编辑</button>
+                    <button type="button" class="btn btn-xs btn-danger" :disabled="!isAdminUser" @click="deleteEntity('projects', p.id)">删除</button>
                   </div>
                 </td>
               </tr>
@@ -418,7 +420,7 @@
                 <td>{{ r.summary }}</td>
                 <td class="num-tabular text-muted">{{ formatDateTime(r.handledAt) }}</td>
                 <td style="text-align: right">
-                  <button type="button" class="btn btn-xs btn-danger" @click="deleteEntity('maintenance_records', r.id)">
+                  <button type="button" class="btn btn-xs btn-danger" :disabled="!canManage(store.sites.find(s => s.id === r.siteId)?.siteGroup)" @click="deleteEntity('maintenance_records', r.id)">
                     删除
                   </button>
                 </td>
@@ -465,7 +467,7 @@
               <div class="t-card-title">{{ cleanTableDisplayName(tbl) }}</div>
               <div class="t-card-meta">
                 <span>{{ tbl.columns?.length || 0 }} 个字段</span>
-                <span>· 每 {{ tbl.storagePolicy?.periodicIntervalSec || 15 }} 秒保存</span>
+                <span v-if="tbl.storagePolicy?.mode === 'periodic'">· 每 {{ tbl.storagePolicy.periodicIntervalSec }} 秒保存</span>
               </div>
             </button>
           </div>
@@ -497,7 +499,7 @@
                 type="button"
                 class="btn btn-sm"
                 :disabled="!canEditNocodeConfig"
-                @click="showPolicyModal = true"
+                @click="editPolicy"
               >
                 修改存储规则
               </button>
@@ -516,12 +518,14 @@
           <div class="storage-rule-banner">
             <div class="rule-title">当前自动保存与断网补传规则</div>
             <div class="rule-desc">
-              每 <strong>{{ activeTable.storagePolicy?.periodicIntervalSec || 15 }} 秒</strong>自动保存一次；
-              <span v-if="activeTable.storagePolicy?.onChangeEnabled">
-                同时开启<strong>变化超阈值立即补存</strong>（波动超过 {{ activeTable.storagePolicy.deltaThreshold }} 即存，绝不遗漏短时突刺）；
+              <span v-if="activeTable.storagePolicy.mode === 'periodic'">定时保存间隔 {{ activeTable.storagePolicy.periodicIntervalSec }} 秒。</span>
+              <span v-else-if="activeTable.storagePolicy.mode === 'high_freq'">高频保存间隔 {{ activeTable.storagePolicy.highFreqIntervalMs }} 毫秒。</span>
+              <span v-else-if="activeTable.storagePolicy.mode === 'on_alarm'">告警时保存。</span>
+              <span v-if="activeTable.storagePolicy.mode === 'on_change' || (activeTable.storagePolicy.mode === 'periodic' && activeTable.storagePolicy.onChangeEnabled)">
+                变化补存默认阈值 {{ activeTable.storagePolicy.deltaThreshold }}，独立阈值优先。
               </span>
               <span v-if="activeTable.storagePolicy?.onAlarmImmediate">触发或恢复告警时立即保存；</span>
-              历史数据保留 <strong>{{ activeTable.storagePolicy?.retentionDays || 180 }} 天</strong>；
+              历史保留设置 <strong>{{ activeTable.storagePolicy?.retentionDays || 180 }} 天</strong>。
               <span v-if="activeTable.storagePolicy?.offlineWalBackfill">数据库临时中断时本地磁盘 WAL 缓存并在恢复后幂等补传。</span>
             </div>
           </div>
@@ -613,34 +617,57 @@
           </div>
           <div class="form-field">
             <label>设备编号</label>
-            <input class="input code-text" v-model="terminalForm.deviceAddr" placeholder="例如：0x0109" />
+            <input class="input code-text" v-model.trim="terminalForm.deviceAddr" :disabled="terminalForm.claiming" placeholder="例如：0x0109" />
           </div>
           <div class="form-field">
             <label>所属站点</label>
             <select class="select" v-model.number="terminalForm.siteId">
-              <option v-for="s in visibleSites" :key="s.id" :value="s.id">{{ s.name }}</option>
+              <option :value="null" disabled>请核对并选择所属站点</option>
+              <option v-for="s in manageableSites" :key="s.id" :value="s.id">{{ s.name }} · {{ s.siteGroup }}</option>
             </select>
           </div>
           <div class="form-field">
             <label>绑定协议模板</label>
-            <select class="select" v-model="terminalForm.templateId" @change="onTerminalTemplateChange">
-              <option v-for="tpl in store.protocols" :key="tpl.id" :value="tpl.id">
-                {{ tpl.name }}（{{ tpl.versionType || tpl.version_type || '14+4N' }} · {{ tpl.id }}）
+            <select class="select" v-model="terminalForm.templateId" :disabled="terminalForm.claiming" @change="onTerminalTemplateChange">
+              <option value="" disabled>请选择已测包的模板</option>
+              <option v-for="tpl in activeTemplates" :key="tpl.id" :value="tpl.id">
+                {{ tpl.name }}（{{ tpl.versionType }} · 修订 {{ tpl.revision }} · {{ tpl.id }}）
               </option>
               <option
-                v-if="terminalForm.templateId && !store.protocols.some((p) => p.id === terminalForm.templateId)"
+                v-if="terminalForm.templateId && !activeTemplates.some((p) => p.id === terminalForm.templateId)"
                 :value="terminalForm.templateId"
               >
-                {{ terminalForm.templateId }}（{{ terminalForm.protocolVersion }}）
+                {{ terminalForm.templateId }}（失效，请重新选择）
               </option>
             </select>
           </div>
           <div class="form-field">
-            <label>通讯协议体制（随模板自动同步）</label>
-            <select class="select" v-model="terminalForm.protocolVersion" @change="onTerminalVersionChange">
-              <option value="14+4N">新版标准协议 14+4N（带回执确认）</option>
-              <option value="10+4N">老设备兼容协议 10+4N</option>
+            <label>通信模式</label>
+            <select class="select" v-model="terminalForm.commMode" @change="onModeChanged">
+              <option value="always_online">常连</option>
+              <option value="low_freq_short_conn">定时短连接</option>
+              <option value="low_freq_udp">定时 UDP</option>
+              <option value="sleep_wake">休眠唤醒</option>
             </select>
+          </div>
+          <div class="comm-block">
+            <div class="comm-inputs">
+              <label>上报周期（秒）
+                <input class="input" type="number" :min="isPeriodic ? 1 : 0" v-model.number="terminalForm.reportIntervalSec" />
+              </label>
+              <label>可连续漏报（次）
+                <input class="input" type="number" min="0" v-model.number="terminalForm.maxMissedReports" />
+              </label>
+              <label>额外宽限（秒）
+                <input class="input" type="number" min="0" v-model.number="terminalForm.graceSec" />
+              </label>
+            </div>
+            <p>仅配置平台失联判断，不会更改终端实际上报周期。常连周期填 0 时使用网关默认超时。</p>
+            <template v-if="deadlinePreview">
+              <strong>距最后一次常规上报 {{ deadlinePreview.duration }} 后判定失联</strong>
+              <div v-if="deadlinePreview.next">预计下次上报 {{ deadlinePreview.next }} · 失联判定 {{ deadlinePreview.deadline }}</div>
+              <div v-else>收到首次常规上报后显示预计上报与失联时刻。</div>
+            </template>
           </div>
           <div class="form-field">
             <label>WGS-84 经度（未知可留空）</label>
@@ -676,9 +703,10 @@
           </div>
           <div class="form-field">
             <label>所属管理片区</label>
-            <select class="select" v-model="siteForm.siteGroup">
-              <option value="SITE_GROUP_A">一区站点 (SITE_GROUP_A)</option>
-              <option value="SITE_GROUP_B">二区站点 (SITE_GROUP_B)</option>
+            <input v-if="canManage('ALL')" class="input" list="site-group-options" v-model.trim="siteForm.siteGroup" placeholder="输入新组名，例 NORTH_01" />
+            <datalist id="site-group-options"><option v-for="g in siteGroups" :key="g" :value="g" /></datalist>
+            <select v-if="!canManage('ALL')" class="select" v-model="siteForm.siteGroup">
+              <option v-for="g in siteGroups.filter(canManage)" :key="g" :value="g">{{ g }}</option>
             </select>
           </div>
           <div class="form-field">
@@ -821,7 +849,7 @@
               <label>关联协议模板（选填）</label>
               <select class="select" v-model="colModalForm.templateId" @change="onColModalTemplateChange">
                 <option value="">不自动绑定协议</option>
-                <option v-for="p in store.protocols" :key="p.id" :value="p.id">
+                <option v-for="p in activeTemplates" :key="p.id" :value="p.id">
                   [{{ p.versionType }}] {{ p.name }}
                 </option>
               </select>
@@ -863,7 +891,7 @@
           <div class="form-field" style="grid-column: 1 / -1">
             <label>源协议模板（支持任意新老或自建模板）</label>
             <select class="select" v-model="mappingForm.templateId" @change="onMapTemplateChange">
-              <option v-for="p in store.protocols" :key="p.id" :value="p.id">
+              <option v-for="p in activeTemplates" :key="p.id" :value="p.id">
                 [{{ p.versionType }}] {{ p.name }} ({{ p.id }})
               </option>
             </select>
@@ -920,6 +948,20 @@
         </div>
 
         <div class="policy-modal-fields">
+          <label>保存方式
+            <select class="select" v-model="policyDraft.mode">
+              <option value="periodic">定时及补存</option>
+              <option value="on_change">仅变化与心跳</option>
+              <option value="on_alarm">仅告警</option>
+              <option value="high_freq">高频</option>
+            </select>
+          </label>
+          <label v-if="policyDraft.mode === 'high_freq'">最短间隔（毫秒）
+            <input class="input" type="number" min="1" v-model.number="policyDraft.highFreqIntervalMs" />
+          </label>
+          <label v-for="(_, key) in policyDraft.deltaThresholds" :key="key">{{ key }} 独立变化阈值
+            <input class="input" type="number" step="any" min="0" v-model.number="policyDraft.deltaThresholds[key]" />
+          </label>
           <div class="form-field">
             <label>定时保存间隔（秒）— 推荐 10 ~ 15 秒</label>
             <input
@@ -927,27 +969,27 @@
               min="1"
               max="3600"
               class="input num-tabular"
-              v-model.number="activeTable.storagePolicy.periodicIntervalSec"
+              v-model.number="policyDraft.periodicIntervalSec"
             />
           </div>
 
           <label class="checkbox-row">
-            <input type="checkbox" v-model="activeTable.storagePolicy.onChangeEnabled" />
+            <input type="checkbox" v-model="policyDraft.onChangeEnabled" />
             <span>同时开启变化超阈值立即补存（定时周期内发生短时突刺立即落盘）</span>
           </label>
 
-          <div v-if="activeTable.storagePolicy.onChangeEnabled" class="form-field">
+          <div v-if="policyDraft.onChangeEnabled" class="form-field">
             <label>触发立即补存的最小变化幅度</label>
             <input
               type="number"
               step="0.01"
               class="input num-tabular"
-              v-model.number="activeTable.storagePolicy.deltaThreshold"
+              v-model.number="policyDraft.deltaThreshold"
             />
           </div>
 
           <label class="checkbox-row">
-            <input type="checkbox" v-model="activeTable.storagePolicy.onAlarmImmediate" />
+            <input type="checkbox" v-model="policyDraft.onAlarmImmediate" />
             <span>设备触发或恢复告警时立即保存记录</span>
           </label>
 
@@ -958,12 +1000,12 @@
               min="7"
               max="3650"
               class="input num-tabular"
-              v-model.number="activeTable.storagePolicy.retentionDays"
+              v-model.number="policyDraft.retentionDays"
             />
           </div>
 
           <label class="checkbox-row">
-            <input type="checkbox" v-model="activeTable.storagePolicy.offlineWalBackfill" />
+            <input type="checkbox" v-model="policyDraft.offlineWalBackfill" />
             <span>启用本地磁盘 WAL 断网缓存与恢复后幂等自动补传</span>
           </label>
         </div>
@@ -980,12 +1022,11 @@
 <script setup>
 import { ref, reactive, computed, onMounted, watch } from 'vue';
 import {
-  store,
+  store, siteGroups, hasScope, isAdminUser, terminalStatus, previewSchedule,
   normalizeAddr,
   hasTerminalCoords,
   getCoordSourceLabel,
   canEditNocodeConfig,
-  dynamicNumericMetrics,
   visibleProjects,
   visibleSites,
   visibleTerminals,
@@ -1034,14 +1075,14 @@ function cleanTableDisplayName(tbl) {
 
 /* ==================== 1. 历史数据查询与全量流式导出 (#13 — Zero Fake Fallback!) ==================== */
 const queryForm = reactive({
-  tableName: 'telemetry_records',
+  tableName: store.nocodeTables[0]?.tableName || 'telemetry_records',
   projectId: '',
   siteId: '',
   deviceAddr: '',
   timeRange: '24h',
   startTime: '',
   endTime: '',
-  aggField: 'pressure',
+  aggField: '',
   sortDir: 'DESC'
 });
 
@@ -1068,29 +1109,16 @@ const queryAggMetricOptions = computed(() => {
   if (cols.length > 0) {
     return cols.map((c) => ({ key: c.colKey, label: c.displayName, unit: c.unit || '' }));
   }
-  return dynamicNumericMetrics.value;
+  return [];
 });
 
 const aggUnit = computed(() => {
   return queryAggMetricOptions.value.find((m) => m.key === queryForm.aggField)?.unit || '';
 });
 
-const BUILTIN_BASE_KEYS = new Set([
-  'temperature',
-  'pressure',
-  'flow_rate',
-  'voltage',
-  'pump_running',
-  'alarm_code',
-  'lon',
-  'lat'
-]);
-
-const extraDynamicQueryCols = computed(() => {
-  const tbl = store.nocodeTables.find((t) => t.tableName === queryForm.tableName);
-  if (!tbl || !Array.isArray(tbl.columns)) return [];
-  return tbl.columns.filter((c) => !BUILTIN_BASE_KEYS.has(c.colKey));
-});
+const extraDynamicQueryCols = computed(() =>
+  store.nocodeTables.find(t => t.tableName === queryForm.tableName)?.columns || []
+);
 
 const queryTotalPages = computed(() => Math.max(1, Math.ceil(queryTotal.value / queryPageSize.value)));
 
@@ -1123,7 +1151,7 @@ function onTimePresetChanged() {
 function onFilterCriteriaChanged() {
   queryPage.value = 1;
   if (!queryAggMetricOptions.value.some((m) => m.key === queryForm.aggField)) {
-    queryForm.aggField = queryAggMetricOptions.value[0]?.key || 'pressure';
+    queryForm.aggField = queryAggMetricOptions.value[0]?.key || '';
   }
   executeNoCodeQuery();
 }
@@ -1154,7 +1182,7 @@ function buildFilterCriteriaOnly() {
   };
 }
 
-function applyServerSummary(rows, serverSummary = null, totalCount = 0) {
+function applyServerSummary(serverSummary = null, totalCount = 0) {
   const field = queryForm.aggField;
   const metricEntry = serverSummary?.metrics?.[field];
   querySummary.count = totalCount;
@@ -1171,22 +1199,16 @@ function applyServerSummary(rows, serverSummary = null, totalCount = 0) {
     querySummary.min = serverSummary.min !== undefined ? Number(serverSummary.min).toFixed(2) : '—';
     return;
   }
-  const nums = rows
-    .map((r) => Number(r[field] ?? r.dynamicVals?.[field]))
-    .filter((n) => Number.isFinite(n));
-  if (nums.length === 0) {
-    querySummary.avg = '—';
-    querySummary.max = '—';
-    querySummary.min = '—';
-    return;
-  }
-  const sum = nums.reduce((a, b) => a + b, 0);
-  querySummary.avg = (sum / nums.length).toFixed(2);
-  querySummary.max = Math.max(...nums).toFixed(2);
-  querySummary.min = Math.min(...nums).toFixed(2);
+  // A page is not a population. Never synthesize "all rows" statistics.
+  querySummary.avg = '—';
+  querySummary.max = '—';
+  querySummary.min = '—';
 }
 
+let querySequence = 0;
 async function executeNoCodeQuery() {
+  if (!queryForm.aggField) queryForm.aggField = queryAggMetricOptions.value[0]?.key || '';
+  const pending = ++querySequence;
   queryLoading.value = true;
   queryError.value = '';
   try {
@@ -1201,6 +1223,7 @@ async function executeNoCodeQuery() {
       method: 'POST',
       body: criteria
     });
+    if (pending !== querySequence) return;
     const rawRows = Array.isArray(res) ? res : res?.rows || res?.items || res?.data || [];
     const total = Number(
       res?.total ?? res?.summary?.totalCount ?? res?.aggregations?.count ?? rawRows.length
@@ -1213,29 +1236,23 @@ async function executeNoCodeQuery() {
       const term = normAddr ? store.terminals.find((t) => t.deviceAddr === normAddr) : null;
       const dyn = {};
       for (const dc of extraDynamicQueryCols.value) {
-        dyn[dc.colKey] = r[dc.colKey] ?? r.metrics?.[dc.colKey] ?? '—';
+        const value = Object.hasOwn(r, dc.colKey) ? r[dc.colKey] : r.metrics?.[dc.colKey];
+        dyn[dc.colKey] = typeof value === 'boolean' ? (value ? '是' : '否') : value;
       }
-      const rawPump = r.pump_running ?? r.pumpRunning ?? r.metrics?.pump_running;
       return {
         id: r.id,
         recordedAt: r.recordedAt || r.recorded_at || r.timestamp || '',
         deviceAddr: normAddr || term?.deviceAddr || '-',
         terminalName: r.terminalName || r.terminal_name || term?.name || '-',
         siteName: r.siteName || r.site_name || findSiteName(r.siteId ?? r.site_id ?? term?.siteId),
-        temperature: r.temperature ?? r.metrics?.temperature ?? null,
-        pressure: r.pressure ?? r.metrics?.pressure ?? null,
-        flow_rate: r.flow_rate ?? r.flowRate ?? r.metrics?.flow_rate ?? null,
-        voltage: r.voltage ?? r.metrics?.voltage ?? null,
-        pump_running: rawPump === null || rawPump === undefined ? null : Boolean(Number(rawPump)),
-        lon: r.lon ?? null,
-        lat: r.lat ?? null,
         dynamicVals: dyn,
         triggerReason: r.triggerReason || r.trigger_reason || 'periodic'
       };
     });
 
-    applyServerSummary(queryRows.value, res?.summary || res?.aggregations || null, total);
+    applyServerSummary(res?.summary || res?.aggregations || null, total);
   } catch (err) {
+    if (pending !== querySequence) return;
     // ZERO synthetic fallback rows on error! (#13)
     queryError.value = err.message || '历史数据查询失败';
     queryRows.value = [];
@@ -1245,7 +1262,7 @@ async function executeNoCodeQuery() {
     querySummary.max = '—';
     querySummary.min = '—';
   } finally {
-    queryLoading.value = false;
+    if (pending === querySequence) queryLoading.value = false;
   }
 }
 
@@ -1287,13 +1304,14 @@ const terminalPage = ref(1);
 const TERMINAL_PAGE_SIZE = 10;
 
 const projectForm = reactive({ id: null, code: '', name: '', region: '', ownerOrg: '', remark: '' });
-const siteForm = reactive({ id: null, projectId: 1, code: '', name: '', siteGroup: 'SITE_GROUP_A', address: '', contactPerson: '' });
+const siteForm = reactive({ id: null, projectId: null, code: '', name: '', siteGroup: '', address: '', contactPerson: '' });
 const terminalForm = reactive({
   id: null,
   deviceAddr: '',
   name: '',
-  siteId: 1,
-  templateId: 'tpl-14n-default',
+  siteId: null, claiming: false, lastRegularAt: null,
+  commMode: 'always_online', reportIntervalSec: 0, maxMissedReports: 2, graceSec: 180,
+  templateId: '',
   protocolVersion: '14+4N',
   lonInput: '',
   latInput: '',
@@ -1306,6 +1324,36 @@ const maintForm = reactive({
   summary: ''
 });
 
+const activeTemplates = computed(() => store.protocols.filter(p => p.isActive));
+const canManage = group => isAdminUser.value || hasScope(group, 'canManageAssets');
+const manageableSites = computed(() => visibleSites.value.filter(s => canManage(s.siteGroup)));
+function claimIssue(device) {
+  if (!isAdminUser.value) return '仅全局管理员可认领';
+  if (!Number.isSafeInteger(device?.id) || device.id < 1) return '设备尚未登记，请刷新';
+  if (!manageableSites.value.length) return '请先建立站点';
+  const template = activeTemplates.value.find(t => t.id === device.templateId && t.versionType === device.protocolVersion);
+  if (!template || (device.templateRevision && device.templateRevision !== template.revision)) return '上报模板失效或已变更，请核对后刷新';
+  return '';
+}
+const mayCreateLedger = computed(() => {
+  const group = store.ledgerEntityTab;
+  if (group === 'projects') return isAdminUser.value;
+  if (group === 'sites') return visibleProjects.value.length > 0 && (canManage('ALL') || siteGroups.value.some(canManage));
+  if (group === 'terminals') return manageableSites.value.length > 0 && activeTemplates.value.length > 0;
+  return visibleTerminals.value.some(t => canManage(t.siteGroup));
+});
+async function reloadLedgers() {
+  try { await refreshAllData(); }
+  catch (e) { pushToast(e.message, 'error'); }
+}
+
+const isPeriodic = computed(() => terminalForm.commMode !== 'always_online');
+function onModeChanged() {
+  if (isPeriodic.value && !terminalForm.reportIntervalSec) terminalForm.reportIntervalSec = 900;
+  if (!isPeriodic.value) terminalForm.reportIntervalSec = 0;
+}
+const deadlinePreview = computed(() => previewSchedule(terminalForm));
+
 const createButtonLabel = computed(() => {
   const map = {
     terminals: '新增设备',
@@ -1317,6 +1365,7 @@ const createButtonLabel = computed(() => {
 });
 
 const ledgerModalTitle = computed(() => {
+  if (activeLedgerModal.value === 'terminals' && terminalForm.claiming) return '认领设备并绑定站点';
   if (activeLedgerModal.value === 'terminals') return terminalForm.id ? '编辑设备信息与坐标校准' : '新增设备台账';
   if (activeLedgerModal.value === 'sites') return siteForm.id ? '编辑站点信息' : '新增站点';
   if (activeLedgerModal.value === 'projects') return projectForm.id ? '编辑项目信息' : '新增项目';
@@ -1375,23 +1424,6 @@ function onTerminalTemplateChange() {
     terminalForm.protocolVersion = chosen.versionType || chosen.version_type || '14+4N';
   }
 }
-function onTerminalVersionChange() {
-  const currentTpl = store.protocols.find((p) => p.id === terminalForm.templateId);
-  const currentVer = currentTpl?.versionType || currentTpl?.version_type;
-  if (currentVer !== terminalForm.protocolVersion) {
-    const matched =
-      store.protocols.find(
-        (p) =>
-          (p.versionType || p.version_type) === terminalForm.protocolVersion &&
-          (p.id === 'tpl-14n-default' || p.id === 'tpl-10n-legacy')
-      ) || store.protocols.find((p) => (p.versionType || p.version_type) === terminalForm.protocolVersion);
-    if (matched) {
-      terminalForm.templateId = matched.id;
-    } else {
-      terminalForm.templateId = terminalForm.protocolVersion === '10+4N' ? 'tpl-10n-legacy' : 'tpl-14n-default';
-    }
-  }
-}
 function findTerminalAddr(tid) {
   return store.terminals.find((t) => Number(t.id) === Number(tid))?.deviceAddr || `#${tid}`;
 }
@@ -1414,13 +1446,14 @@ function countTerminalsForSite(sid) {
 function openLedgerCreateModal() {
   const tab = store.ledgerEntityTab;
   if (tab === 'terminals') {
-    const defaultTpl = store.protocols.find((p) => p.id === 'tpl-14n-default') || store.protocols[0];
+    const defaultTpl = activeTemplates.value.length === 1 ? activeTemplates.value[0] : null;
     Object.assign(terminalForm, {
       id: null,
       deviceAddr: '',
       name: '',
-      siteId: visibleSites.value[0]?.id || 1,
-      templateId: defaultTpl?.id || 'tpl-14n-default',
+      siteId: manageableSites.value[0]?.id, claiming: false, lastRegularAt: null,
+      commMode: 'always_online', reportIntervalSec: 0, maxMissedReports: 2, graceSec: 180,
+      templateId: defaultTpl?.id || '',
       protocolVersion: defaultTpl?.versionType || defaultTpl?.version_type || '14+4N',
       lonInput: '',
       latInput: '',
@@ -1429,10 +1462,10 @@ function openLedgerCreateModal() {
   } else if (tab === 'sites') {
     Object.assign(siteForm, {
       id: null,
-      projectId: visibleProjects.value[0]?.id || 1,
+      projectId: visibleProjects.value[0]?.id ?? null,
       code: '',
       name: '',
-      siteGroup: visibleSites.value[0]?.siteGroup || 'SITE_GROUP_A',
+      siteGroup: manageableSites.value[0]?.siteGroup || siteGroups.value.find(canManage) || '',
       address: '',
       contactPerson: ''
     });
@@ -1440,7 +1473,7 @@ function openLedgerCreateModal() {
     Object.assign(projectForm, { id: null, code: '', name: '', region: '', ownerOrg: '', remark: '' });
   } else {
     Object.assign(maintForm, {
-      deviceAddr: visibleTerminals.value[0]?.deviceAddr || '',
+      deviceAddr: visibleTerminals.value.find(t => canManage(t.siteGroup))?.deviceAddr || '',
       maintainer: store.authUser?.displayName || '张工',
       recordType: '日常巡检',
       summary: ''
@@ -1450,13 +1483,16 @@ function openLedgerCreateModal() {
 }
 
 function openTerminalEditModal(t) {
-  const resolvedTplId = t.templateId || (t.protocolVersion === '10+4N' ? 'tpl-10n-legacy' : 'tpl-14n-default');
+  const resolvedTplId = t.templateId || '';
   const chosenTpl = store.protocols.find((p) => p.id === resolvedTplId);
   Object.assign(terminalForm, {
     id: t.id,
     deviceAddr: t.deviceAddr,
     name: t.name,
-    siteId: t.siteId,
+    siteId: t.siteId || (manageableSites.value.length === 1 ? manageableSites.value[0].id : null),
+    claiming: t.claimStatus === 'pending_claim', lastRegularAt: t.lastRegularAt,
+    commMode: t.commMode, reportIntervalSec: t.reportIntervalSec,
+    maxMissedReports: t.maxMissedReports, graceSec: t.graceSec,
     templateId: resolvedTplId,
     protocolVersion: chosenTpl?.versionType || chosenTpl?.version_type || t.protocolVersion || '14+4N',
     lonInput: hasTerminalCoords(t) ? String(t.lon) : '',
@@ -1503,6 +1539,11 @@ async function saveProject() {
 }
 
 async function saveSite() {
+  siteForm.siteGroup = siteForm.siteGroup.toUpperCase();
+  if (!/^[A-Z0-9_]{2,32}$/.test(siteForm.siteGroup) || siteForm.siteGroup === 'ALL') {
+    pushToast('分组名需为 2 至 32 位英文字母、数字或下划线，不能使用保留名 ALL', 'error');
+    return;
+  }
   if (!siteForm.name.trim()) {
     pushToast('请填写站点名称', 'error');
     return;
@@ -1534,36 +1575,46 @@ async function saveTerminal() {
   }
   const parsedLon = hasLon ? Number(terminalForm.lonInput) : null;
   const parsedLat = hasLat ? Number(terminalForm.latInput) : null;
-  if (hasLon && (!Number.isFinite(parsedLon) || !Number.isFinite(parsedLat))) {
+  if (hasLon && (!Number.isFinite(parsedLon) || !Number.isFinite(parsedLat) || Math.abs(parsedLon) > 180 ||
+      Math.abs(parsedLat) > 90 || (parsedLon === 0 && parsedLat === 0))) {
     pushToast('请输入合法的经纬度数字', 'error');
     return;
   }
 
-  const siteObj = store.sites.find((s) => Number(s.id) === Number(terminalForm.siteId)) || visibleSites.value[0];
-  const chosenTpl = store.protocols.find((p) => p.id === terminalForm.templateId);
-  const resolvedTemplateId =
-    terminalForm.templateId ||
-    (terminalForm.protocolVersion === '10+4N' ? 'tpl-10n-legacy' : 'tpl-14n-default');
-  const resolvedProtoVer =
-    chosenTpl?.versionType ||
-    chosenTpl?.version_type ||
-    terminalForm.protocolVersion ||
-    '14+4N';
+  const siteObj = manageableSites.value.find(s => s.id === terminalForm.siteId);
+  const chosenTpl = activeTemplates.value.find(p => p.id === terminalForm.templateId);
+  if (!siteObj || !chosenTpl) return pushToast('请选择有权限的站点和已启用的协议模板', 'error');
+  if (terminalForm.claiming) {
+    const pending = store.pendingTerminals.find(p => p.id === terminalForm.id);
+    if (claimIssue(pending) || pending.deviceAddr !== terminalForm.deviceAddr || pending.templateId !== chosenTpl.id) {
+      return pushToast('待认领记录、原地址或模板已改变，请重新核对', 'error');
+    }
+  }
+  const { commMode, reportIntervalSec, maxMissedReports, graceSec } = terminalForm;
+  if (![reportIntervalSec, maxMissedReports, graceSec].every(n => Number.isSafeInteger(n) && n >= 0) ||
+      (isPeriodic.value && !reportIntervalSec)) return pushToast('通信周期与宽限须为非负整数，低频周期必须大于 0', 'error');
+  if ((reportIntervalSec && !deadlinePreview.value) || [reportIntervalSec, maxMissedReports, graceSec].some(n => n > 2147483647)) {
+    return pushToast('失联判定时间超出支持范围', 'error');
+  }
+  if (!/^(?:0x)?[\da-f]{1,4}$/i.test(terminalForm.deviceAddr)) return pushToast('当前协议需要 1 至 4 位十六进制设备地址', 'error');
   const payload = {
     id: terminalForm.id,
     deviceAddr: normalizeAddr(terminalForm.deviceAddr),
     name: terminalForm.name.trim(),
-    siteId: terminalForm.siteId,
-    projectId: siteObj?.projectId ?? 1,
-    siteGroup: siteObj?.siteGroup ?? 'SITE_GROUP_A',
-    protocolVersion: resolvedProtoVer,
-    templateId: resolvedTemplateId,
+    siteId: siteObj.id,
+    projectId: siteObj.projectId,
+    siteGroup: siteObj.siteGroup,
+    protocolVersion: chosenTpl.versionType,
+    templateId: chosenTpl.id,
+    commMode, reportIntervalSec, maxMissedReports, graceSec,
     lon: parsedLon,
     lat: parsedLat,
     manualCoordOverride: Boolean(hasLon && terminalForm.manualCoordOverride)
   };
   try {
-    if (terminalForm.id) {
+    if (terminalForm.claiming) {
+      await apiRequest('/api/v1/ledgers/terminals/' + terminalForm.id + '/claim', { method: 'POST', body: payload });
+    } else if (terminalForm.id) {
       await apiRequest(`/api/v1/ledgers/terminals/${encodeURIComponent(terminalForm.id)}`, {
         method: 'PUT',
         body: payload
@@ -1584,7 +1635,8 @@ async function saveMaintenanceRecord() {
     pushToast('请填写现场处理情况说明', 'error');
     return;
   }
-  const term = visibleTerminals.value.find((t) => t.deviceAddr === maintForm.deviceAddr) || visibleTerminals.value[0];
+  const term = visibleTerminals.value.find(t => t.deviceAddr === maintForm.deviceAddr);
+  if (!term || !canManage(term.siteGroup)) return pushToast('请选择可管理的设备', 'error');
   try {
     await apiRequest('/api/v1/ledgers/maintenance_records', {
       method: 'POST',
@@ -1644,6 +1696,12 @@ const mappingForm = reactive({
   syncToLedgerGps: false
 });
 
+const policyDraft = ref({});
+function editPolicy() {
+  policyDraft.value = JSON.parse(JSON.stringify(activeTable.value.storagePolicy));
+  showPolicyModal.value = true;
+}
+
 const activeTable = computed(() => {
   return store.nocodeTables.find((t) => t.tableName === activeTableName.value) || store.nocodeTables[0] || null;
 });
@@ -1660,7 +1718,7 @@ watch(
 /* Dynamic template -> command -> slot selectors (supports ALL templates & commands!) */
 const colModalCommands = computed(() => {
   const tpl = store.protocols.find((p) => p.id === colModalForm.templateId);
-  return tpl?.commands || [];
+  return tpl?.commands.filter(c => c.direction === 'uplink') || [];
 });
 
 const colModalSlots = computed(() => {
@@ -1680,7 +1738,7 @@ function onColModalCmdChange() {
 
 const mappingModalCommands = computed(() => {
   const tpl = store.protocols.find((p) => p.id === mappingForm.templateId);
-  return tpl?.commands || [];
+  return tpl?.commands.filter(c => c.direction === 'uplink') || [];
 });
 
 const mappingModalSlots = computed(() => {
@@ -1744,10 +1802,9 @@ function openEditColumnModal(col) {
 
 function openMappingModal(preselectedColKey = '') {
   if (!canEditNocodeConfig.value || !activeTable.value) return;
-  const firstTpl = store.protocols[0];
-  mappingForm.templateId = firstTpl?.id || 'tpl-14n-default';
-  mappingForm.cmdHex = firstTpl?.commands?.[0]?.cmdHex || '0001';
-  mappingForm.fieldKey = firstTpl?.commands?.[0]?.slots?.[0]?.fieldKey || 'temperature';
+  const firstTpl = activeTemplates.value.find(t => t.commands.some(c => c.direction === 'uplink'));
+  mappingForm.templateId = firstTpl?.id || '';
+  onMapTemplateChange();
   mappingForm.targetColumn = preselectedColKey || activeTable.value.columns?.[0]?.colKey || '';
   mappingForm.syncToLedgerGps = mappingForm.targetColumn === 'lon' || mappingForm.targetColumn === 'lat';
   showMappingModal.value = true;
@@ -1866,6 +1923,9 @@ async function submitColumnModal() {
     return;
   }
   try {
+    if (colModalForm.templateId && (!colModalForm.cmdHex || !colModalForm.bindFieldKey)) {
+      throw new Error('所选模板没有可映射的上报槽位，请改选模板或取消自动绑定');
+    }
     await apiRequest(`/api/v1/nocode/tables/${encodeURIComponent(activeTable.value.tableName)}/columns`, {
       method: 'POST',
       body: {
@@ -1875,22 +1935,10 @@ async function submitColumnModal() {
         unit: colModalForm.unit.trim(),
         templateId: colModalForm.templateId || undefined,
         cmdHex: colModalForm.cmdHex || undefined,
-        bindFieldKey: colModalForm.bindFieldKey || undefined
+        bindFieldKey: colModalForm.bindFieldKey || undefined,
+        syncToLedgerGps: colKey === 'lon' || colKey === 'lat'
       }
     });
-    if (colModalForm.templateId && colModalForm.cmdHex && colModalForm.bindFieldKey) {
-      await apiRequest('/api/v1/mappings', {
-        method: 'POST',
-        body: {
-          templateId: colModalForm.templateId,
-          cmdHex: colModalForm.cmdHex.replace(/^0x/i, ''),
-          fieldKey: colModalForm.bindFieldKey,
-          targetTable: activeTable.value.tableName,
-          targetColumn: colKey,
-          syncToLedgerGps: colKey === 'lon' || colKey === 'lat'
-        }
-      }).catch(() => {});
-    }
     await loadNocodeTablesAndMappings();
     showColumnModal.value = false;
     pushToast(`已新增字段「${colModalForm.displayName}」`, 'success');
@@ -1902,10 +1950,10 @@ async function submitColumnModal() {
 async function saveStoragePolicy() {
   if (!activeTable.value) return;
   try {
-    const sp = activeTable.value.storagePolicy;
+    const sp = policyDraft.value;
     const dualCompatPolicy = {
       ...sp,
-      mode: 'periodic',
+      mode: sp.mode,
       periodicIntervalSec: Number(sp.periodicIntervalSec ?? 15),
       intervalSec: Number(sp.periodicIntervalSec ?? 15),
       onChangeEnabled: Boolean(sp.onChangeEnabled),
@@ -1947,6 +1995,10 @@ onMounted(() => {
 </script>
 
 <style scoped>
+.comm-block { grid-column: 1 / -1; background: var(--bg-subtle); padding: 12px; font-size: 12px; line-height: 1.6; }
+.comm-block p { margin: 8px 0; color: var(--text-secondary); }
+.comm-inputs { display: grid; grid-template-columns: repeat(auto-fit,minmax(128px,1fr)); gap: 8px; }
+.pending-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 6px 0; }
 .data-ledger-page {
   display: flex;
   flex-direction: column;

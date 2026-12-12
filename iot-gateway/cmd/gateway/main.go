@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"flag"
 	"log"
 	"os"
 	"os/signal"
@@ -22,6 +24,8 @@ import (
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	resetAdmin := flag.Bool("reset-admin", false, "reset the local administrator using one line from standard input, then exit")
+	flag.Parse()
 
 	httpAddr := envOrDefault("HTTP_ADDR", ":8090")
 	ingressAddr := envOrDefault("INGRESS_ADDR", envOrDefault("TCP_UDP_ADDR", ":9100"))
@@ -60,14 +64,21 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// 1. V2.0.1 Golden Dual-Protocol Template Registry (10+4N & 14+4N)
+	// 1. V2.0.2 Golden Dual-Protocol Template Registry (10+4N & 14+4N)
 	registry := protocol.NewDefaultRegistry()
 
 	// 2. Role-Separated PostgreSQL Config & Fail-Closed PBKDF2-SHA256 Authentication Manager (#5)
 	pgConfigs := storage.ResolveMultiRolePGConfigsFromEnv()
 	pgConfigured := pgConfigs.App.Enabled || pgConfigs.Ingest.Enabled || pgConfigs.Migrator.Enabled
 	prodMode := strings.EqualFold(strings.TrimSpace(os.Getenv("APP_ENV")), "production")
-	allowDemoCreds := !prodMode || strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_DEMO_CREDENTIALS")), "true")
+	secret := os.Getenv("SESSION_SECRET")
+	bootstrap := os.Getenv("BOOTSTRAP_ADMIN_PASSWORD")
+	if prodMode {
+		if err := checkProduction(pgConfigs, secret, bootstrap); err != nil {
+			log.Fatal(err)
+		}
+	}
+	allowDemoCreds := !prodMode
 	authMgr := auth.NewManagerWithOptions(auth.ManagerOptions{
 		SessionTTL:           time.Duration(sessionTTLHours) * time.Hour,
 		EmptyUntilDBSynced:   pgConfigured || prodMode,
@@ -91,6 +102,30 @@ func main() {
 		log.Fatalf("[iot-gateway] failed to initialize WAL/storage manager: %v", err)
 	}
 	defer store.Close()
+	if *resetAdmin {
+		scanner := bufio.NewScanner(os.Stdin)
+		if !scanner.Scan() {
+			log.Fatal("provide a new administrator password on stdin")
+		}
+		if err := store.BootstrapAdmin(ctx, scanner.Text(), true); err != nil {
+			log.Fatal(err)
+		}
+		log.Print("Administrator recovered. Previous administrator sessions revoked.")
+		return
+	}
+	if pgConfigured {
+		if prodMode || bootstrap != "" {
+			if err := store.BootstrapAdmin(ctx, bootstrap, false); err != nil {
+				log.Fatal(err)
+			}
+		}
+		if secret != "" {
+			if !auth.StrongSecret(secret, 32) {
+				log.Fatal("SESSION_SECRET length or strength invalid")
+			}
+			authMgr.SetSessionStore(store, secret)
+		}
+	}
 
 	// 5. Controlled Network Security Guard (ALLOWED_CIDRS + optional registration token)
 	guard, err := transport.NewSecurityGuard(allowedCIDRs, regToken)
@@ -101,7 +136,13 @@ func main() {
 	var transportSrv *transport.Server
 
 	// 6. V2.0 Rigorous Command Receipt Engine (Live Session Verification + Capabilities + Paired ACK + Tolerance + Anti-Blind-Control)
-	receipts := receipt.NewEngine(receipt.Config{
+	rcfg := receipt.Config{
+		RequireTemplateRevision: true,
+		CanControl: func(account, addr string) bool {
+			u, ok := authMgr.GetUserWithHash(account)
+			t, found := hub.GetTerminal(addr)
+			return store.TemplatesReady() && ok && found && t.ClaimStatus == snapshot.ClaimClaimed && u.Grant(t.SiteGroup).CanControl
+		},
 		Registry:       registry,
 		DefaultTimeout: time.Duration(cmdTimeoutMs) * time.Millisecond,
 		LookupTerminal: func(deviceAddr string) receipt.TerminalInfo {
@@ -116,7 +157,8 @@ func main() {
 			}
 			return receipt.TerminalInfo{
 				Exists:          true,
-				Online:          snap.Online && hasLiveSession && activeSessionID != "",
+				Unclaimed:       snap.ClaimStatus != snapshot.ClaimClaimed,
+				Online:          snap.DownlinkSessionAvailable && snap.Online && hasLiveSession && activeSessionID != "",
 				ActiveSessionID: activeSessionID,
 				SiteID:          snap.SiteID,
 				ProtocolVersion: snap.ProtocolVersion,
@@ -137,7 +179,12 @@ func main() {
 			saved := store.RecordAnomaly(anomaly)
 			hub.BroadcastAnomaly(saved)
 		},
-	})
+	}
+	if pgConfigured {
+		rcfg.ReserveCommand = store.ReserveCommand
+		rcfg.LookupCommand = store.LookupCommand
+	}
+	receipts := receipt.NewEngine(rcfg)
 	store.AttachReceiptEngine(receipts)
 
 	// 7. Dual TCP + UDP Binary Ingress Server (:9100) with Session Epochs & 500ms Half-Frame Watchdog
@@ -157,58 +204,41 @@ func main() {
 			hub.BroadcastAnomaly(saved)
 		},
 		OnFrame: func(frame *protocol.DecodedFrame, meta transport.FrameIngressMeta) {
-			// Route dedicated receipts (0x8101) & 10+4N post-issuance readback verification first
-			wasDedicatedReceipt := receipts.OnIncomingFrame(frame, meta.SessionID)
-			if wasDedicatedReceipt {
-				var uStats *snapshot.UDPStats
-				if meta.Transport == "udp" {
-					uStats = &snapshot.UDPStats{
-						TotalPackets: meta.UDPStats.TotalPackets,
-						Duplicates:   meta.UDPStats.Duplicates,
-						OutOfOrder:   meta.UDPStats.OutOfOrder,
-						LastSeqID:    meta.UDPStats.LastSeqID,
-					}
-				}
-				hub.ApplyTelemetryIngest(
-					frame.DeviceAddr, frame.VersionType, frame.TemplateID,
-					frame.SeqID, meta.Transport, meta.SessionID, nil, false, 0, 0, uStats, frame.ReceivedAt,
-				)
+			if frame == nil || meta.UDPSeqDuplicate || frame.Direction == "downlink" {
 				return
 			}
-
-			var uStats *snapshot.UDPStats
-			if meta.Transport == "udp" {
-				uStats = &snapshot.UDPStats{
-					TotalPackets: meta.UDPStats.TotalPackets,
-					Duplicates:   meta.UDPStats.Duplicates,
-					OutOfOrder:   meta.UDPStats.OutOfOrder,
-					LastSeqID:    meta.UDPStats.LastSeqID,
-				}
-				if meta.UDPSeqDuplicate {
-					return
-				}
+			tpl, ok := registry.GetStrict(frame.TemplateID)
+			if !ok || !tpl.IsActive || tpl.Revision != frame.TemplateRevision {
+				return
 			}
-
-			projectedVals := store.ProjectMappedAliases(frame.TemplateID, frame.CmdHex, frame.Values)
-			liveSnap := hub.ApplyTelemetryIngest(
-				frame.DeviceAddr,
-				frame.VersionType,
-				frame.TemplateID,
-				frame.SeqID,
-				meta.Transport,
-				meta.SessionID,
-				projectedVals,
-				frame.GPS.HasGPS,
-				frame.GPS.WGS84Lon,
-				frame.GPS.WGS84Lat,
-				uStats,
-				frame.ReceivedAt,
-			)
+			cmd, ok := protocol.FindCommand(tpl, frame.CmdCode)
+			if !ok {
+				return
+			}
+			var stats *snapshot.UDPStats
+			if meta.Transport == "udp" {
+				stats = &snapshot.UDPStats{TotalPackets: meta.UDPStats.TotalPackets, Duplicates: meta.UDPStats.Duplicates, OutOfOrder: meta.UDPStats.OutOfOrder, LastSeqID: meta.UDPStats.LastSeqID}
+			}
+			if receipts.OnIncomingFrame(frame, meta.SessionID) {
+				hub.ApplyFrameIngest(frame, meta.Transport, meta.SessionID, nil, stats, false)
+				return
+			}
+			if frame.Direction != "uplink" {
+				return
+			}
+			projected := store.ProjectMappedAliases(frame.TemplateID, frame.CmdHex, frame.Values)
+			liveSnap := hub.ApplyFrameIngest(frame, meta.Transport, meta.SessionID, projected, stats, !cmd.EventOnly)
+			if liveSnap.TemplateID != frame.TemplateID || liveSnap.TemplateRevision != frame.TemplateRevision || liveSnap.LastCommAt == nil || !liveSnap.LastCommAt.Equal(frame.ReceivedAt) {
+				return
+			}
 			store.ProcessTelemetryFrame(frame, liveSnap)
 		},
 	})
 
 	store.Start(ctx)
+	if prodMode && (!authMgr.IsDBSynced() || !store.TemplatesReady()) {
+		log.Fatal("gateway configuration unavailable, check PG roles and schema")
+	}
 	go hub.Run(ctx)
 
 	if err := transportSrv.Start(ctx); err != nil {
@@ -216,6 +246,7 @@ func main() {
 	}
 
 	apiSrv := api.NewServer(api.Config{
+		Production: prodMode, AllowedOrigins: os.Getenv("CORS_ALLOWED_ORIGINS"), NocoBaseEnabled: legacyProbe(ctx, os.Getenv("NOCOBASE_URL")),
 		ListenAddr:  httpAddr,
 		IngressAddr: ingressAddr,
 		PublicDir:   publicDir,
@@ -231,7 +262,7 @@ func main() {
 		log.Fatalf("[iot-gateway] failed to start HTTP/WS API %s: %v", httpAddr, err)
 	}
 
-	log.Printf("[iot-gateway] V2.0.1 running | HTTP/WS=%s | TCP+UDP=%s | PGConfigured=%v (app=%s,ingest=%s,ddl=%s) | FailClosedAuth=%v | ProdMode=%v | WAL=%s | PublicDir=%s | AllowedCIDRs=%v",
+	log.Printf("[iot-gateway] V2.0.2 running | HTTP/WS=%s | TCP+UDP=%s | PGConfigured=%v (app=%s,ingest=%s,ddl=%s) | FailClosedAuth=%v | ProdMode=%v | WAL=%s | PublicDir=%s | AllowedCIDRs=%v",
 		httpAddr, ingressAddr, store.PGEnabled(), pgConfigs.App.User, pgConfigs.Ingest.User, pgConfigs.Migrator.User, pgConfigured || prodMode, prodMode, walPath, publicDir, guard.AllowedCIDRs())
 
 	<-ctx.Done()

@@ -20,22 +20,10 @@ import {
   encodeFrame,
   ProtocolStreamAssembler,
 } from './protocol_codec.mjs';
-import { startAllInOneServer } from './local_all_in_one_dev.mjs';
+import { openTestTarget, prepareTelemetryFixtures } from './test_target.mjs';
 import { calculateCapacity } from '../deploy/ops/capacity_calculator.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-async function probeV20Server(baseUrl) {
-  try {
-    const res = await fetch(`${baseUrl}/api/v1/health`, { signal: AbortSignal.timeout(1200) });
-    if (!res.ok) return null;
-    const authProbe = await fetch(`${baseUrl}/api/v1/auth/me`, { signal: AbortSignal.timeout(1000) });
-    if (authProbe.status !== 401) return null;
-    return await res.json();
-  } catch {
-    return null;
-  }
-}
 
 function probeWsQueryTokenRejected(host, port, token) {
   return new Promise((resolve, reject) => {
@@ -73,6 +61,12 @@ function probeWsQueryTokenRejected(host, port, token) {
       reject(err);
     });
   });
+}
+
+function liveTestAddresses(terminals) {
+  return new Set(terminals.filter(t => t.online || t.onlineStatus === 'online')
+    .map(t => parseInt(String(t.deviceAddr).replace(/^0x/i, ''), 16))
+    .filter(addr => addr >= 0x1001 && addr <= 0x10c8));
 }
 
 function measureAuthenticatedWsSnapshot(host, port, token, targetTicks = 2) {
@@ -146,6 +140,7 @@ function measureAuthenticatedWsSnapshot(host, port, token, targetTicks = 2) {
             receivedFrames.push({
               bytes: payloadBuf.length,
               terminalCount: (msg.terminals || msg.snapshots || []).length,
+              liveCount: liveTestAddresses(msg.terminals || msg.snapshots || []).size,
               elapsedMs: Number((now - lastTickTs).toFixed(2)),
             });
             lastTickTs = now;
@@ -223,7 +218,6 @@ function extractIngestCounters(health) {
 }
 
 async function runBenchmark() {
-  const forceStandalone = process.argv.includes('--standalone') || process.env.FORCE_STANDALONE === '1';
 
   // 1. V2.0 46B (8槽位含电压/告警码/GPS) 单核协议拆包微基准 (20,000 帧)
   const sample14Frames = [];
@@ -260,37 +254,10 @@ async function runBenchmark() {
   const mbPerSec = (((decodedTotal * 46) / (1024 * 1024)) / (cpuElapsedMs / 1000)).toFixed(2);
   assert.equal(decodedTotal, 20_000);
 
-  // 2. 连接已运行的 Go iot-gateway.exe (+ PG16) 或自举独立 V2.0 实例
-  const host = process.env.TEST_HOST || '127.0.0.1';
-  let httpPort = Number(process.env.HTTP_PORT || 8080);
-  let tcpPort = Number(process.env.TCP_PORT || 9100);
-  let udpPort = Number(process.env.UDP_PORT || 9100);
-  let baseUrl = `http://${host}:${httpPort}`;
+  const { host, httpPort, tcpPort, udpPort, baseUrl, managedServer, targetLabel } = await openTestTarget(200);
 
-  let managedServer = null;
-  const existing = forceStandalone ? null : await probeV20Server(baseUrl);
-  let targetLabel = 'iot-gateway.exe + PostgreSQL 16';
-
-  if (existing) {
-    tcpPort = existing.ports?.tcp || tcpPort;
-    udpPort = existing.ports?.udp || udpPort;
-    targetLabel = existing.service || targetLabel;
-  } else {
-    managedServer = await startAllInOneServer({
-      bindHost: host,
-      httpPort: 0,
-      tcpPort: 0,
-      udpPort: 0,
-      terminalCount: 200,
-      quiet: true,
-    });
-    httpPort = managedServer.ports.http;
-    tcpPort = managedServer.ports.tcp;
-    udpPort = managedServer.ports.udp;
-    baseUrl = `http://${host}:${httpPort}`;
-    targetLabel = 'local_all_in_one_dev.mjs (standalone V2.0)';
-  }
-
+  const connections = [];
+  let udpClient;
   try {
     // 真实 PBKDF2 登录获取会话 Token
     const loginRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
@@ -300,6 +267,8 @@ async function runBenchmark() {
     });
     assert.equal(loginRes.status, 200, 'Benchmark admin login failed');
     const { token } = await loginRes.json();
+    assert.ok(token, 'Benchmark login token missing');
+    if (!managedServer) await prepareTelemetryFixtures(baseUrl, token, Array.from({ length: 200 }, (_, i) => 0x1001 + i));
 
     // 2a. 验证 V2.0.1 安全基线：WebSocket URL ?token= 必须被拒为 HTTP 401！
     const wsQueryProbe = await probeWsQueryTokenRejected(host, httpPort, token);
@@ -313,7 +282,7 @@ async function runBenchmark() {
     const healthBefore = await (await fetch(`${baseUrl}/api/v1/health`)).json();
     const statsBefore = extractIngestCounters(healthBefore);
 
-    // 2b. 先建立全部 200 条真实独立并发 TCP 连接 (1 台终端 = 1 条独立 TCP Socket) + 20 路 UDP 10+4N 混合并发！
+    // 2b. 先建立全部 200 条真实独立并发 TCP 连接 (1 台终端 = 1 条独立 TCP Socket) + 每轮 20 帧 UDP 10+4N 混合并发！
     const REAL_TCP_CONNECTIONS = 200;
     const UDP_PER_ROUND = 20;
     const wireRounds = 4; // 4 rounds * (200 TCP + 20 UDP) = 800 TCP + 80 UDP = 880 frames
@@ -327,13 +296,14 @@ async function runBenchmark() {
             s.setNoDelay(true);
             resolve(s);
           });
+          connections.push(s);
           s.once('error', reject);
         })
       )
     );
     const connSetupMs = (performance.now() - tConn0).toFixed(1);
 
-    const udpClient = dgram.createSocket('udp4');
+    udpClient = dgram.createSocket('udp4');
     const legacyUdpFrame = encodeFrame({
       versionType: '10+4N',
       deviceAddr: 0x0203,
@@ -376,15 +346,12 @@ async function runBenchmark() {
     const wsTicks = await wsMeasurePromise;
     await sleep(250);
 
-    for (const s of sockets) s.destroy();
-    udpClient.close();
-
     const firstSnapshotLatencyMs = wsTicks[0].elapsedMs;
     const secondTickIntervalMs = wsTicks[1].elapsedMs;
     const wsPayloadKB = (wsTicks[0].bytes / 1024).toFixed(1);
     assert.ok(
-      wsTicks[0].terminalCount >= REAL_TCP_CONNECTIONS,
-      `WS snapshot benchmark must cover >=${REAL_TCP_CONNECTIONS} live terminals, got ${wsTicks[0].terminalCount}`
+      wsTicks.every(tick => tick.liveCount === REAL_TCP_CONNECTIONS),
+      `WS snapshot benchmark must cover >=${REAL_TCP_CONNECTIONS} live terminals, got ${wsTicks.map(tick => tick.liveCount).join(',')}`
     );
 
     // 验证全部 200 台新连入终端 (0x1001..0x10C8) 均已被实时快照引擎捕获在线
@@ -394,12 +361,9 @@ async function runBenchmark() {
     assert.equal(snapRes.status, 200);
     const snapData = await snapRes.json();
     const snapList = snapData.snapshots || snapData.terminals || [];
-    const benchSeen = snapList.filter((t) => {
-      const num = parseInt(String(t.deviceAddr || '').replace(/^0x/i, ''), 16);
-      return num >= 0x1001 && num <= 0x1000 + REAL_TCP_CONNECTIONS;
-    });
+    const benchSeen = liveTestAddresses(snapList);
     assert.equal(
-      benchSeen.length,
+      benchSeen.size,
       REAL_TCP_CONNECTIONS,
       `All ${REAL_TCP_CONNECTIONS}/${REAL_TCP_CONNECTIONS} dedicated TCP terminal connections must register live snapshots`
     );
@@ -442,16 +406,16 @@ async function runBenchmark() {
     });
 
     console.log('==============================================================================');
-    console.log(` V2.0.1 200 条独立 TCP + 200+终端 WS + 880 帧逐帧对账报告 [Target: ${targetLabel}]`);
+    console.log(` 200 条独立 TCP + 200+终端 WS + 880 帧逐帧对账报告 [Target: ${targetLabel}]`);
     console.log('==============================================================================');
     console.log(
-      ` [1] 46B 8槽协议解析吞吐 : ${framesPerSec.toLocaleString()} frames/sec (${mbPerSec} MB/s, 20,000 帧耗时 ${cpuElapsedMs.toFixed(1)} ms)`
+      ` [1] Node 46B 8槽协议解析吞吐 : ${framesPerSec.toLocaleString()} frames/sec (${mbPerSec} MB/s, 20,000 帧耗时 ${cpuElapsedMs.toFixed(1)} ms)`
     );
     console.log(
       ` [2] 200条真实独立TCP建连: ${REAL_TCP_CONNECTIONS} 个并发 Socket 握手耗时 ${connSetupMs} ms`
     );
     console.log(
-      ` [3] 880帧混合并发与对账 : 发送 ${REAL_TCP_CONNECTIONS * wireRounds} TCP + ${UDP_PER_ROUND * wireRounds} UDP = ${EXPECTED_TOTAL_FRAMES} 帧 (耗时 ${wireElapsedMs.toFixed(1)} ms) -> 在线命中 ${benchSeen.length}/${REAL_TCP_CONNECTIONS} 台`
+      ` [3] 880帧混合并发与对账 : 发送 ${REAL_TCP_CONNECTIONS * wireRounds} TCP + ${UDP_PER_ROUND * wireRounds} UDP = ${EXPECTED_TOTAL_FRAMES} 帧 (耗时 ${wireElapsedMs.toFixed(1)} ms) -> 在线命中 ${benchSeen.size}/${REAL_TCP_CONNECTIONS} 台`
     );
     console.log(
       `     逐帧精确会计等式    : deltaReceived=${deltaReceived} == persisted(${deltaPersisted}) + throttled(${deltaThrottled}) + walQueued(${deltaWalQueued}) + failed(${deltaFailed})`
@@ -466,9 +430,11 @@ async function runBenchmark() {
       ` [6] 180天容量与降频收益 : 1s全存 ${cap15s.rows.raw1sRowsPerDay.toLocaleString()} 行/天 vs 15s策略 ${cap15s.rows.policyRowsPerDay.toLocaleString()} 行/天 (缩减 ${cap15s.rows.rowReductionPercent}%, 推荐 ${cap15s.recommendedTier})`
     );
     console.log('==============================================================================');
-    console.log(' BENCHMARK RESULT: PASS (200 TCP SOCKETS + >=200-TERM WS + 880-FRAME RECONCILIATION VERIFIED)');
+    console.log(' 200 TCP 连接和 880 帧对账通过 · ' + targetLabel);
     console.log('==============================================================================');
   } finally {
+    for (const s of connections) s.destroy();
+    udpClient?.close();
     if (managedServer) {
       await managedServer.close();
     }

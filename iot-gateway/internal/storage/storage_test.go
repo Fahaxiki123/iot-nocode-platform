@@ -14,9 +14,9 @@ import (
 )
 
 // TestPGWireTypedNilPointersAndHashInPasswordDSN verifies Review Finding #9 & Addendum #32:
-// 1) All typed nil pointers (*int, *int64, *float64, *bool, *string, *time.Time) encode as SQL NULL (isNull=true),
-//    NEVER falling through to json.Marshal("null") which triggered PG 22P02 on INT/BOOLEAN columns!
-// 2) ParsePGDSN preserves '#', '!', and '?' characters inside postgres:// URL passwords.
+//  1. All typed nil pointers (*int, *int64, *float64, *bool, *string, *time.Time) encode as SQL NULL (isNull=true),
+//     NEVER falling through to json.Marshal("null") which triggered PG 22P02 on INT/BOOLEAN columns!
+//  2. ParsePGDSN preserves '#', '!', and '?' characters inside postgres:// URL passwords.
 func TestPGWireTypedNilPointersAndHashInPasswordDSN(t *testing.T) {
 	var nilInt *int
 	var nilInt64 *int64
@@ -156,7 +156,8 @@ func TestDiskWALQuarantineCorruptAndPermanentErrorsAndOutageReplay(t *testing.T)
 
 // TestCombinedStoragePolicyAlarmRecoveryAndZeroCarryOver verifies Review Findings #9, #14 & #17:
 // 1) Combined periodic (15s) + OnChangeEnabled (sub-15s delta spike persists immediately as "on_change")
-//    + immediate alarm trigger ("on_alarm") + immediate alarm recovery ("alarm_recovery").
+//   - immediate alarm trigger ("on_alarm") + immediate alarm recovery ("alarm_recovery").
+//
 // 2) Legacy 10+4N 0x0002 (4-slot) and 0x0003 (1-slot status-only) frames NEVER borrow previous temperature/flow/alarm/GPS!
 func TestCombinedStoragePolicyAlarmRecoveryAndZeroCarryOver(t *testing.T) {
 	reg := protocol.NewDefaultRegistry()
@@ -347,8 +348,17 @@ func TestPatchNoCodeColumnImmutabilityMappedAliasesAndIngestCounters(t *testing.
 	}
 
 	// 2. Mapped alias projection (#7): oxygen_raw -> oxygen_percent
+	reg.Upsert(protocol.ProtocolTemplate{
+		ID: "tpl-oxygen", VersionType: protocol.Version14Plus4N, IsActive: true,
+		Commands: []protocol.CommandDef{{CmdHex: "0x0001", Direction: "uplink",
+			Slots: []protocol.SlotDef{{FieldKey: "oxygen_raw", DataType: "float32"}}}},
+	})
+	if _, err := mgr.AddNoCodeColumn(context.Background(), "telemetry_records",
+		NoCodeColumn{ColKey: "oxygen_percent", DataType: "number"}, nil); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := mgr.UpsertMapping(context.Background(), FieldMapping{
-		TemplateID:   protocol.DefaultTemplate14ID,
+		TemplateID:   "tpl-oxygen",
 		CmdHex:       "0x0001",
 		FieldKey:     "oxygen_raw",
 		TargetTable:  "telemetry_records",
@@ -356,7 +366,7 @@ func TestPatchNoCodeColumnImmutabilityMappedAliasesAndIngestCounters(t *testing.
 	}); err != nil {
 		t.Fatalf("UpsertMapping: %v", err)
 	}
-	proj := mgr.ProjectMappedAliases(protocol.DefaultTemplate14ID, "0x0001", map[string]float64{"oxygen_raw": 20.9, "temperature": 22.1})
+	proj := mgr.ProjectMappedAliases("tpl-oxygen", "0x0001", map[string]float64{"oxygen_raw": 20.9, "temperature": 22.1})
 	if proj["oxygen_raw"] != 20.9 || proj["oxygen_percent"] != 20.9 || proj["temperature"] != 22.1 {
 		t.Fatalf("expected mapped alias oxygen_percent=20.9 alongside oxygen_raw, got %+v", proj)
 	}

@@ -107,7 +107,12 @@ func (p *StoragePolicy) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &r); err != nil {
 		return err
 	}
-	p.Mode = r.Mode
+	// An existing policy is a patch target. Omitted flags and thresholds
+	// must survive a retention-only edit, including explicit false values.
+	fresh := p.Mode == ""
+	if r.Mode != "" {
+		p.Mode = r.Mode
+	}
 	if r.IntervalSec != nil {
 		p.IntervalSec = *r.IntervalSec
 	} else if r.PeriodicIntervalSec != nil {
@@ -115,9 +120,9 @@ func (p *StoragePolicy) UnmarshalJSON(data []byte) error {
 	} else if r.IntervalSecSnake != nil {
 		p.IntervalSec = *r.IntervalSecSnake
 	}
-	if len(r.DeltaThresholds) > 0 {
+	if r.DeltaThresholds != nil {
 		p.DeltaThresholds = r.DeltaThresholds
-	} else if len(r.DeltaThresholdsSnake) > 0 {
+	} else if r.DeltaThresholdsSnake != nil {
 		p.DeltaThresholds = r.DeltaThresholdsSnake
 	}
 	hasDeltaField := false
@@ -139,7 +144,7 @@ func (p *StoragePolicy) UnmarshalJSON(data []byte) error {
 		p.OnChangeEnabled = *r.OnChangeEnabledSnake
 	case r.Mode == PolicyOnChange:
 		p.OnChangeEnabled = true
-	default:
+	case fresh:
 		p.OnChangeEnabled = hasDeltaField || len(p.DeltaThresholds) > 0
 	}
 	switch {
@@ -151,7 +156,7 @@ func (p *StoragePolicy) UnmarshalJSON(data []byte) error {
 		p.AlarmImmediate = *r.OnAlarm
 	case r.OnAlarmSnake != nil:
 		p.AlarmImmediate = *r.OnAlarmSnake
-	default:
+	case fresh:
 		p.AlarmImmediate = true
 	}
 	if r.HighFreqIntervalMs != nil {
@@ -173,7 +178,7 @@ func (p *StoragePolicy) UnmarshalJSON(data []byte) error {
 		p.WALEnabled = *r.WALBackfill
 	case r.WALBackfillSnake != nil:
 		p.WALEnabled = *r.WALBackfillSnake
-	default:
+	case fresh:
 		p.WALEnabled = true
 	}
 	return nil
@@ -242,30 +247,39 @@ type Site struct {
 
 // TerminalLedger represents a row in the relational terminals ledger with nullable *float64 Lon/Lat (#17).
 type TerminalLedger struct {
-	ID                  int64          `json:"id"`
-	DeviceAddr          string         `json:"deviceAddr"`
-	Name                string         `json:"name"`
-	ProjectID           int64          `json:"projectId"`
-	ProjectName         string         `json:"projectName,omitempty"`
-	SiteID              int64          `json:"siteId"`
-	SiteName            string         `json:"siteName,omitempty"`
-	SiteGroup           string         `json:"siteGroup,omitempty"`
-	ProtocolVersion     string         `json:"protocolVersion"` // "14+4N" | "10+4N"
-	TemplateID          string         `json:"templateId"`
-	Lon                 *float64       `json:"lon"`
-	Lat                 *float64       `json:"lat"`
-	HasGPS              bool           `json:"hasGps"`
-	LocationSource      string         `json:"locationSource"`
-	CoordSystem         string         `json:"coordSystem"`
-	ManualCoordOverride bool           `json:"manualCoordOverride"`
-	LocationUpdatedAt   *time.Time     `json:"locationUpdatedAt,omitempty"`
-	OnlineStatus        string         `json:"onlineStatus"`
-	LastSeenAt          *time.Time     `json:"lastSeenAt,omitempty"`
-	LatestMetrics       map[string]any `json:"latestMetrics"`
-	FirmwareVer         string         `json:"firmwareVer"`
-	Remark              string         `json:"remark"`
-	CreatedAt           time.Time      `json:"createdAt"`
-	UpdatedAt           time.Time      `json:"updatedAt"`
+	ClaimStatus         string               `json:"claimStatus"`
+	CommMode            string               `json:"commMode"`
+	ReportIntervalSec   int                  `json:"reportIntervalSec"`
+	MaxMissedReports    int                  `json:"maxMissedReports"`
+	GraceSec            int                  `json:"graceSec"`
+	LastRegularAt       *time.Time           `json:"lastRegularAt,omitempty"`
+	LastCollectedAt     *time.Time           `json:"lastCollectedAt,omitempty"`
+	MetricCollectedAt   map[string]time.Time `json:"metricCollectedAt,omitempty"`
+	MetricCommands      map[string]string    `json:"metricCommands,omitempty"`
+	ID                  int64                `json:"id"`
+	DeviceAddr          string               `json:"deviceAddr"`
+	Name                string               `json:"name"`
+	ProjectID           int64                `json:"projectId"`
+	ProjectName         string               `json:"projectName,omitempty"`
+	SiteID              int64                `json:"siteId"`
+	SiteName            string               `json:"siteName,omitempty"`
+	SiteGroup           string               `json:"siteGroup,omitempty"`
+	ProtocolVersion     string               `json:"protocolVersion"` // "14+4N" | "10+4N"
+	TemplateID          string               `json:"templateId"`
+	Lon                 *float64             `json:"lon"`
+	Lat                 *float64             `json:"lat"`
+	HasGPS              bool                 `json:"hasGps"`
+	LocationSource      string               `json:"locationSource"`
+	CoordSystem         string               `json:"coordSystem"`
+	ManualCoordOverride bool                 `json:"manualCoordOverride"`
+	LocationUpdatedAt   *time.Time           `json:"locationUpdatedAt,omitempty"`
+	OnlineStatus        string               `json:"onlineStatus"`
+	LastSeenAt          *time.Time           `json:"lastSeenAt,omitempty"`
+	LatestMetrics       map[string]any       `json:"latestMetrics"`
+	FirmwareVer         string               `json:"firmwareVer"`
+	Remark              string               `json:"remark"`
+	CreatedAt           time.Time            `json:"createdAt"`
+	UpdatedAt           time.Time            `json:"updatedAt"`
 }
 
 // MaintenanceRecord represents an O&M ledger entry linked to terminals and sites.
@@ -286,39 +300,43 @@ type MaintenanceRecord struct {
 
 // UILayout stores Mode A (grid) and Mode B (scada/canvas) visual screen definitions.
 type UILayout struct {
-	ID         int64          `json:"id"`
-	LayoutKey  string         `json:"layoutKey"`
-	Mode       string         `json:"mode"` // "grid" | "scada"
-	Title      string         `json:"title"`
-	ConfigJSON map[string]any `json:"configJson"`
-	UpdatedAt  time.Time      `json:"updatedAt"`
+	SiteGroup    string         `json:"siteGroup"`
+	OwnerAccount string         `json:"ownerAccount"`
+	IsGlobal     bool           `json:"isGlobal"`
+	ID           int64          `json:"id"`
+	LayoutKey    string         `json:"layoutKey"`
+	Mode         string         `json:"mode"` // "grid" | "scada"
+	Title        string         `json:"title"`
+	ConfigJSON   map[string]any `json:"configJson"`
+	UpdatedAt    time.Time      `json:"updatedAt"`
 }
 
 // TelemetryRow represents one persisted historical telemetry record with deterministic RecordUID (#12).
 type TelemetryRow struct {
-	ID            int64          `json:"id"`
-	RecordUID     string         `json:"recordUid"`
-	TableName     string         `json:"tableName"`
-	RecordedAt    time.Time      `json:"recordedAt"`
-	DeviceAddr    string         `json:"deviceAddr"`
-	TerminalID    int64          `json:"terminalId"`
-	TerminalName  string         `json:"terminalName,omitempty"`
-	ProjectID     int64          `json:"projectId,omitempty"`
-	SiteID        int64          `json:"siteId"`
-	SiteName      string         `json:"siteName,omitempty"`
-	SiteGroup     string         `json:"siteGroup,omitempty"`
-	CmdHex        string         `json:"cmdHex"`
-	SeqID         uint16         `json:"seqId"`
-	Temperature   *float64       `json:"temperature,omitempty"`
-	Pressure      *float64       `json:"pressure,omitempty"`
-	FlowRate      *float64       `json:"flowRate,omitempty"`
-	Voltage       *float64       `json:"voltage,omitempty"`
-	PumpRunning   *bool          `json:"pumpRunning,omitempty"`
-	AlarmCode     *int           `json:"alarmCode,omitempty"`
-	Lon           *float64       `json:"lon,omitempty"`
-	Lat           *float64       `json:"lat,omitempty"`
-	Metrics       map[string]any `json:"metrics"`
-	TriggerReason string         `json:"triggerReason"`
+	ID            int64            `json:"id"`
+	RecordUID     string           `json:"recordUid"`
+	TableName     string           `json:"tableName"`
+	RecordedAt    time.Time        `json:"recordedAt"`
+	DeviceAddr    string           `json:"deviceAddr"`
+	TerminalID    int64            `json:"terminalId"`
+	TerminalName  string           `json:"terminalName,omitempty"`
+	ProjectID     int64            `json:"projectId,omitempty"`
+	SiteID        int64            `json:"siteId"`
+	SiteName      string           `json:"siteName,omitempty"`
+	SiteGroup     string           `json:"siteGroup,omitempty"`
+	CmdHex        string           `json:"cmdHex"`
+	SeqID         uint16           `json:"seqId"`
+	Temperature   *float64         `json:"temperature,omitempty"`
+	Pressure      *float64         `json:"pressure,omitempty"`
+	FlowRate      *float64         `json:"flowRate,omitempty"`
+	Voltage       *float64         `json:"voltage,omitempty"`
+	PumpRunning   *bool            `json:"pumpRunning,omitempty"`
+	AlarmCode     *int             `json:"alarmCode,omitempty"`
+	Lon           *float64         `json:"lon,omitempty"`
+	Lat           *float64         `json:"lat,omitempty"`
+	Metrics       map[string]any   `json:"metrics"`
+	ColumnIDs     map[string]int64 `json:"columnIds,omitempty"` // stable targets for in-flight writes and WAL across renames
+	TriggerReason string           `json:"triggerReason"`
 }
 
 // QueryRequest defines the shared filter/sort/page payload for /api/v1/query/execute and /api/v1/query/export.
@@ -377,6 +395,7 @@ type WALRecord struct {
 	Kind       string                    `json:"kind"` // "telemetry" | "command_log" | "anomaly"
 	QueuedAt   time.Time                 `json:"queuedAt"`
 	Telemetry  *TelemetryRow             `json:"telemetry,omitempty"`
+	Runtime    *walRuntime               `json:"runtime,omitempty"`
 	CommandLog *receipt.CommandLog       `json:"commandLog,omitempty"`
 	Anomaly    *protocol.FrameAnomalyLog `json:"anomaly,omitempty"`
 }

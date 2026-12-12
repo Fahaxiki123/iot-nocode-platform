@@ -5,7 +5,10 @@
       {{ effectiveLock.reason || '未绑定有效设备，无法执行控制操作' }}
     </div>
 
+    <div v-else-if="fixedIssue" class="dcp-readonly-banner" role="status">{{ fixedIssue }}</div>
+
     <!-- 1. Read-Only Sensor (0 downlink commands declared in bound template) -->
+    <div v-else-if="!findTerminalTemplate(terminal)" class="dcp-readonly-banner">模板缺失或已停用，请核对设备绑定</div>
     <div v-else-if="downlinkCommands.length === 0" class="dcp-readonly-banner">
       <span class="dcp-ro-icon" aria-hidden="true">ℹ</span>
       <span>纯监测传感器（该终端仅支持数据上报，未配置控制命令）</span>
@@ -14,9 +17,10 @@
     <!-- 2. Dynamic Template-Driven Downlink Controls -->
     <div v-else class="dcp-body">
       <!-- Command selector when a board declares multiple downlink commands -->
-      <div v-if="downlinkCommands.length > 1" class="dcp-cmd-switcher">
+      <div v-if="!fixed && (downlinkCommands.length > 1 || !activeCmd)" class="dcp-cmd-switcher">
         <label class="dcp-small-label">控制指令</label>
         <select class="select dcp-cmd-select" v-model="selectedCmdHex" :disabled="isInteractionDisabled">
+          <option value="" disabled>请重新选择有效命令</option>
           <option v-for="c in downlinkCommands" :key="c.cmdHex" :value="c.cmdHex">
             0x{{ c.cmdHex }} · {{ c.name }}
           </option>
@@ -174,8 +178,9 @@
 
 <script setup>
 import { ref, computed, watch } from 'vue';
+import { cleanHex } from '../utils/protocolCodec.js';
 import {
-  getTerminalControlCommands,
+  getTerminalControlCommands, bindingIssue, findTerminalTemplate,
   getControlLockState,
   dispatchTerminalCommand
 } from '../store/platformStore.js';
@@ -189,6 +194,7 @@ const props = defineProps({
     type: Object,
     default: null
   },
+  binding: Object,
   preferredCmdHex: {
     type: String,
     default: ''
@@ -214,46 +220,42 @@ const effectiveLock = computed(() => {
 });
 
 const isInteractionDisabled = computed(() => {
-  return Boolean(effectiveLock.value?.locked || props.disabledEdit || sending.value);
+  return Boolean(fixedIssue.value || effectiveLock.value?.locked || props.disabledEdit || sending.value);
 });
 
 const downlinkCommands = computed(() => getTerminalControlCommands(props.terminal));
 
-watch(
-  [() => props.terminal?.deviceAddr, () => props.terminal?.templateId, downlinkCommands, () => props.preferredCmdHex],
-  () => {
-    const cmds = downlinkCommands.value;
-    if (cmds.length === 0) {
-      selectedCmdHex.value = '';
-      return;
-    }
-    const pref = String(props.preferredCmdHex || '').replace(/^0x/i, '').toUpperCase();
-    if (pref && cmds.some((c) => c.cmdHex === pref)) {
-      selectedCmdHex.value = pref;
-      return;
-    }
-    if (!cmds.some((c) => c.cmdHex === selectedCmdHex.value)) {
-      selectedCmdHex.value = cmds[0].cmdHex;
-    }
-  },
-  { immediate: true }
-);
-
-const activeCmd = computed(() => {
-  const cmds = downlinkCommands.value;
-  if (cmds.length === 0) return null;
-  return cmds.find((c) => c.cmdHex === selectedCmdHex.value) || cmds[0];
+const fixed = computed(() => Boolean(props.binding || props.preferredCmdHex));
+const fixedIssue = computed(() => {
+  if (props.binding) return bindingIssue(props.binding, props.terminal);
+  if (props.preferredCmdHex && !downlinkCommands.value.some(c => c.cmdHex === cleanHex(props.preferredCmdHex))) {
+    return '固定命令不可用，请重新绑定';
+  }
+  return '';
 });
 
-// Reset form values cleanly whenever bound terminal or selected command changes (zero stale carryover!)
-watch(
-  [() => props.terminal?.deviceAddr, () => activeCmd.value?.cmdHex, () => activeCmd.value?.slots?.length],
+const activeCmd = computed(() => {
+  if (fixedIssue.value) return null;
+  const hex = fixed.value ? cleanHex(props.binding?.cmdHex || props.preferredCmdHex) : selectedCmdHex.value;
+  return downlinkCommands.value.find(c => c.cmdHex === hex) || null;
+});
+
+// A removed command never silently changes the button into another action.
+watch(() => props.terminal?.id, () => {
+  const cmds = downlinkCommands.value;
+  selectedCmdHex.value = !fixed.value && cmds.length === 1 ? cmds[0].cmdHex : '';
+}, { immediate: true });
+watch(downlinkCommands, cmds => {
+  if (selectedCmdHex.value && !cmds.some(c => c.cmdHex === selectedCmdHex.value)) selectedCmdHex.value = '';
+});
+
+watch(() => JSON.stringify([props.terminal?.id, props.terminal?.deviceAddr, props.terminal?.templateId,
+  activeCmd.value?.templateRevision, activeCmd.value?.cmdHex, activeCmd.value?.slots, effectiveLock.value.locked]),
   () => {
     const count = activeCmd.value?.slots?.length || 0;
-    slotInputs.value = Array.from({ length: count }, () => '');
-    slotTouched.value = Array.from({ length: count }, () => false);
-  },
-  { immediate: true }
+    slotInputs.value = Array(count).fill('');
+    slotTouched.value = Array(count).fill(false);
+  }, { immediate: true }
 );
 
 function getSwitchLabel(slot, key, fallback) {
@@ -298,6 +300,9 @@ function validateSlotValue(slot, raw) {
   if (slot.controlWidget === 'switch') {
     if (num !== 0 && num !== 1) return `「${slot.label}」仅允许 0 或 1`;
     return '';
+  }
+  if (slot.enumLabels && !Object.hasOwn(slot.enumLabels, String(num))) {
+    return '请选择允许的值 ' + Object.keys(slot.enumLabels).join('、');
   }
   if (slot.min !== null && slot.min !== undefined && num < slot.min) {
     return `「${slot.label}」不得小于 ${slot.min}${slot.unit ? ` ${slot.unit}` : ''}`;

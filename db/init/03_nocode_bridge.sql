@@ -58,7 +58,7 @@ DECLARE
         'primary', 'foreign', 'references', 'constraint', 'default', 'null', 'true', 'false'
     ];
     v_protected_system_tables TEXT[] := ARRAY[
-        'iot_users', 'iot_site_permissions', 'iot_schema_meta',
+        'iot_users', 'iot_site_permissions', 'iot_schema_meta', 'iot_sessions',
         'users', 'roles', 'roles_users', 'collections', 'fields', 'ui_schemas',
         'projects', 'sites', 'terminals', 'maintenance_records',
         'protocol_templates', 'nocode_tables', 'nocode_columns', 'field_mappings',
@@ -87,7 +87,7 @@ BEGIN
             MESSAGE = format('禁止使用 SQL 保留关键字作为无代码标识符: %s', v_clean);
     END IF;
 
-    IF p_kind = 'business_table' AND v_clean = ANY(v_protected_system_tables) THEN
+    IF p_kind = 'business_table' AND (v_clean = ANY(v_protected_system_tables) OR v_clean ~ '^telemetry_records_y[0-9]{4}m[0-9]{2}$') THEN
         RAISE EXCEPTION USING
             ERRCODE = '42710',
             MESSAGE = format('表名 [%s] 属于平台或 NocoBase 受保护核心表，请使用自定义业务表名（如 biz_water_quality）', v_clean);
@@ -213,6 +213,8 @@ AS $$
              AND u.is_active = TRUE
             WHERE sp.account = trim(p_account)
               AND sp.can_edit_nocode = TRUE
+              AND sp.allowed_site_group IN ('ALL','*')
+              AND u.role <> 'viewer'
         )
     END;
 $$;
@@ -237,7 +239,7 @@ AS $$
               ON u.account = sp.account
              AND u.is_active = TRUE
             WHERE sp.account = trim(p_account)
-              AND sp.can_control = TRUE
+              AND u.role <> 'viewer' AND sp.can_control = TRUE
               AND (
                   sp.allowed_site_group IN ('ALL', '*')
                   OR (p_site_group IS NOT NULL AND sp.allowed_site_group = p_site_group)
@@ -306,6 +308,18 @@ AS $$
     WHERE public.app_is_account_allowed_site_group(p_account, s.site_group);
 $$;
 
+-- Only platform-owned business relations receive this policy. NocoBase's own metadata is untouched.
+CREATE OR REPLACE FUNCTION iot_legacy_readonly(p_name text)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+    EXECUTE format('REVOKE ALL ON TABLE public.%I FROM nocobase_user', p_name);
+    EXECUTE format('GRANT SELECT ON TABLE public.%I TO nocobase_user', p_name);
+    EXECUTE format('DROP POLICY IF EXISTS iot_legacy_read ON public.%I', p_name);
+    EXECUTE format('CREATE POLICY iot_legacy_read ON public.%I FOR SELECT TO nocobase_user USING (true)', p_name);
+END;
+$$;
+REVOKE EXECUTE ON FUNCTION public.iot_legacy_readonly(text) FROM PUBLIC, nocobase_user, iot_ingestor, iot_app;
+
 -- 为遥测分区子表挂载一致的 ENABLE + FORCE RLS 策略，封堵绕过父表直查子分区漏洞
 CREATE OR REPLACE FUNCTION apply_telemetry_partition_rls(p_part_name TEXT)
 RETURNS VOID
@@ -314,8 +328,8 @@ SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
 DECLARE
-    v_pol_app TEXT := left('rls_' || p_part_name || '_app', 63);
-    v_pol_svc TEXT := left('rls_' || p_part_name || '_svc', 63);
+    v_pol_app TEXT := 'rls_' || left(p_part_name, 55) || '_app';
+    v_pol_svc TEXT := 'rls_' || left(p_part_name, 55) || '_svc';
 BEGIN
     IF to_regclass(format('public.%I', p_part_name)) IS NULL THEN
         RETURN;
@@ -323,6 +337,7 @@ BEGIN
 
     EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', p_part_name);
     EXECUTE format('ALTER TABLE public.%I FORCE ROW LEVEL SECURITY', p_part_name);
+    EXECUTE format('REVOKE INSERT, UPDATE, DELETE ON public.%I FROM iot_app', p_part_name);
 
     EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', v_pol_app, p_part_name);
     EXECUTE format(
@@ -332,9 +347,10 @@ BEGIN
 
     EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', v_pol_svc, p_part_name);
     EXECUTE format(
-        'CREATE POLICY %I ON public.%I FOR ALL TO iot_ingestor, nocobase_user, iot_migrator USING (true) WITH CHECK (true)',
+        'CREATE POLICY %I ON public.%I FOR ALL TO iot_ingestor, iot_migrator USING (true) WITH CHECK (true)',
         v_pol_svc, p_part_name
     );
+    PERFORM public.iot_legacy_readonly(p_part_name);
 END;
 $$;
 
@@ -381,6 +397,11 @@ BEGIN
     v_merged_pol := v_default_pol || COALESCE(p_storage_policy, '{}'::jsonb);
     v_existed    := (to_regclass(format('public.%I', v_tbl_name)) IS NOT NULL);
 
+    IF v_existed AND NOT EXISTS (
+        SELECT 1 FROM public.nocode_tables WHERE table_name = v_tbl_name AND NOT is_system
+    ) THEN
+        RAISE EXCEPTION 'Business table name is in use' USING ERRCODE = '23505';
+    END IF;
     PERFORM set_config('app.in_nocode_fn', '1', true);
 
     -- 1) 创建带 record_uid 幂等键、终端/站点外键与确定性分页索引的物理业务表
@@ -427,14 +448,16 @@ BEGIN
     );
 
     -- 2) 授权并自动开启 ENABLE + FORCE ROW LEVEL SECURITY 站点级强制隔离
-    EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO iot_app, iot_ingestor, nocobase_user', v_tbl_name);
-    EXECUTE format('GRANT USAGE, SELECT, UPDATE ON SEQUENCE public.%I TO iot_app, iot_ingestor, nocobase_user', v_tbl_name || '_id_seq');
+    EXECUTE format('REVOKE INSERT, UPDATE, DELETE ON public.%I FROM iot_app', v_tbl_name);
+    EXECUTE format('GRANT SELECT ON public.%I TO iot_app', v_tbl_name);
+    EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON public.%I TO iot_ingestor', v_tbl_name);
+    EXECUTE format('GRANT USAGE, SELECT ON SEQUENCE %s TO iot_ingestor', pg_get_serial_sequence(format('public.%I', v_tbl_name), 'id'));
 
     EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', v_tbl_name);
     EXECUTE format('ALTER TABLE public.%I FORCE ROW LEVEL SECURITY', v_tbl_name);
 
-    v_pol_app := left('rls_' || v_tbl_name || '_app', 63);
-    v_pol_svc := left('rls_' || v_tbl_name || '_svc', 63);
+    v_pol_app := 'rls_' || left(v_tbl_name, 55) || '_app';
+    v_pol_svc := 'rls_' || left(v_tbl_name, 55) || '_svc';
 
     EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', v_pol_app, v_tbl_name);
     EXECUTE format(
@@ -444,9 +467,11 @@ BEGIN
 
     EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', v_pol_svc, v_tbl_name);
     EXECUTE format(
-        'CREATE POLICY %I ON public.%I FOR ALL TO iot_ingestor, nocobase_user, iot_migrator USING (true) WITH CHECK (true)',
+        'CREATE POLICY %I ON public.%I FOR ALL TO iot_ingestor, iot_migrator USING (true) WITH CHECK (true)',
         v_pol_svc, v_tbl_name
     );
+
+    PERFORM public.iot_legacy_readonly(v_tbl_name);
 
     -- 3) 登记或更新 nocode_tables 元数据
     INSERT INTO public.nocode_tables (table_name, display_name, is_system, storage_policy, updated_at)
@@ -491,6 +516,7 @@ DECLARE
     v_norm_type    VARCHAR(32);
     v_pg_type      TEXT;
     v_unit         VARCHAR(32) := left(trim(COALESCE(p_unit, '')), 32);
+    v_column_id    BIGINT;
     v_col_existed  BOOLEAN;
     v_payload      JSONB;
 BEGIN
@@ -528,6 +554,17 @@ BEGIN
 
     PERFORM set_config('app.in_nocode_fn', '1', true);
 
+    IF v_col_existed AND NOT EXISTS (
+        SELECT 1 FROM public.nocode_columns WHERE table_name = v_tbl_name AND col_key = v_col_key
+            AND public.nocode_normalize_data_type(data_type) = v_norm_type
+    ) AND NOT (v_tbl_name='telemetry_records' AND (
+        (v_col_key IN ('temperature','pressure','flow_rate','voltage','lon','lat') AND v_norm_type IN ('gps','number'))
+        OR (v_col_key='pump_running' AND v_norm_type='boolean')
+        OR (v_col_key='alarm_code' AND v_norm_type='integer')
+    )) THEN
+        RAISE EXCEPTION 'This column is reserved or has a different type' USING ERRCODE = '22023';
+    END IF;
+
     IF NOT v_col_existed THEN
         EXECUTE format(
             'ALTER TABLE public.%I ADD COLUMN IF NOT EXISTS %I %s',
@@ -553,10 +590,12 @@ BEGIN
             data_type    = CASE WHEN v_col_existed THEN public.nocode_columns.data_type ELSE EXCLUDED.data_type END,
             unit         = EXCLUDED.unit,
             sort_order   = EXCLUDED.sort_order,
-            updated_at   = NOW();
+            updated_at   = NOW()
+    RETURNING id INTO v_column_id;
 
     v_payload := jsonb_build_object(
         'event',        CASE WHEN v_col_existed THEN 'column_updated' ELSE 'column_added' END,
+        'column_id',    v_column_id,
         'table_name',   v_tbl_name,
         'col_key',      v_col_key,
         'display_name', v_disp_name,
@@ -572,6 +611,73 @@ BEGIN
     RETURN v_payload;
 END;
 $$;
+
+-- A single statement, including the DDL, is one transaction on one connection.
+-- The event trigger must not register the target key a second time. This is
+-- an invoker-rights function exclusively for the gateway's migration role.
+CREATE OR REPLACE FUNCTION public.nocode_rename_column(
+    p_table TEXT, p_from TEXT, p_to TEXT, p_label TEXT, p_unit TEXT, p_sort INT
+) RETURNS VOID LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp
+SET lock_timeout = '3s'
+AS $$
+DECLARE
+    n BIGINT;
+    expected BIGINT;
+    prev_guard TEXT := COALESCE(current_setting('app.in_nocode_fn', true),'0');
+    reserved_names TEXT[] := ARRAY['id','record_uid','recorded_at','device_addr','terminal_id',
+        'site_id','cmd_hex','seq_id','metrics','trigger_reason','created_at','updated_at'];
+BEGIN
+    PERFORM public.nocode_assert_valid_ident(p_table, 'table');
+    PERFORM public.nocode_assert_valid_ident(p_from, 'column');
+    PERFORM public.nocode_assert_valid_ident(p_to, 'column');
+    IF p_table='telemetry_records' THEN
+        reserved_names := reserved_names || ARRAY['temperature','pressure','flow_rate','voltage',
+            'pump_running','alarm_code','lon','lat'];
+    END IF;
+    IF p_from=ANY(reserved_names) OR p_to=ANY(reserved_names) OR p_table='terminals' THEN
+        RAISE EXCEPTION 'Reserved column cannot be renamed' USING ERRCODE='22023';
+    END IF;
+    PERFORM 1 FROM public.nocode_columns
+        WHERE table_name=p_table AND col_key=p_from FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Column % is no longer registered', p_from USING ERRCODE='42703';
+    END IF;
+    PERFORM set_config('app.in_nocode_fn','1',true);
+    EXECUTE format('ALTER TABLE public.%I RENAME COLUMN %I TO %I',p_table,p_from,p_to);
+    -- History and physical columns must keep the same keys. A target key
+    -- that already exists only in legacy JSON must not be overwritten either.
+    EXECUTE format('SELECT 1 FROM public.%I WHERE metrics ? $1 LIMIT 1',p_table)
+        INTO n USING p_to;
+    IF n IS NOT NULL THEN
+        RAISE EXCEPTION 'Historical JSON already uses %',p_to USING ERRCODE='42701';
+    END IF;
+    EXECUTE format('UPDATE public.%I
+        SET metrics=(metrics - $1) || jsonb_build_object($2, metrics -> $1)
+        WHERE metrics ? $1',p_table) USING p_from,p_to;
+    SELECT COUNT(*) INTO expected FROM public.field_mappings
+        WHERE target_table=p_table AND target_column=p_from;
+    UPDATE public.field_mappings SET target_column=p_to
+        WHERE target_table=p_table AND target_column=p_from;
+    GET DIAGNOSTICS n = ROW_COUNT;
+    IF n <> expected THEN
+        RAISE EXCEPTION 'Mappings changed during column rename' USING ERRCODE='40001';
+    END IF;
+    UPDATE public.nocode_columns SET col_key=p_to, display_name=p_label, unit=p_unit, sort_order=p_sort
+        WHERE table_name=p_table AND col_key=p_from;
+    GET DIAGNOSTICS n = ROW_COUNT;
+    IF n <> 1 THEN
+        RAISE EXCEPTION 'Expected one column registration, saw %',n;
+    END IF;
+    EXECUTE format('COMMENT ON COLUMN public.%I.%I IS %L',p_table,p_to,
+        CASE WHEN p_unit='' THEN p_label ELSE format('%s (%s)',p_label,p_unit) END);
+    PERFORM set_config('app.in_nocode_fn',prev_guard,true);
+    PERFORM pg_notify('nocode_schema_changed', jsonb_build_object(
+        'event','column_renamed','table_name',p_table,'previous_key',p_from,'col_key',p_to)::text);
+END;
+$$;
+REVOKE EXECUTE ON FUNCTION public.nocode_rename_column(TEXT,TEXT,TEXT,TEXT,TEXT,INT)
+    FROM PUBLIC, nocobase_user, iot_app, iot_ingestor;
 
 -- =============================================================================
 -- 4. NocoBase 主库直连联动触发器 (Direct NocoBase UI Edit -> Physical DDL + NOTIFY)
@@ -818,7 +924,7 @@ CREATE POLICY rls_projects_app_isolation ON public.projects
 
 DROP POLICY IF EXISTS rls_projects_service_access ON public.projects;
 CREATE POLICY rls_projects_service_access ON public.projects
-    FOR ALL TO iot_ingestor, nocobase_user, iot_migrator
+    FOR ALL TO iot_ingestor, iot_migrator
     USING (true) WITH CHECK (true);
 
 -- 5.2 sites RLS 策略
@@ -830,7 +936,7 @@ CREATE POLICY rls_sites_app_isolation ON public.sites
 
 DROP POLICY IF EXISTS rls_sites_service_access ON public.sites;
 CREATE POLICY rls_sites_service_access ON public.sites
-    FOR ALL TO iot_ingestor, nocobase_user, iot_migrator
+    FOR ALL TO iot_ingestor, iot_migrator
     USING (true) WITH CHECK (true);
 
 -- 5.3 terminals RLS 策略
@@ -842,7 +948,7 @@ CREATE POLICY rls_terminals_app_isolation ON public.terminals
 
 DROP POLICY IF EXISTS rls_terminals_service_access ON public.terminals;
 CREATE POLICY rls_terminals_service_access ON public.terminals
-    FOR ALL TO iot_ingestor, nocobase_user, iot_migrator
+    FOR ALL TO iot_ingestor, iot_migrator
     USING (true) WITH CHECK (true);
 
 -- 5.4 maintenance_records RLS 策略
@@ -864,7 +970,7 @@ CREATE POLICY rls_maintenance_app_isolation ON public.maintenance_records
 
 DROP POLICY IF EXISTS rls_maintenance_service_access ON public.maintenance_records;
 CREATE POLICY rls_maintenance_service_access ON public.maintenance_records
-    FOR ALL TO iot_ingestor, nocobase_user, iot_migrator
+    FOR ALL TO iot_ingestor, iot_migrator
     USING (true) WITH CHECK (true);
 
 -- 5.5 telemetry_records 父表及所有既有月度子分区 RLS 策略
@@ -876,7 +982,7 @@ CREATE POLICY rls_telemetry_app_isolation ON public.telemetry_records
 
 DROP POLICY IF EXISTS rls_telemetry_service_access ON public.telemetry_records;
 CREATE POLICY rls_telemetry_service_access ON public.telemetry_records
-    FOR ALL TO iot_ingestor, nocobase_user, iot_migrator
+    FOR ALL TO iot_ingestor, iot_migrator
     USING (true) WITH CHECK (true);
 
 DO $$

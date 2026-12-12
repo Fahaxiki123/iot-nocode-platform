@@ -1,0 +1,89 @@
+name: Phase 1 checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      pg:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: ephemeral_tests_only
+        ports:
+          - 127.0.0.1:15432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 3s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require executable LF-only shell scripts
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' file; do
+            test -x "$file" || { echo "Missing executable bit on $file"; exit 1; }
+            if grep -q $'\r' "$file"; then echo "CRLF in $file"; exit 1; fi
+            bash -n "$file"
+          done < <(git ls-files -z '*.sh')
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: iot-gateway/go.mod
+          cache: false
+      - name: Go tests against isolated PostgreSQL 16
+        working-directory: iot-gateway
+        env:
+          IOT_TEST_PG_URL: postgres://postgres:ephemeral_tests_only@127.0.0.1:15432/postgres?sslmode=disable
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test deploy/ops/*.test.mjs simulator/test_target.test.mjs
+      - working-directory: web-portal
+        run: |
+          npm ci
+          npm test
+          npm run build
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build and boot empty three-service installation
+        run: |
+          node deploy/ops/init-env.mjs
+          sed -i 's/^APP_ENV=development$/APP_ENV=production/' .env
+          test "$(docker compose config --services | wc -l)" -eq 3
+          test "$(docker compose --profile legacy-nocobase config --services | wc -l)" -eq 4
+          docker compose build
+          docker compose up --no-build --wait --wait-timeout 180
+          docker compose exec -T web-proxy nginx -t
+          node deploy/ops/check-compose.mjs
+      - name: Drive actual Vue forms against Go and PostgreSQL
+        run: |
+          npm --prefix web-portal ci
+          export IOT_UI_TEST_URL=http://127.0.0.1:8090
+          export IOT_UI_TEST_ADMIN_PASSWORD="$(sed -n 's/^BOOTSTRAP_ADMIN_PASSWORD=//p' .env)"
+          node web-portal/tests/live-vue.mjs
+      - name: Check optional legacy service and read-only business access
+        run: |
+          docker compose --profile legacy-nocobase up --no-build --wait --wait-timeout 360
+          node deploy/ops/check-compose.mjs --legacy
+      - name: Confirm rollback to default services
+        run: |
+          docker compose --profile legacy-nocobase stop nocobase-app
+          node deploy/ops/check-compose.mjs
+      - name: Check encrypted backup and database staging
+        run: |
+          docker compose stop web-proxy iot-gateway
+          export BACKUP_MODE=Docker BACKUP_PASSPHRASE="$(openssl rand -hex 32)"
+          deploy/ops/backup.sh "$RUNNER_TEMP/phase1_snapshot"
+          deploy/ops/restore.sh "$RUNNER_TEMP/phase1_snapshot.tar.gz" --verify-only
+      - if: always()
+        run: docker compose --profile legacy-nocobase down

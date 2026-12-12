@@ -15,8 +15,8 @@
  *        离线 409 防盲控、无 GPS 终端保持 null (#17)、离线瓦片 .mjs 脚本隐藏防护
  *
  * 用法：
- *   node simulator/test_4_scenarios.mjs                 # 自动连接已运行的 V2.0 :8080/:9100，若无则自举临时实例
- *   node simulator/test_4_scenarios.mjs --standalone    # 强制在独立随机空闲端口自举并完整测试，不触碰现有 :8080
+ *   node simulator/test_4_scenarios.mjs                 # 仅隔离测试库，需 Go 2.0.2 + PG16 和 demo_water_legacy.sql
+ *   node simulator/test_4_scenarios.mjs --standalone    # Node 单机模拟，不能作为 Go、PG 或真机验收
  */
 
 import net from 'node:net';
@@ -28,23 +28,9 @@ import {
   bufferToHex,
   ProtocolStreamAssembler,
 } from './protocol_codec.mjs';
-import { startAllInOneServer } from './local_all_in_one_dev.mjs';
+import { openTestTarget, commandFactory, prepareTelemetryFixtures } from './test_target.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-async function probeV20Server(baseUrl) {
-  try {
-    const res = await fetch(`${baseUrl}/api/v1/health`, { signal: AbortSignal.timeout(1200) });
-    if (!res.ok) return null;
-    const data = await res.json();
-    // 确认该服务端已支持 V2.0 /api/v1/auth/me 401 鉴权（避免误连旧版 V1.2 驻留进程）
-    const authProbe = await fetch(`${baseUrl}/api/v1/auth/me`, { signal: AbortSignal.timeout(1000) });
-    if (authProbe.status !== 401) return null;
-    return data;
-  } catch {
-    return null;
-  }
-}
 
 async function apiCall(baseUrl, pathname, { method = 'GET', token = '', extraHeaders = {}, body } = {}) {
   const headers = { ...extraHeaders };
@@ -133,39 +119,7 @@ function buildV20Uplink14N({
 }
 
 async function runSuite() {
-  const forceStandalone = process.argv.includes('--standalone') || process.env.FORCE_STANDALONE === '1';
-  const host = process.env.TEST_HOST || '127.0.0.1';
-  let httpPort = Number(process.env.HTTP_PORT || 8080);
-  let tcpPort = Number(process.env.TCP_PORT || 9100);
-  let udpPort = Number(process.env.UDP_PORT || 9100);
-  let baseUrl = `http://${host}:${httpPort}`;
-
-  let managedServer = null;
-  const existing = forceStandalone ? null : await probeV20Server(baseUrl);
-  let isNodeAllInOne = false;
-
-  if (existing) {
-    tcpPort = existing.ports?.tcp || tcpPort;
-    udpPort = existing.ports?.udp || udpPort;
-    isNodeAllInOne = existing.service === 'iot-platform-local-all-in-one';
-    console.log(`[E2E-V2] Attached to running V2.0 server (${existing.service || 'go-gateway'}) at ${baseUrl} (TCP:${tcpPort}, UDP:${udpPort})`);
-  } else {
-    managedServer = await startAllInOneServer({
-      bindHost: host,
-      httpPort: 0,
-      tcpPort: 0,
-      udpPort: 0,
-      terminalCount: 200,
-      frameAssemblyTimeoutMs: 400,
-      quiet: true,
-    });
-    httpPort = managedServer.ports.http;
-    tcpPort = managedServer.ports.tcp;
-    udpPort = managedServer.ports.udp;
-    baseUrl = `http://${host}:${httpPort}`;
-    isNodeAllInOne = true;
-    console.log(`[E2E-V2] Bootstrapped isolated V2.0 server at ${baseUrl} (TCP:${tcpPort}, UDP:${udpPort})`);
-  }
+  const { host, tcpPort, udpPort, baseUrl, managedServer, targetLabel } = await openTestTarget(200);
 
   const results = [];
   const recordPass = (name, detail) => {
@@ -175,7 +129,7 @@ async function runSuite() {
 
   try {
     console.log('==============================================================================');
-    console.log(' V2.0 黄金协议规范 + 全部 20 项复审修复闭环 E2E 自动化验证');
+    console.log(' 协议与网关端到端回归 · ' + targetLabel);
     console.log('==============================================================================');
 
     // ------------------------------------------------------------------------
@@ -195,6 +149,9 @@ async function runSuite() {
     const adminToken = await loginAccount(baseUrl, 'admin', 'Admin@2026!');
     const siteAToken = await loginAccount(baseUrl, 'operator_site_a', 'SiteA@2026!');
     const siteBToken = await loginAccount(baseUrl, 'operator_site_b', 'SiteB@2026!');
+
+    const command = await commandFactory(baseUrl, adminToken, managedServer);
+    if (!managedServer) await prepareTelemetryFixtures(baseUrl, adminToken, [0x0911, 0x0912, 0x0913, 0x0915, 0x0917]);
 
     const meRes = await apiCall(baseUrl, '/api/v1/auth/me', { token: adminToken });
     assert.equal(meRes.status, 200);
@@ -522,6 +479,7 @@ async function runSuite() {
         method: 'POST',
         token: adminToken,
         body: {
+          ...command('tpl-14n-default', '0x0101'),
           deviceAddr: '0x0102',
           actionLabel: '容差失配测试(0.48 vs 0.15)',
           params: { pumpSwitch: 1, targetPressure: 0.48 },
@@ -540,6 +498,7 @@ async function runSuite() {
         method: 'POST',
         token: adminToken,
         body: {
+          ...command('tpl-14n-default', '0x0101'),
           deviceAddr: '0x0102',
           actionLabel: '设备拒绝执行测试(exec_code=0)',
           params: { pumpSwitch: 1, targetPressure: 0.48 },
@@ -553,6 +512,7 @@ async function runSuite() {
         method: 'POST',
         token: adminToken,
         body: {
+          ...command('tpl-14n-default', '0x0101'),
           deviceAddr: '0x0102',
           actionLabel: '指令#1(故意超时)',
           params: { pumpSwitch: 1, targetPressure: 0.46 },
@@ -568,6 +528,7 @@ async function runSuite() {
         method: 'POST',
         token: adminToken,
         body: {
+          ...command('tpl-14n-default', '0x0101'),
           deviceAddr: '0x0102',
           actionLabel: '指令#2(并发等待正牌回执)',
           params: { pumpSwitch: 1, targetPressure: 0.51 },
@@ -617,13 +578,14 @@ async function runSuite() {
       assert.equal(cmd2Done.data.command.seqId, newSeqId);
       assert.equal(cmd2Done.data.command.receiptStatus, 'applied_confirmed');
 
-      // 4C: 同会话内同号重试幂等（发 2 次，板端仅执行 1 次） + 断线重连新会话隔离 (#5)
+      // 4C: 已完成的请求号重复提交只能执行一次 + 断线重连新会话隔离 (#5)
       replyBehavior = 'idempotent_ok';
       boardActuatorExecCount = 0;
       const retry1 = await apiCall(baseUrl, '/api/v1/commands/send', {
         method: 'POST',
         token: adminToken,
         body: {
+          ...command('tpl-14n-default', '0x0101'),
           deviceAddr: '0x0102',
           actionLabel: '同会话幂等指令',
           params: { pumpSwitch: 1, targetPressure: 0.49 },
@@ -633,6 +595,7 @@ async function runSuite() {
       const sameSessUid = retry1.data.command.commandUid;
       const sameSessSeq = retry1.data.command.seqId;
 
+      const sentBeforeRetry = wireDownlinks.length;
       const retry2 = await apiCall(baseUrl, '/api/v1/commands/send', {
         method: 'POST',
         token: adminToken,
@@ -643,7 +606,25 @@ async function runSuite() {
           params: { pumpSwitch: 1, targetPressure: 0.49 },
         },
       });
-      assert.equal(retry2.data.command.seqId, sameSessSeq);
+      if (managedServer) {
+        assert.equal(retry2.data.command.seqId, sameSessSeq);
+      } else {
+        // Completed commands are no longer eligible for a wire retry. Replaying
+        // the original UID instead returns the stored result without sending.
+        assert.equal(retry2.status, 409);
+        assert.equal(retry2.data.code, 'COMMAND_RETRY_FORBIDDEN');
+        const duplicate = await apiCall(baseUrl, '/api/v1/commands/send', {
+          method: 'POST', token: adminToken,
+          body: {
+            ...command('tpl-14n-default', '0x0101'), commandUid: sameSessUid,
+            deviceAddr: '0x0102', params: { pumpSwitch: 1, targetPressure: 0.49 },
+          },
+        });
+        assert.equal(duplicate.status, 200, JSON.stringify(duplicate.data));
+        assert.equal(duplicate.data.command.seqId, sameSessSeq);
+        assert.equal(duplicate.data.command.idempotentReplay, true);
+        assert.equal(wireDownlinks.length, sentBeforeRetry);
+      }
       assert.equal(boardActuatorExecCount, 1, 'Same-session retry must execute actuator ONCE');
 
       // 模拟板端断电重连（关闭旧 TCP 连接，建立全新 TCP 连接会话）-> 跨会话复用旧命令重试必须被拦截！
@@ -665,19 +646,20 @@ async function runSuite() {
           params: { pumpSwitch: 1, targetPressure: 0.49 },
         },
       });
-      // 无论网关返回 409 拒绝跨会话重试，还是分配全新会话命令号，都绝不得复用旧连接指令跨重连盲发
-      if (crossSessionRetry.status === 200) {
+      // 仅旧版 Node 模拟器保留早期行为，Go 必须拒绝跨会话重试。
+      if (managedServer && crossSessionRetry.status === 200) {
         assert.notEqual(crossSessionRetry.data.command.commandUid, sameSessUid);
       } else {
         assert.equal(crossSessionRetry.status, 409);
       }
       termSock.destroy();
 
-      // 4D (#7): 存量 10+4N 终端 (0x0203，与 PG16 04_seed_demo.sql 一致) 尝试下发设压必须返回 HTTP 400 CAPABILITY_UNSUPPORTED！
+      // 4D (#7): 存量 10+4N 终端 (0x0203，与 PG16 demo_water_legacy.sql 一致) 尝试下发设压必须返回 HTTP 400 CAPABILITY_UNSUPPORTED！
       const unsupportedSetPress = await apiCall(baseUrl, '/api/v1/commands/send', {
         method: 'POST',
         token: adminToken,
         body: {
+          ...command('tpl-10n-legacy', '0x0102'),
           deviceAddr: '0x0203',
           action: 'set_pressure',
           params: { targetPressure: 0.5 },
@@ -702,6 +684,7 @@ async function runSuite() {
         method: 'POST',
         token: adminToken,
         body: {
+          ...command('tpl-10n-legacy', '0x0102'),
           deviceAddr: '0x0203',
           params: { pumpSwitch: 1 },
           timeoutMs: 1800,
@@ -828,6 +811,7 @@ async function runSuite() {
         method: 'POST',
         token: siteAToken,
         body: {
+          ...command(targetB.templateId, targetB.protocolVersion === '10+4N' ? '0x0102' : '0x0101'),
           deviceAddr: targetB.deviceAddr,
           params: targetB.protocolVersion === '10+4N' ? { pumpSwitch: 0 } : { pumpSwitch: 0, targetPressure: 0.45 },
         },
@@ -845,18 +829,20 @@ async function runSuite() {
         method: 'POST',
         token: adminToken,
         body: {
+          ...command(offlineTarget.templateId, offlineTarget.protocolVersion === '10+4N' ? '0x0102' : '0x0101'),
           deviceAddr: offlineTarget.deviceAddr,
           params: offlineTarget.protocolVersion === '10+4N' ? { pumpSwitch: 1 } : { pumpSwitch: 1, targetPressure: 0.45 },
         },
       });
       assert.equal(blindCtrl.status, 409);
+      if (!managedServer) assert.equal(blindCtrl.data.code, 'TERMINAL_OFFLINE_BLIND_CONTROL_FORBIDDEN');
 
       const tileOk = await fetch(`${baseUrl}/tiles/8/213/104.png`);
       assert.equal(tileOk.status, 200);
       const tileScriptHidden = await fetch(`${baseUrl}/tiles/generate_offline_tiles.mjs`);
       assert.equal(tileScriptHidden.status, 404, '/tiles/*.mjs generator script must not be exposed over HTTP');
 
-      if (isNodeAllInOne) {
+      if (managedServer) {
         await apiCall(baseUrl, '/api/v1/wal/simulate', { method: 'POST', token: adminToken, body: { dbOutage: true } });
         const walSock = await connectTcp(host, tcpPort);
         for (let k = 1; k <= 3; k++) {
@@ -869,6 +855,7 @@ async function runSuite() {
         assert.ok(walRestore.data.flushedCount >= 3);
       }
 
+      if (!managedServer) console.log('  [范围] 本套件不模拟断库，真实数据库 WAL 回放由独立测试验收。');
       recordPass(
         '闭环 5 全栈安全·改列0丢包·分页全量CSV·空坐标与防盲控',
         `无 deviceAddr 拒为 400；30/30 在线改列 0 丢包；分页无重叠且全量导出 ${csvLines.length - 1} 行忽略 pageSize=10；${nullGpsTerms.length} 台无 GPS 终端保持 null；离线返回 409`
@@ -876,7 +863,7 @@ async function runSuite() {
     }
 
     console.log('==============================================================================');
-    console.log(` ALL ${results.length}/${results.length} V2.0 E2E SCENARIOS PASSED (100% PASS)`);
+    console.log(` ${results.length} 组测试通过 · ${targetLabel}`);
     console.log('==============================================================================');
   } finally {
     if (managedServer) {

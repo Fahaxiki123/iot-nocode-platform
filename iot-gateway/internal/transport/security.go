@@ -2,10 +2,12 @@ package transport
 
 import (
 	"bytes"
+	"container/list"
 	"fmt"
 	"net"
 	"strings"
 	"sync"
+	"time"
 )
 
 const DefaultAllowedCIDRs = "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,::1/128,fc00::/7"
@@ -13,12 +15,14 @@ const DefaultAllowedCIDRs = "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
 // SecurityGuard enforces controlled network CIDR allowlisting and optional registration token authentication
 // on the binary TCP/UDP :9100 ingress port (V1.2 Section 2.1 & Section 6.2).
 type SecurityGuard struct {
-	mu           sync.RWMutex
-	allowAll     bool
-	networks     []*net.IPNet
-	cidrStrings  []string
-	regToken     string
-	authedPeers  map[string]bool
+	mu          sync.RWMutex
+	allowAll    bool
+	networks    []*net.IPNet
+	cidrStrings []string
+	regToken    string
+	udpTTL      time.Duration
+	udpPeers    map[string]*list.Element
+	udpAge      list.List
 }
 
 // NewSecurityGuard parses a comma-separated list of CIDRs (or single IPs) plus an optional registration token.
@@ -27,8 +31,8 @@ func NewSecurityGuard(cidrsCSV string, regToken string) (*SecurityGuard, error) 
 		cidrsCSV = DefaultAllowedCIDRs
 	}
 	g := &SecurityGuard{
-		regToken:    strings.TrimSpace(regToken),
-		authedPeers: make(map[string]bool),
+		regToken: strings.TrimSpace(regToken),
+		udpTTL:   45 * time.Second, udpPeers: make(map[string]*list.Element),
 	}
 	for _, part := range strings.Split(cidrsCSV, ",") {
 		item := strings.TrimSpace(part)
@@ -72,7 +76,7 @@ func (g *SecurityGuard) AllowedCIDRs() []string {
 
 // RequiresToken returns true when optional registration token enforcement is enabled.
 func (g *SecurityGuard) RequiresToken() bool {
-	return g.regToken != ""
+	return g != nil && g.regToken != ""
 }
 
 // IsAddrAllowed checks whether remoteAddr (host:port or raw IP) belongs to ALLOWED_CIDRS.
@@ -118,46 +122,69 @@ func (g *SecurityGuard) IsAddrAllowed(remoteAddr string) bool {
 	return false
 }
 
-// ConsumeAuthPreface checks and strips an optional "AUTH <token>\n" handshake prefix from chunk.
-// Returns (remainingBytes, authorized).
-func (g *SecurityGuard) ConsumeAuthPreface(peerKey string, chunk []byte) ([]byte, bool) {
-	if g == nil || g.regToken == "" {
-		return chunk, true
-	}
-	g.mu.RLock()
-	already := g.authedPeers[peerKey]
-	g.mu.RUnlock()
-	if already {
-		return chunk, true
-	}
-
-	const prefix = "AUTH "
-	if len(chunk) >= len(prefix) && strings.EqualFold(string(chunk[:len(prefix)]), prefix) {
-		nl := bytes.IndexByte(chunk, '\n')
-		end := len(chunk)
-		rem := []byte(nil)
-		if nl >= 0 {
-			end = nl
-			rem = chunk[nl+1:]
-		}
-		candidate := strings.TrimSpace(string(chunk[len(prefix):end]))
-		if candidate == g.regToken {
-			g.mu.Lock()
-			g.authedPeers[peerKey] = true
-			g.mu.Unlock()
-			return rem, true
-		}
-		return nil, false
-	}
-	return nil, false
+// TCP authentication is scoped to one connection. Only UDP requires a
+// time-bounded LRU, since a datagram endpoint has no close notification.
+type udpAuthPeer struct {
+	key  string
+	seen time.Time
 }
 
-// ClearPeer forgets auth state when a TCP connection closes.
+const maxUDPPeers = 4096
+const authLineLimit = 256
+
+func (g *SecurityGuard) expireLocked(now time.Time) {
+	for e := g.udpAge.Front(); e != nil; e = g.udpAge.Front() {
+		p := e.Value.(udpAuthPeer)
+		if now.Sub(p.seen) <= g.udpTTL && len(g.udpPeers) <= maxUDPPeers {
+			return
+		}
+		delete(g.udpPeers, p.key)
+		g.udpAge.Remove(e)
+	}
+}
+
+func (g *SecurityGuard) ConsumeAuthPreface(peerKey string, chunk []byte) ([]byte, bool) {
+	if !g.RequiresToken() {
+		return chunk, true
+	}
+	udp := strings.HasPrefix(peerKey, "udp:")
+	if udp {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		now := time.Now()
+		g.expireLocked(now)
+		if e := g.udpPeers[peerKey]; e != nil && !bytes.HasPrefix(chunk, []byte("AUTH ")) {
+			e.Value = udpAuthPeer{peerKey, now}
+			g.udpAge.MoveToBack(e)
+			return chunk, true
+		}
+	}
+	end := bytes.IndexByte(chunk, '\n')
+	if end < 0 && udp {
+		end = len(chunk)
+	}
+	if end < 5 || end >= authLineLimit || !strings.EqualFold(string(chunk[:5]), "AUTH ") || strings.TrimSpace(string(chunk[5:end])) != g.regToken {
+		return nil, false
+	}
+	if udp {
+		if old := g.udpPeers[peerKey]; old != nil {
+			g.udpAge.Remove(old)
+		}
+		now := time.Now()
+		g.udpPeers[peerKey] = g.udpAge.PushBack(udpAuthPeer{peerKey, now})
+		g.expireLocked(now)
+	}
+	return chunk[min(len(chunk), end+1):], true
+}
+
 func (g *SecurityGuard) ClearPeer(peerKey string) {
-	if g == nil || g.regToken == "" {
+	if g == nil {
 		return
 	}
 	g.mu.Lock()
-	delete(g.authedPeers, peerKey)
-	g.mu.Unlock()
+	defer g.mu.Unlock()
+	if e := g.udpPeers[peerKey]; e != nil {
+		g.udpAge.Remove(e)
+		delete(g.udpPeers, peerKey)
+	}
 }

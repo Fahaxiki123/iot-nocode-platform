@@ -6,7 +6,7 @@
 --   1. 全程以非超管角色 `SET ROLE iot_migrator` 创建所有表与序列，配合 FORCE RLS 根除超管绕过 (#3)。
 --   2. 平台认证与权限表独立命名为 `public.iot_users` 与 `public.iot_site_permissions`，
 --      严禁创建 `public.users`，彻底避免与共库 NocoBase 系统 `users` 表冲突 (#2, #16)。
---   3. 新增 `public.iot_schema_meta` 初始化完成哨兵表，仅在 04_seed_demo.sql 末尾置为 TRUE，
+--   3. 新增 `public.iot_schema_meta` 初始化完成哨兵表，仅在 04_seed_bootstrap.sql 末尾置为 TRUE，
 --      防止容器异常重启时把半初始化残库误判为 healthy (#8)。
 --   4. `frame_anomaly_logs` 增加 `record_uid UNIQUE` 以支撑 WAL 崩溃恢复幂等去重 (#12)；
 --      `command_logs` 增加 `site_id` / `session_id` 及完整 V2.0 回执状态集 (#3, #4, #5)；
@@ -27,21 +27,21 @@ SET ROLE iot_migrator;
 
 CREATE TABLE IF NOT EXISTS iot_schema_meta (
     id              INT         PRIMARY KEY CHECK (id = 1),
-    schema_version  VARCHAR(16) NOT NULL DEFAULT '2.0.1',
+    schema_version  VARCHAR(16) NOT NULL DEFAULT '2.0.2',
     init_complete   BOOLEAN     NOT NULL DEFAULT FALSE,
     completed_at    TIMESTAMPTZ
 );
 
 INSERT INTO iot_schema_meta (id, schema_version, init_complete, completed_at)
-VALUES (1, '2.0.1', FALSE, NULL)
+VALUES (1, '2.0.2', FALSE, NULL)
 ON CONFLICT (id) DO UPDATE
-    SET schema_version = '2.0.1',
+    SET schema_version = '2.0.2',
         init_complete  = FALSE,
         completed_at   = NULL;
 
 GRANT SELECT ON TABLE iot_schema_meta TO PUBLIC;
 
-COMMENT ON TABLE iot_schema_meta IS '00..04 初始化全链路完成哨兵表（仅当 04_seed_demo.sql 最后一句执行成功后 init_complete 才为 TRUE）';
+COMMENT ON TABLE iot_schema_meta IS '00..04 初始化全链路完成哨兵表（仅当 04_seed_bootstrap.sql 最后一句执行成功后 init_complete 才为 TRUE）';
 
 -- 统一 updated_at 自动刷新触发器函数
 CREATE OR REPLACE FUNCTION tg_set_updated_at()
@@ -398,7 +398,7 @@ CREATE INDEX IF NOT EXISTS idx_iot_site_permissions_account ON iot_site_permissi
 
 COMMENT ON TABLE iot_site_permissions IS '站点分组级 RBAC 与细粒度操作能力授权表（ALL 代表全局站点；can_control 控制远程指令下发；can_edit_nocode 控制协议/无代码库表变更）';
 
--- V2.0.1 最小可见面收敛：禁止 nocobase_user 访问平台认证口令表、站点权限表与底层指令/异常帧审计表
+-- V2.0.2 最小可见面收敛：禁止 nocobase_user 访问平台认证口令表、站点权限表与底层指令/异常帧审计表
 REVOKE ALL ON TABLE
     public.iot_users,
     public.iot_site_permissions,

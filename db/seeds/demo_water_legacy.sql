@@ -1,27 +1,15 @@
--- =============================================================================
--- 分散终端远程监控与无代码配置平台 (V2.0)
--- 04_seed_demo.sql — 黄金 V2.0 协议字节契约、PBKDF2 真实认证种子、无 GPS 空坐标终端与初始化哨兵
---
--- V2.0 关键加固项:
---   1. 修复 #2 & #16：在 `public.iot_users` / `public.iot_site_permissions` 中写入真实
---      PBKDF2-HMAC-SHA256 (120,000 次迭代) 密码哈希 (`Admin@2026!` / `SiteA@2026!` / `SiteB@2026!`)。
---   2. 修复 #4, #7, #10, #11：严格对齐 V2.0 黄金协议字节契约：
---      - `tpl-14n-default`: `0x0001` (8槽46B上报), `0x0101` (2槽22B下发: pump_switch + target_pressure±0.02),
---        `0x8101` (2槽22B回执: exec_code=1成功 + applied_pressure)，标记 `pending_board_lock`。
---      - `tpl-10n-legacy`: `0x0002` (4槽26B无告警无GPS上报), `0x0003` (1槽14B状态上报),
---        `0x0102` (1槽14B仅启停控制 capabilities=["pump_switch"]，严禁伪造设压)。
---   3. 修复 #6：移除预置 `#42 已生效` 演示假指令日志，确保 `command_logs` 与 `frame_anomaly_logs`
---      初始零假数据，所有回执均源自真实指令交互。
---   4. 修复 #8：修复 PG16 `ROUND((...)::NUMERIC, 2)` 双精度提升报错，并将 `iot_schema_meta.init_complete = TRUE`
---      置于本文件最末尾，作为 `00..04` 全量执行成功的唯一健康判据。
---   5. 修复 #17：包含 2 台 `lon = NULL, lat = NULL` 的无 GPS 终端 (`0x0203`, `0x0302`)，
---      用于验证“位置未知 (N 台)”诚实展示，绝不回退默认坐标。
--- =============================================================================
-
+-- Optional development fixture. Do not mount on production or populated databases.
 SET client_encoding = 'UTF8';
 SET standard_conforming_strings = on;
 
 SET ROLE iot_migrator;
+DO $$
+BEGIN
+    IF EXISTS(SELECT 1 FROM public.iot_users) OR EXISTS(SELECT 1 FROM public.terminals) THEN
+        RAISE EXCEPTION 'Demo seed requires an empty development database';
+    END IF;
+END;
+$$;
 
 -- =============================================================================
 -- 1. 预置三类真实 PBKDF2-SHA256 认证账号与站点分组权限
@@ -45,11 +33,11 @@ ON CONFLICT (account) DO UPDATE
         password_hash = EXCLUDED.password_hash,
         is_active     = EXCLUDED.is_active;
 
-INSERT INTO iot_site_permissions (account, role, allowed_site_group, can_control, can_edit_nocode)
+INSERT INTO iot_site_permissions (account, role, allowed_site_group, can_control, can_edit_nocode, can_manage_assets)
 VALUES
-    ('admin',           'global_admin',    'ALL',          TRUE, TRUE),
-    ('operator_site_a', 'site_a_operator', 'SITE_GROUP_A', TRUE, FALSE),
-    ('operator_site_b', 'site_b_operator', 'SITE_GROUP_B', TRUE, FALSE)
+    ('admin',           'global_admin',    'ALL',          TRUE, TRUE, TRUE),
+    ('operator_site_a', 'site_a_operator', 'SITE_GROUP_A', TRUE, FALSE, TRUE),
+    ('operator_site_b', 'site_b_operator', 'SITE_GROUP_B', TRUE, FALSE, TRUE)
 ON CONFLICT (account, allowed_site_group) DO UPDATE
     SET role            = EXCLUDED.role,
         can_control     = EXCLUDED.can_control,
@@ -537,7 +525,7 @@ VALUES
       ]
     }'::jsonb
 )
-ON CONFLICT (layout_key) DO UPDATE
+ON CONFLICT (site_group, layout_key) DO UPDATE
     SET mode        = EXCLUDED.mode,
         title       = EXCLUDED.title,
         config_json = EXCLUDED.config_json;
@@ -560,14 +548,5 @@ SELECT setval(pg_get_serial_sequence('ui_layouts',           'id'), COALESCE((SE
 SELECT setval(pg_get_serial_sequence('telemetry_records',    'id'), COALESCE((SELECT MAX(id) FROM telemetry_records),    1), true);
 
 -- =============================================================================
--- 10. 全链路初始化完成原子哨兵（必须保持为整个 00..04 初始化序列的最后一条写入语句！）
--- =============================================================================
-
-INSERT INTO iot_schema_meta (id, schema_version, init_complete, completed_at)
-VALUES (1, '2.0.1', TRUE, NOW())
-ON CONFLICT (id) DO UPDATE
-    SET schema_version = '2.0.1',
-        init_complete  = TRUE,
-        completed_at   = NOW();
-
+UPDATE ui_layouts SET is_global = TRUE WHERE site_group = 'ALL';
 RESET ROLE;

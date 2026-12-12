@@ -138,10 +138,11 @@ BEGIN
             END IF;
 
             EXECUTE format(
-                'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO iot_app, iot_ingestor, nocobase_user',
+                'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO iot_app, iot_ingestor',
                 v_part_name
             );
 
+            EXECUTE format('GRANT SELECT ON TABLE public.%I TO nocobase_user', v_part_name);
             IF to_regprocedure('public.apply_telemetry_partition_rls(text)') IS NOT NULL THEN
                 PERFORM public.apply_telemetry_partition_rls(v_part_name);
             END IF;
@@ -165,7 +166,11 @@ BEGIN
         CREATE TABLE IF NOT EXISTS public.telemetry_records_default
             PARTITION OF public.telemetry_records DEFAULT;
         GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.telemetry_records_default
-            TO iot_app, iot_ingestor, nocobase_user;
+            TO iot_app, iot_ingestor;
+        GRANT SELECT ON TABLE public.telemetry_records_default TO nocobase_user;
+        IF to_regprocedure('public.apply_telemetry_partition_rls(text)') IS NOT NULL THEN
+            PERFORM public.apply_telemetry_partition_rls('telemetry_records_default');
+        END IF;
     END IF;
 END;
 $$;

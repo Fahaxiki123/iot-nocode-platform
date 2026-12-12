@@ -95,50 +95,33 @@ func FormatDeviceAddr(addr uint16) string {
 	return fmt.Sprintf("0x%04X", addr)
 }
 
-// NormalizeDeviceAddr converts "0101", "0x0101", "0X0101", etc. into canonical "0x0101" form.
+// NormalizeDeviceAddr preserves opaque IDs. Legacy binary addresses alone
+// are hexadecimal 1..4 digit values, optionally prefixed by 0x. Never turn
+// the numeric suffix of an unrelated asset ID into a downlink address.
 func NormalizeDeviceAddr(addr string) string {
 	clean := strings.TrimSpace(addr)
-	if clean == "" {
-		return ""
-	}
-	if u16, err := ParseDeviceAddrUint16(clean); err == nil && len(clean) <= 6 {
+	if u16, err := ParseDeviceAddrUint16(clean); err == nil {
 		return FormatDeviceAddr(u16)
+	}
+	if len(clean) > 2 && (strings.HasPrefix(clean, "0X") || strings.HasPrefix(clean, "0x")) {
+		return "0x" + strings.ToUpper(clean[2:])
 	}
 	return strings.ToUpper(clean)
 }
 
-// ParseDeviceAddrUint16 converts "0101", "0x0101", "T-0001", "DEV-012", etc. into uint16.
 func ParseDeviceAddrUint16(addr string) (uint16, error) {
 	clean := strings.TrimSpace(addr)
-	if clean == "" {
-		return 0, errors.New("empty device address")
-	}
 	if strings.HasPrefix(clean, "0x") || strings.HasPrefix(clean, "0X") {
-		v, err := strconv.ParseUint(clean[2:], 16, 16)
-		return uint16(v), err
+		clean = clean[2:]
 	}
-	isAllHex := len(clean) <= 4
-	for i := 0; i < len(clean) && isAllHex; i++ {
-		c := clean[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-			isAllHex = false
-		}
+	if clean == "" || len(clean) > 4 {
+		return 0, fmt.Errorf("invalid legacy device address %q", addr)
 	}
-	if isAllHex {
-		v, err := strconv.ParseUint(clean, 16, 16)
-		return uint16(v), err
+	v, err := strconv.ParseUint(clean, 16, 16)
+	if err != nil {
+		return 0, fmt.Errorf("invalid legacy device address %q", addr)
 	}
-	start := len(clean)
-	for start > 0 && clean[start-1] >= '0' && clean[start-1] <= '9' {
-		start--
-	}
-	if start < len(clean) {
-		v, err := strconv.ParseUint(clean[start:], 10, 16)
-		if err == nil {
-			return uint16(v), nil
-		}
-	}
-	return 0, fmt.Errorf("cannot convert deviceAddr %q to uint16", addr)
+	return uint16(v), nil
 }
 
 // CloneTemplate returns a deep copy of tpl with completely independent slices, maps, and pointers
@@ -191,6 +174,9 @@ func CloneTemplate(tpl ProtocolTemplate) ProtocolTemplate {
 // NormalizeTemplate deep-copies tpl and populates defaults without EVER mutating the caller's slices/maps in-place.
 func NormalizeTemplate(tpl ProtocolTemplate) ProtocolTemplate {
 	tpl = CloneTemplate(tpl)
+	if tpl.Revision < 1 {
+		tpl.Revision = 1
+	}
 	if strings.TrimSpace(tpl.VersionType) == "" {
 		tpl.VersionType = Version14Plus4N
 	}
@@ -223,29 +209,42 @@ func NormalizeTemplate(tpl ProtocolTemplate) ProtocolTemplate {
 
 	for i := range tpl.Commands {
 		dir := strings.ToLower(strings.TrimSpace(tpl.Commands[i].Direction))
-		switch dir {
-		case "up", "uplink":
-			tpl.Commands[i].Direction = "uplink"
-		case "down", "downlink", "control":
-			tpl.Commands[i].Direction = "downlink"
-			tpl.Commands[i].IsControl = true
-		case "ack", "receipt":
-			tpl.Commands[i].Direction = "receipt"
-			tpl.Commands[i].IsReceipt = true
+		// An explicit direction wins over stale flags retained by older editors.
+		if dir == "" {
+			switch {
+			case tpl.Commands[i].IsControl:
+				dir = "downlink"
+			case tpl.Commands[i].IsReceipt:
+				dir = "receipt"
+			default:
+				code, _ := ParseUint16Hex(tpl.Commands[i].CmdHex)
+				if code&0x8000 != 0 {
+					dir = "receipt"
+				} else {
+					dir = "uplink"
+				}
+			}
 		}
-
+		switch dir {
+		case "up":
+			dir = "uplink"
+		case "down", "control":
+			dir = "downlink"
+		case "ack":
+			dir = "receipt"
+		}
+		tpl.Commands[i].Direction = dir
+		tpl.Commands[i].IsControl = dir == "downlink"
+		tpl.Commands[i].IsReceipt = dir == "receipt"
 		if code, err := ParseUint16Hex(tpl.Commands[i].CmdHex); err == nil {
 			tpl.Commands[i].CmdHex = FormatCmdHex(code)
-			if code&0x8000 != 0 {
-				tpl.Commands[i].IsReceipt = true
-				if tpl.Commands[i].Direction == "" {
-					tpl.Commands[i].Direction = "receipt"
-				}
-				if tpl.Commands[i].PairedCmdHex == "" {
+			if tpl.Commands[i].PairedCmdHex == "" && tpl.VersionType == Version14Plus4N {
+				switch dir {
+				case "receipt":
 					tpl.Commands[i].PairedCmdHex = FormatCmdHex(code &^ 0x8000)
+				case "downlink":
+					tpl.Commands[i].PairedCmdHex = FormatCmdHex(code | 0x8000)
 				}
-			} else if tpl.Commands[i].IsControl && tpl.VersionType == Version14Plus4N && tpl.Commands[i].PairedCmdHex == "" {
-				tpl.Commands[i].PairedCmdHex = FormatCmdHex(code | 0x8000)
 			}
 		}
 		if pCode, err := ParseUint16Hex(tpl.Commands[i].PairedCmdHex); err == nil {
@@ -322,6 +321,7 @@ func ParseCommandsJSON(raw []byte) ([]CommandDef, error) {
 		c.CmdHex = strAny(m, "cmdHex", "cmd_hex", "cmd")
 		c.Name = strAny(m, "name", "label", "title")
 		c.Direction = strAny(m, "direction", "dir")
+		c.EventOnly = boolAny(m, "eventOnly", "event_only")
 		c.ExpectedSlots = intAny(m, "expectedSlots", "expected_slots", "expectedN", "expected_n", "slotCount", "slot_count", "n")
 		c.PairedCmdHex = strAny(m, "pairedCmdHex", "paired_cmd_hex", "pairedAckCmdHex", "pairedDownCmdHex", "pairedCmd", "ackCmdHex", "ack_cmd_hex")
 		c.IsReceipt = boolAny(m, "isReceipt", "is_receipt") || strings.EqualFold(c.Direction, "receipt") || strings.EqualFold(c.Direction, "ack")
@@ -379,6 +379,7 @@ func ParseCommandsJSON(raw []byte) ([]CommandDef, error) {
 						}
 					}
 					sd := SlotDef{
+						AckFieldKey:   strAny(sm, "ackFieldKey", "ack_field_key"),
 						SlotIndex:     intAnyDefault(sm, idx, "slotIndex", "slot_index", "index"),
 						FieldKey:      strAny(sm, "fieldKey", "field_key", "key"),
 						Label:         strAny(sm, "label", "name", "displayName", "display_name"),
@@ -441,15 +442,17 @@ func EncodeFrame(tpl ProtocolTemplate, deviceAddr uint16, cmdCode uint16, seqID 
 	}
 	header, err := ParseHexBytes(tpl.HeaderHex)
 	if err != nil || len(header) != 2 {
-		header = []byte{0xAA, 0x55}
+		return nil, errors.New("invalid template header")
 	}
 	tail, err := ParseHexBytes(tpl.TailHex)
 	if err != nil || len(tail) != 2 {
-		tail = []byte{0x55, 0xAA}
+		return nil, errors.New("invalid template tail")
 	}
 	order := byteOrderFor(tpl.Endianness)
-	cmdDef, _ := FindCommand(tpl, cmdCode)
-
+	cmdDef, found := FindCommand(tpl, cmdCode)
+	if !found || cmdDef.ExpectedSlots != len(slotValues) {
+		return nil, fmt.Errorf("unknown command or wrong slot count for 0x%04X", cmdCode)
+	}
 	n := len(slotValues)
 	dataBytes := make([]byte, n*4)
 	for i, val := range slotValues {
@@ -462,7 +465,9 @@ func EncodeFrame(tpl ProtocolTemplate, deviceAddr uint16, cmdCode uint16, seqID 
 				slot.Scale = 1.0
 			}
 		}
-		encodeSlotBytes(dataBytes[i*4:(i+1)*4], val, slot, order)
+		if err := encodeSlotBytes(dataBytes[i*4:(i+1)*4], val, slot, order); err != nil {
+			return nil, fmt.Errorf("slot %d: %w", i, err)
+		}
 	}
 
 	if tpl.VersionType == Version10Plus4N {
@@ -483,10 +488,10 @@ func EncodeFrame(tpl ProtocolTemplate, deviceAddr uint16, cmdCode uint16, seqID 
 	frameLen := uint16(14 + 4*n)
 	buf := make([]byte, int(frameLen))
 	copy(buf[0:2], header)
-	binary.LittleEndian.PutUint16(buf[2:4], frameLen)
+	order.PutUint16(buf[2:4], frameLen)
 	order.PutUint16(buf[4:6], deviceAddr)
 	order.PutUint16(buf[6:8], cmdCode)
-	binary.LittleEndian.PutUint16(buf[8:10], seqID)
+	order.PutUint16(buf[8:10], seqID)
 	copy(buf[10:10+4*n], dataBytes)
 	crc := ComputeChecksum(tpl.ChecksumAlgo, tpl.Endianness, buf[0:10+4*n])
 	chk := EncodeChecksum(tpl.ChecksumAlgo, tpl.Endianness, crc)
@@ -495,25 +500,56 @@ func EncodeFrame(tpl ProtocolTemplate, deviceAddr uint16, cmdCode uint16, seqID 
 	return buf, nil
 }
 
-func encodeSlotBytes(dst []byte, val float64, slot SlotDef, order binary.ByteOrder) {
+// EncodedValue validates the actual wire quantity. Engineering values can be
+// negative or fractional even for unsigned raw slots with a scale and offset.
+func EncodedValue(val float64, slot SlotDef) (float64, error) {
 	scale := slot.Scale
 	if scale == 0 {
-		scale = 1.0
+		scale = 1
 	}
-	rawVal := (val - slot.Offset) / scale
+	raw := (val - slot.Offset) / scale
+	if math.IsNaN(raw) || math.IsInf(raw, 0) {
+		return 0, errors.New("non-finite wire value")
+	}
+	switch strings.ToLower(strings.TrimSpace(slot.DataType)) {
+	case SlotTypeInt32, SlotTypeUint32:
+		whole := math.Round(raw)
+		// Permit only roundoff from converting scaled decimal engineering units.
+		if scale == 1 && slot.Offset == 0 && whole != raw || math.Abs(raw-whole) > 4*math.Abs(math.Nextafter(raw, math.Inf(1))-raw) {
+			return 0, errors.New("fractional integer wire value")
+		}
+		if strings.EqualFold(strings.TrimSpace(slot.DataType), SlotTypeUint32) {
+			if whole < 0 || whole > math.MaxUint32 {
+				return 0, errors.New("uint32 out of range")
+			}
+		} else if whole < math.MinInt32 || whole > math.MaxInt32 {
+			return 0, errors.New("int32 out of range")
+		}
+		return whole, nil
+	case "", SlotTypeFloat32:
+		if math.Abs(raw) > math.MaxFloat32 {
+			return 0, errors.New("float32 out of range")
+		}
+		return float64(float32(raw)), nil
+	default:
+		return 0, fmt.Errorf("unsupported slot type %q", slot.DataType)
+	}
+}
+
+func encodeSlotBytes(dst []byte, val float64, slot SlotDef, order binary.ByteOrder) error {
+	raw, err := EncodedValue(val, slot)
+	if err != nil {
+		return err
+	}
 	switch strings.ToLower(strings.TrimSpace(slot.DataType)) {
 	case SlotTypeInt32:
-		i32 := int32(math.Round(rawVal))
-		order.PutUint32(dst, uint32(i32))
+		order.PutUint32(dst, uint32(int32(raw)))
 	case SlotTypeUint32:
-		if rawVal < 0 {
-			rawVal = 0
-		}
-		u32 := uint32(math.Round(rawVal))
-		order.PutUint32(dst, u32)
+		order.PutUint32(dst, uint32(raw))
 	default:
-		order.PutUint32(dst, math.Float32bits(float32(rawVal)))
+		order.PutUint32(dst, math.Float32bits(float32(raw)))
 	}
+	return nil
 }
 
 func decodeSlotBytes(src []byte, slotIndex int, slot *SlotDef, order binary.ByteOrder) (DecodedField, error) {
@@ -621,7 +657,7 @@ func DecodeExactFrame(tpl ProtocolTemplate, raw []byte) (*DecodedFrame, string, 
 	if !bytes.Equal(raw[0:2], header) {
 		return nil, AnomalyBadLength, errors.New("header mismatch")
 	}
-	declaredLen := int(binary.LittleEndian.Uint16(raw[2:4]))
+	declaredLen := int(order.Uint16(raw[2:4]))
 	if declaredLen < MinFrame14Len || declaredLen > MaxFrame14Len || (declaredLen-MinFrame14Len)%4 != 0 {
 		return nil, AnomalyBadLength, fmt.Errorf("invalid 14+4N FrameLen=%d", declaredLen)
 	}
@@ -639,14 +675,14 @@ func DecodeExactFrame(tpl ProtocolTemplate, raw []byte) (*DecodedFrame, string, 
 
 	addrID := order.Uint16(raw[4:6])
 	cmdCode := order.Uint16(raw[6:8])
-	seqID := binary.LittleEndian.Uint16(raw[8:10])
+	seqID := order.Uint16(raw[8:10])
 	n := (declaredLen - 14) / 4
 
 	cmdDef, hasCmd := FindCommand(tpl, cmdCode)
 	if !hasCmd {
 		return nil, AnomalyUnknownCmd, fmt.Errorf("unknown 14+4N command 0x%04X in template %s", cmdCode, tpl.ID)
 	}
-	if cmdDef.ExpectedSlots > 0 && cmdDef.ExpectedSlots != n {
+	if cmdDef.ExpectedSlots != n {
 		return nil, AnomalyBadLength, fmt.Errorf("14+4N slot mismatch for 0x%04X: got %d expected %d", cmdCode, n, cmdDef.ExpectedSlots)
 	}
 
@@ -754,29 +790,30 @@ func buildDecodedFrame(
 	copy(rawCopy, raw)
 
 	return &DecodedFrame{
-		TemplateID:   tpl.ID,
-		VersionType:  tpl.VersionType,
-		RawBytes:     rawCopy,
-		RawHex:       FormatHexSpaced(rawCopy),
-		FrameLen:     len(rawCopy),
-		SlotCount:    n,
-		HeaderHex:    FormatHexCompact(rawCopy[0:2]),
-		TailHex:      FormatHexCompact(rawCopy[len(rawCopy)-2:]),
-		DeviceAddr:   FormatDeviceAddr(addrID),
-		DeviceAddrID: addrID,
-		CmdCode:      cmdCode,
-		CmdHex:       FormatCmdHex(cmdCode),
-		CmdName:      cmdName,
-		Direction:    dir,
-		IsReceipt:    isReceipt,
-		PairedCmdHex: pairedCmd,
-		SeqID:        seqID,
-		ChecksumAlgo: tpl.ChecksumAlgo,
-		ChecksumHex:  FormatHexCompact(chkWire),
-		Fields:       fields,
-		Values:       values,
-		GPS:          gps,
-		ReceivedAt:   time.Now().UTC(),
+		TemplateID:       tpl.ID,
+		TemplateRevision: tpl.Revision,
+		VersionType:      tpl.VersionType,
+		RawBytes:         rawCopy,
+		RawHex:           FormatHexSpaced(rawCopy),
+		FrameLen:         len(rawCopy),
+		SlotCount:        n,
+		HeaderHex:        FormatHexCompact(rawCopy[0:2]),
+		TailHex:          FormatHexCompact(rawCopy[len(rawCopy)-2:]),
+		DeviceAddr:       FormatDeviceAddr(addrID),
+		DeviceAddrID:     addrID,
+		CmdCode:          cmdCode,
+		CmdHex:           FormatCmdHex(cmdCode),
+		CmdName:          cmdName,
+		Direction:        dir,
+		IsReceipt:        isReceipt,
+		PairedCmdHex:     pairedCmd,
+		SeqID:            seqID,
+		ChecksumAlgo:     tpl.ChecksumAlgo,
+		ChecksumHex:      FormatHexCompact(chkWire),
+		Fields:           fields,
+		Values:           values,
+		GPS:              gps,
+		ReceivedAt:       time.Now().UTC(),
 	}, nil
 }
 
@@ -927,12 +964,12 @@ func PreviewHex(tpl ProtocolTemplate, rawHex string) PreviewResult {
 	}
 	res.HeaderHex = FormatHexCompact(raw[0:2])
 	res.HeaderValid = bytes.Equal(raw[0:2], expectedHeader)
-	declaredLen := int(binary.LittleEndian.Uint16(raw[2:4]))
+	declaredLen := int(order.Uint16(raw[2:4]))
 	res.FrameLen = declaredLen
 
 	res.Segments = append(res.Segments,
 		FrameSegment{Name: "Header", Offset: 0, Length: 2, Hex: res.HeaderHex, Meaning: fmt.Sprintf("帧头 (期望 %s)", tpl.HeaderHex)},
-		FrameSegment{Name: "FrameLen", Offset: 2, Length: 2, Hex: FormatHexCompact(raw[2:4]), Meaning: fmt.Sprintf("声明帧长 %d 字节 (uint16_le)", declaredLen)},
+		FrameSegment{Name: "FrameLen", Offset: 2, Length: 2, Hex: FormatHexCompact(raw[2:4]), Meaning: fmt.Sprintf("声明帧长 %d 字节 (uint16)", declaredLen)},
 	)
 
 	if declaredLen < MinFrame14Len || declaredLen > MaxFrame14Len || (declaredLen-MinFrame14Len)%4 != 0 {
@@ -950,7 +987,7 @@ func PreviewHex(tpl ProtocolTemplate, rawHex string) PreviewResult {
 
 	addrID := order.Uint16(raw[4:6])
 	cmdCode := order.Uint16(raw[6:8])
-	seqID := binary.LittleEndian.Uint16(raw[8:10])
+	seqID := order.Uint16(raw[8:10])
 	res.DeviceAddr = FormatDeviceAddr(addrID)
 	res.CmdHex = FormatCmdHex(cmdCode)
 	res.SeqID = seqID
@@ -968,7 +1005,7 @@ func PreviewHex(tpl ProtocolTemplate, rawHex string) PreviewResult {
 	res.Segments = append(res.Segments,
 		FrameSegment{Name: "DeviceAddr", Offset: 4, Length: 2, Hex: FormatHexCompact(raw[4:6]), Meaning: fmt.Sprintf("终端地址 %s", res.DeviceAddr)},
 		FrameSegment{Name: "Cmd", Offset: 6, Length: 2, Hex: FormatHexCompact(raw[6:8]), Meaning: fmt.Sprintf("功能码 %s %s", res.CmdHex, res.CmdName)},
-		FrameSegment{Name: "SeqID", Offset: 8, Length: 2, Hex: FormatHexCompact(raw[8:10]), Meaning: fmt.Sprintf("请求序号 #%d (uint16_le)", seqID)},
+		FrameSegment{Name: "SeqID", Offset: 8, Length: 2, Hex: FormatHexCompact(raw[8:10]), Meaning: fmt.Sprintf("请求序号 #%d (uint16)", seqID)},
 	)
 	if n > 0 {
 		res.Segments = append(res.Segments, FrameSegment{
@@ -1027,7 +1064,7 @@ func PreviewHex(tpl ProtocolTemplate, rawHex string) PreviewResult {
 		res.Valid = false
 		res.AnomalyReason = AnomalyUnknownCmd
 		res.Message = fmt.Sprintf("模板 %s 未定义命令码 %s", tpl.ID, res.CmdHex)
-	case cmdDef.ExpectedSlots > 0 && cmdDef.ExpectedSlots != n:
+	case cmdDef.ExpectedSlots != n:
 		res.Valid = false
 		res.AnomalyReason = AnomalyBadLength
 		res.Message = fmt.Sprintf("槽位数不匹配: 当前 %d 个，命令 %s 期望 %d 个", n, res.CmdHex, cmdDef.ExpectedSlots)

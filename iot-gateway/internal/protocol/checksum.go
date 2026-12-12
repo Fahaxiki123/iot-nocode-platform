@@ -13,7 +13,7 @@ func ComputeChecksum(algo string, endianness string, data []byte) uint16 {
 	case ChecksumSUM16:
 		return sum16(data)
 	case ChecksumXOR16:
-		return xor16(data, byteOrderFor(endianness))
+		return xor16(data, binary.LittleEndian)
 	case ChecksumCRC16Modbus, "":
 		fallthrough
 	default:
@@ -21,28 +21,17 @@ func ComputeChecksum(algo string, endianness string, data []byte) uint16 {
 	}
 }
 
-// EncodeChecksum writes the 16-bit checksum into a 2-byte slice according to algorithm and template endianness.
-// Per V1.2 spec: CRC16-MODBUS uses poly 0xA001, init 0xFFFF, little-endian on wire.
-// Other algorithms (CRC16-CCITT, SUM16, XOR16) follow the template's configured endianness.
+// Keep numeric checksum computation independent of the byte order on the wire.
+// The portal and the simulator encode all 16-bit fields in the template order.
 func EncodeChecksum(algo string, endianness string, crc uint16) [2]byte {
 	var out [2]byte
-	norm := strings.ToUpper(strings.TrimSpace(algo))
-	if norm == "" || norm == ChecksumCRC16Modbus {
-		binary.LittleEndian.PutUint16(out[:], crc)
-		return out
-	}
 	byteOrderFor(endianness).PutUint16(out[:], crc)
 	return out
 }
 
-// DecodeChecksum reads the 2-byte wire checksum using the matching endianness rule.
 func DecodeChecksum(algo string, endianness string, wire []byte) uint16 {
 	if len(wire) < 2 {
 		return 0
-	}
-	norm := strings.ToUpper(strings.TrimSpace(algo))
-	if norm == "" || norm == ChecksumCRC16Modbus {
-		return binary.LittleEndian.Uint16(wire[:2])
 	}
 	return byteOrderFor(endianness).Uint16(wire[:2])
 }

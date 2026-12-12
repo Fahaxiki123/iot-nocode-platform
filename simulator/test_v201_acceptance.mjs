@@ -9,15 +9,15 @@
  *      - 设备 B (`0x0402`): 独立温控器模板 (1 槽 0x0103 `target_temp` [-40..80°C]) -> 越界 99.0°C 返回 HTTP 400 + 0 字节；有效 -18.5°C 精确发送 18B `14+4N` 帧并收 `0x8103` 确认
  *      - 设备 C (`0x0403`): 组合控制泵站板 (`tpl-14n-default` 2 槽 0x0101) -> 缺失 `pump_switch` / 越界返回 HTTP 400 + 0 字节；停机 `[0, 0.61]` 与运行 `[1, 0.61]` 精确发送 22B `14+4N` 帧并打印完整 HEX
  *   2. `0x002E` (=46B) 存量 10+4N 地址与 46B 14+4N 帧多候选共存（同时覆盖 TCP 分片/粘包 与 UDP）
- *   3. 亚毫秒极速回执单调终态不回退校验（连续 5 次 0ms 回执全部保持 `applied_confirmed`，日志无回退 `pending`）
+ *   3. 即时回执单调终态不回退校验（连续 5 次模拟端即时回执全部保持 `applied_confirmed`，日志无回退 `pending`）
  *   4. WebSocket 安全加固：URL `?token=` 拒为 401；Cookie/Bearer 建连成功；登出 (`logout`) 与停用账号 (`isActive=false`) 在 <500ms 内即时断开活跃 WS
  *   5. `/api/v1/auth/verify-admin` 管理员门禁（匿名 401 / 普通运维 403 / 管理员 200）
  *   6. 映射目标列名实时投影 (`oxygen_raw` -> `oxygen_percent` 实时出现在 `/api/v1/realtime/snapshots`)
  *   7. 已有无代码列禁止修改 `dataType`（`PATCH` 改类型返回 HTTP 400，改中文名/单位返回 HTTP 200）
  *
  * 用法：
- *   node simulator/test_v201_acceptance.mjs                 # 自动连接运行中的 :8080/:9100，若无则自举临时实例
- *   node simulator/test_v201_acceptance.mjs --standalone    # 强制在随机空闲端口自举并完整测试
+ *   node simulator/test_v201_acceptance.mjs                 # 仅隔离测试库，需 Go 2.0.2 + PG16 和 demo_water_legacy.sql
+ *   node simulator/test_v201_acceptance.mjs --standalone    # Node 单机模拟，不能作为 Go、PG 或真机验收
  */
 
 import net from 'node:net';
@@ -30,21 +30,9 @@ import {
   bufferToHex,
   ProtocolStreamAssembler,
 } from './protocol_codec.mjs';
-import { startAllInOneServer } from './local_all_in_one_dev.mjs';
+import { openTestTarget, commandFactory } from './test_target.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-async function probeServer(baseUrl) {
-  try {
-    const res = await fetch(`${baseUrl}/api/v1/health`, { signal: AbortSignal.timeout(1200) });
-    if (!res.ok) return null;
-    const authProbe = await fetch(`${baseUrl}/api/v1/auth/me`, { signal: AbortSignal.timeout(1000) });
-    if (authProbe.status !== 401) return null;
-    return await res.json();
-  } catch {
-    return null;
-  }
-}
 
 async function apiCall(baseUrl, pathname, { method = 'GET', token = '', cookie = '', extraHeaders = {}, body } = {}) {
   const headers = { ...extraHeaders };
@@ -185,6 +173,7 @@ async function upsertTerminal(baseUrl, adminToken, siteId, spec) {
   const items = listRes.data.terminals || listRes.data.data || [];
   const found = items.find((t) => String(t.deviceAddr).toUpperCase() === spec.deviceAddr.toUpperCase());
   if (found) {
+    assert.ok(process.argv.includes('--standalone'), '请使用新的隔离测试库，测试地址已被登记 ' + spec.deviceAddr);
     const upd = await apiCall(baseUrl, `/api/v1/ledgers/terminals/${found.id}`, {
       method: 'PUT',
       token: adminToken,
@@ -204,36 +193,7 @@ async function upsertTerminal(baseUrl, adminToken, siteId, spec) {
 }
 
 async function runSuite() {
-  const forceStandalone = process.argv.includes('--standalone') || process.env.FORCE_STANDALONE === '1';
-  const host = process.env.TEST_HOST || '127.0.0.1';
-  let httpPort = Number(process.env.HTTP_PORT || 8080);
-  let tcpPort = Number(process.env.TCP_PORT || 9100);
-  let udpPort = Number(process.env.UDP_PORT || 9100);
-  let baseUrl = `http://${host}:${httpPort}`;
-
-  let managedServer = null;
-  const existing = forceStandalone ? null : await probeServer(baseUrl);
-
-  if (existing) {
-    tcpPort = existing.ports?.tcp || tcpPort;
-    udpPort = existing.ports?.udp || udpPort;
-    console.log(`[ACCEPT-V2.0.1] Attached to running server (${existing.service || 'iot-gateway'}) at ${baseUrl} (TCP:${tcpPort}, UDP:${udpPort})`);
-  } else {
-    managedServer = await startAllInOneServer({
-      bindHost: host,
-      httpPort: 0,
-      tcpPort: 0,
-      udpPort: 0,
-      terminalCount: 40,
-      frameAssemblyTimeoutMs: 400,
-      quiet: true,
-    });
-    httpPort = managedServer.ports.http;
-    tcpPort = managedServer.ports.tcp;
-    udpPort = managedServer.ports.udp;
-    baseUrl = `http://${host}:${httpPort}`;
-    console.log(`[ACCEPT-V2.0.1] Bootstrapped isolated V2.0.1 server at ${baseUrl} (TCP:${tcpPort}, UDP:${udpPort})`);
-  }
+  const { host, httpPort, tcpPort, udpPort, baseUrl, managedServer, targetLabel } = await openTestTarget(40);
 
   const results = [];
   const recordPass = (name, detail) => {
@@ -248,7 +208,7 @@ async function runSuite() {
 
   try {
     console.log('==============================================================================');
-    console.log(' V2.0.1 专项加固与三类设备模板驱动控制验收套件');
+    console.log(' 三类设备模板驱动控制回归 · ' + targetLabel);
     console.log('==============================================================================');
 
     adminToken = await loginAccount(baseUrl, 'admin', 'Admin@2026!');
@@ -258,7 +218,7 @@ async function runSuite() {
     const sitesRes = await apiCall(baseUrl, '/api/v1/ledgers/sites', { token: adminToken });
     assert.equal(sitesRes.status, 200);
     const siteList = sitesRes.data.sites || sitesRes.data.data || [];
-    const siteA = siteList.find((s) => s.siteGroup === 'SITE_GROUP_A') || siteList[0];
+    const siteA = siteList.find((s) => s.siteGroup === 'SITE_GROUP_A');
     assert.ok(siteA, 'SITE_GROUP_A site must exist');
 
     // ========================================================================
@@ -359,6 +319,8 @@ async function runSuite() {
       const r2 = await apiCall(baseUrl, '/api/v1/protocols', { method: 'POST', token: adminToken, body: tempCtrlTpl });
       assert.ok(r2.status === 200 || r2.status === 201, `Save temp template failed: ${JSON.stringify(r2.data)}`);
 
+      const command = await commandFactory(baseUrl, adminToken, managedServer);
+
       // 注册 3 台验收终端
       const tRo = await upsertTerminal(baseUrl, adminToken, siteA.id, {
         deviceAddr: '0x0401',
@@ -415,16 +377,17 @@ async function runSuite() {
       const roReject1 = await apiCall(baseUrl, '/api/v1/commands/send', {
         method: 'POST',
         token: adminToken,
-        body: { deviceAddr: '0x0401', cmdHex: '0x0101', slotValues: [1, 0.5] },
+        body: { ...command('tpl-v201-readonly-sensor'), deviceAddr: '0x0401', cmdHex: '0x0101', slotValues: [1, 0.5] },
       });
       assert.equal(roReject1.status, 400, `Read-only sensor MUST return HTTP 400, got ${roReject1.status}: ${JSON.stringify(roReject1.data)}`);
 
       const roReject2 = await apiCall(baseUrl, '/api/v1/commands/send', {
         method: 'POST',
         token: adminToken,
-        body: { deviceAddr: '0x0401', params: { pump_switch: 1 } },
+        body: { ...command('tpl-v201-readonly-sensor'), deviceAddr: '0x0401', params: { pump_switch: 1 } },
       });
-      assert.equal(roReject2.status, 400, `Read-only sensor fallback send MUST return HTTP 400`);
+      assert.equal(roReject2.status, managedServer ? 400 : 409, 'Missing command must not fall back to another command');
+      if (!managedServer) assert.equal(roReject2.data.code, 'TEMPLATE_STALE');
       await sleep(50);
       assert.equal(roWireBytes, 0, `Read-only sensor MUST receive 0 wire bytes, got ${roWireBytes}`);
 
@@ -471,7 +434,7 @@ async function runSuite() {
       const tempOutOfRange = await apiCall(baseUrl, '/api/v1/commands/send', {
         method: 'POST',
         token: adminToken,
-        body: { deviceAddr: '0x0402', cmdHex: '0x0103', slotValues: [99.0], params: { target_temp: 99.0 } },
+        body: { ...command('tpl-v201-temp-ctrl'), deviceAddr: '0x0402', cmdHex: '0x0103', slotValues: [99.0], params: { target_temp: 99.0 } },
       });
       assert.equal(
         tempOutOfRange.status,
@@ -486,6 +449,7 @@ async function runSuite() {
         method: 'POST',
         token: adminToken,
         body: {
+          ...command('tpl-v201-temp-ctrl'),
           deviceAddr: '0x0402',
           cmdHex: '0x0103',
           slotValues: [-18.5],
@@ -502,6 +466,28 @@ async function runSuite() {
       assert.equal(tempWireBuf.readUInt16LE(6), 0x0103, 'Cmd must be 0x0103');
       assert.ok(Math.abs(tempWireBuf.readFloatLE(10) - -18.5) < 1e-4, 'Slot[0] float32 must be -18.5');
       wireProofHex.temp18B = bufferToHex(tempWireBuf);
+      if (!managedServer) {
+        // Keep the original button binding and revision while the fixture is
+        // edited. Neither an old form nor a refreshed disabled template may send.
+        const original = command(tempCtrlTpl.id, '0x0103');
+        const disabled = await apiCall(baseUrl, '/api/v1/protocols/' + tempCtrlTpl.id, {
+          method: 'PUT', token: adminToken, body: { revision: original.templateRevision, isActive: false },
+        });
+        assert.equal(disabled.status, 200, JSON.stringify(disabled.data));
+        assert.equal(disabled.data.template.revision, original.templateRevision + 1);
+        for (const templateRevision of [original.templateRevision, disabled.data.template.revision]) {
+          const rejected = await apiCall(baseUrl, '/api/v1/commands/send', {
+            method: 'POST', token: adminToken, body: {
+              ...original, commandUid: crypto.randomUUID(), templateRevision, deviceAddr: '0x0402', slotValues: [-18.5],
+            },
+          });
+          assert.equal(rejected.status, 409, JSON.stringify(rejected.data));
+          assert.equal(rejected.data.code, 'TEMPLATE_STALE');
+        }
+        await sleep(60);
+        assert.equal(Buffer.concat(tempRawWireChunks).length, tempWireBuf.length, 'Disabled template emitted extra bytes');
+        recordPass('C12 模板停用', '原修订号与最新修订号两次请求均返回 409 TEMPLATE_STALE，模拟终端新增接收 0 字节');
+      }
 
       // --- 设备 3：组合控制泵站板 (0x0403, tpl-14n-default 0x0101 22B) ---
       const comboSock = await connectTcp(host, tcpPort);
@@ -551,7 +537,7 @@ async function runSuite() {
       const partialCombo1 = await apiCall(baseUrl, '/api/v1/commands/send', {
         method: 'POST',
         token: adminToken,
-        body: { deviceAddr: '0x0403', cmdHex: '0x0101', params: { target_pressure: 0.61 } },
+        body: { ...command('tpl-14n-default'), deviceAddr: '0x0403', cmdHex: '0x0101', params: { target_pressure: 0.61 } },
       });
       assert.equal(
         partialCombo1.status,
@@ -562,14 +548,14 @@ async function runSuite() {
       const partialCombo2 = await apiCall(baseUrl, '/api/v1/commands/send', {
         method: 'POST',
         token: adminToken,
-        body: { deviceAddr: '0x0403', cmdHex: '0x0101', slotValues: [0.61] },
+        body: { ...command('tpl-14n-default'), deviceAddr: '0x0403', cmdHex: '0x0101', slotValues: [0.61] },
       });
       assert.equal(partialCombo2.status, 400, 'Combo cmd with 1-element slotValues MUST return HTTP 400');
 
       const outOfRangeCombo = await apiCall(baseUrl, '/api/v1/commands/send', {
         method: 'POST',
         token: adminToken,
-        body: { deviceAddr: '0x0403', cmdHex: '0x0101', slotValues: [0, 9.9], params: { pump_switch: 0, target_pressure: 9.9 } },
+        body: { ...command('tpl-14n-default'), deviceAddr: '0x0403', cmdHex: '0x0101', slotValues: [0, 9.9], params: { pump_switch: 0, target_pressure: 9.9 } },
       });
       assert.equal(outOfRangeCombo.status, 400, 'Combo cmd pressure=9.9 MPa MUST return HTTP 400');
       await sleep(40);
@@ -581,6 +567,7 @@ async function runSuite() {
         method: 'POST',
         token: adminToken,
         body: {
+          ...command('tpl-14n-default'),
           deviceAddr: '0x0403',
           cmdHex: '0x0101',
           slotValues: [0, 0.61],
@@ -602,6 +589,7 @@ async function runSuite() {
         method: 'POST',
         token: adminToken,
         body: {
+          ...command('tpl-14n-default'),
           deviceAddr: '0x0403',
           cmdHex: '0x0101',
           slotValues: [1, 0.61],
@@ -626,7 +614,7 @@ async function runSuite() {
       console.log(`    [WIRE HEX 22B 组合运行 0x0101 1/0.61  ] ${wireProofHex.comboRunning22B}`);
 
       // ======================================================================
-      // 验收 3：亚毫秒 (<1ms) 极速回执单调终态不回退校验（连续 5 次）
+      // 验收 3：模拟端即时回复单调终态不回退校验（连续 5 次）
       // ======================================================================
       const fastUids = [];
       for (let i = 0; i < 5; i++) {
@@ -635,6 +623,7 @@ async function runSuite() {
           method: 'POST',
           token: adminToken,
           body: {
+            ...command('tpl-14n-default'),
             deviceAddr: '0x0403',
             cmdHex: '0x0101',
             slotValues: [1, pVal],
@@ -655,7 +644,7 @@ async function runSuite() {
         assert.ok(found, `Fast receipt command ${uid} must exist in logs`);
         assert.equal(found.receiptStatus, 'applied_confirmed', `Fast receipt ${uid} MUST NOT regress to pending!`);
       }
-      recordPass('验收 3 极速回执单调终态锁', '连续 5 次 0ms 极速同号回执全部保持 applied_confirmed，日志查询零回退 pending');
+      recordPass('验收 3 极速回执单调终态锁', '模拟端无主动延迟，连续 5 次同号回执全部保持 applied_confirmed，日志查询零回退 pending');
 
       // ======================================================================
       // 验收 6 & 7：映射目标列名实时投影 (`oxygen_raw` -> `oxygen_percent`) + 已有列改类型 400
@@ -798,6 +787,9 @@ async function runSuite() {
       assert.ok(s2eTcp && Math.abs(Number(s2eTcp.latestMetrics?.temperature) - 27.25) < 0.02, 'TCP 0x002E 10+4N must decode 27.25°C');
       assert.ok(s02Tcp && Math.abs(Number(s02Tcp.latestMetrics?.temperature) - 33.75) < 0.02, 'TCP 46B 14+4N 0x0002 must decode 33.75°C');
 
+      // 结束同址 TCP 会话后再用 UDP，避免并发端点冲突。
+      mixSock.destroy();
+      await sleep(100);
       // UDP 同样发送前 6 字节完全重合的 26B 10+4N 与 46B 14+4N 数据报
       const legacy2E_udp = encodeFrame({
         versionType: '10+4N',
@@ -861,8 +853,8 @@ async function runSuite() {
       recordPass('验收 5 /api/v1/auth/verify-admin 门禁', '匿名返回 401；operator_site_a 返回 403；admin 返回 200');
 
       // 验收 4: 临时测试账号 WS ?token= 拒为 401 + logout/disable <500ms 即时断连
-      const tmpAcct = 'v201_ws_revoke_tmp';
-      const tmpPwd = 'RevokeTest@2026!';
+      const tmpAcct = 'v202_ws_' + crypto.randomBytes(6).toString('hex');
+      const tmpPwd = crypto.randomBytes(18).toString('base64url') + 'A1!';
       const createU = await apiCall(baseUrl, '/api/v1/auth/users', {
         method: 'POST',
         token: adminToken,
@@ -875,15 +867,7 @@ async function runSuite() {
           canEditNocode: false,
         },
       });
-      if (createU.status === 409) {
-        await apiCall(baseUrl, `/api/v1/auth/users/${tmpAcct}`, {
-          method: 'PATCH',
-          token: adminToken,
-          body: { isActive: true, password: tmpPwd },
-        });
-      } else {
-        assert.ok(createU.status === 200 || createU.status === 201, `Create temp WS user failed: ${JSON.stringify(createU.data)}`);
-      }
+      assert.ok([200, 201].includes(createU.status), '无法创建临时测试账号 · ' + JSON.stringify(createU.data));
 
       const tok1 = await loginAccount(baseUrl, tmpAcct, tmpPwd);
 
@@ -907,6 +891,7 @@ async function runSuite() {
       ]);
       const logoutDisconnectMs = (performance.now() - tLogout0).toFixed(1);
       if (cookieWs.sock) cookieWs.sock.destroy();
+      assert.ok(Number(logoutDisconnectMs) < 500, 'Logout took too long');
       assert.equal(logoutClosed, true, 'Active WS socket MUST be closed within 500ms after POST /api/v1/auth/logout');
 
       // 4C. Bearer 建连成功，随后管理员停用账号 isActive=false 必须在 <500ms 内主动关闭 WS
@@ -930,6 +915,7 @@ async function runSuite() {
       ]);
       const disableDisconnectMs = (performance.now() - tDisable0).toFixed(1);
       if (bearerWs.sock) bearerWs.sock.destroy();
+      assert.ok(Number(disableDisconnectMs) < 500, 'Disable took too long');
       assert.equal(disableClosed, true, 'Active WS socket MUST be closed within 500ms after PATCH user isActive=false');
 
       const afterDisableMe = await apiCall(baseUrl, '/api/v1/auth/me', { token: tok2 });
@@ -942,7 +928,7 @@ async function runSuite() {
     }
 
     console.log('==============================================================================');
-    console.log(` ALL ${results.length}/${results.length} V2.0.1 ACCEPTANCE CHECKS PASSED (100% PASS)`);
+    console.log(` ${results.length} 组测试通过 · ${targetLabel}`);
     console.log('==============================================================================');
   } finally {
     for (const s of openSockets) {

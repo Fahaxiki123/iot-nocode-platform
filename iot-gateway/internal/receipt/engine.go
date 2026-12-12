@@ -34,7 +34,7 @@ const (
 	LabelRejectedOffline     = "设备离线 · 禁止盲控"
 	LabelPending14N          = "等待同号回执"
 	LabelPending10N          = "等待读回核对"
-	LabelAppliedConfirmed    = "已生效"
+	LabelAppliedConfirmed    = "设备报告已执行（开关状态未核实）"
 	LabelVerifiedReadback    = "当前值已核对（无请求号·仅核对最新上报值）"
 	LabelUnknownOrTimeout    = "本次执行未知 / 超时"
 	LabelExecFailed          = "设备执行失败"
@@ -112,27 +112,30 @@ func (e *TransportSendError) Error() string {
 
 // CommandLog mirrors the PostgreSQL command_logs audit table and JSON API response.
 type CommandLog struct {
-	ID                int64          `json:"id"`
-	CommandUID        string         `json:"commandUid"`
-	DeviceAddr        string         `json:"deviceAddr"`
-	SiteID            int64          `json:"siteId,omitempty"`
-	SessionID         string         `json:"sessionId,omitempty"`
-	ProtocolVersion   string         `json:"protocolVersion"`
-	TemplateID        string         `json:"templateId,omitempty"`
-	CmdHex            string         `json:"cmdHex"`
-	SeqID             uint16         `json:"seqId"`
-	ActionLabel       string         `json:"actionLabel"`
-	PayloadJSON       map[string]any `json:"payloadJson"`
-	RawHex            string         `json:"rawHex"`
-	ReceiptStatus     string         `json:"receiptStatus"`
-	ReceiptLabel      string         `json:"receiptLabel"`
-	StateVersion      uint64         `json:"stateVersion,omitempty"`
-	RetryCount        int            `json:"retryCount"`
-	DuplicateReceipts int            `json:"duplicateReceipts,omitempty"`
-	IssuedBy          string         `json:"issuedBy"`
-	IssuedAt          time.Time      `json:"issuedAt"`
-	ConfirmedAt       *time.Time     `json:"confirmedAt,omitempty"`
-	Detail            string         `json:"detail,omitempty"`
+	TemplateRevision   int            `json:"templateRevision,omitempty"`
+	IdempotentReplay   bool           `json:"idempotentReplay,omitempty"`
+	RequestFingerprint string         `json:"requestFingerprint,omitempty"`
+	ID                 int64          `json:"id"`
+	CommandUID         string         `json:"commandUid"`
+	DeviceAddr         string         `json:"deviceAddr"`
+	SiteID             int64          `json:"siteId,omitempty"`
+	SessionID          string         `json:"sessionId,omitempty"`
+	ProtocolVersion    string         `json:"protocolVersion"`
+	TemplateID         string         `json:"templateId,omitempty"`
+	CmdHex             string         `json:"cmdHex"`
+	SeqID              uint16         `json:"seqId"`
+	ActionLabel        string         `json:"actionLabel"`
+	PayloadJSON        map[string]any `json:"payloadJson"`
+	RawHex             string         `json:"rawHex"`
+	ReceiptStatus      string         `json:"receiptStatus"`
+	ReceiptLabel       string         `json:"receiptLabel"`
+	StateVersion       uint64         `json:"stateVersion,omitempty"`
+	RetryCount         int            `json:"retryCount"`
+	DuplicateReceipts  int            `json:"duplicateReceipts,omitempty"`
+	IssuedBy           string         `json:"issuedBy"`
+	IssuedAt           time.Time      `json:"issuedAt"`
+	ConfirmedAt        *time.Time     `json:"confirmedAt,omitempty"`
+	Detail             string         `json:"detail,omitempty"`
 }
 
 // ControlSlotItem supports [{ "type": "uint32", "value": 1 }] JSON slot payloads from Web Portal / simulator.
@@ -143,6 +146,7 @@ type ControlSlotItem struct {
 
 // SendCommandRequest specifies a control/parameter-set command from the Web UI or REST API.
 type SendCommandRequest struct {
+	TemplateRevision      int               `json:"templateRevision,omitempty"`
 	CommandUID            string            `json:"commandUid,omitempty"`
 	RetryOfCommandUID     string            `json:"retryOfCommandUid,omitempty"`
 	RetryCommandUID       string            `json:"retryCommandUid,omitempty"`
@@ -172,6 +176,7 @@ type SendCommandRequest struct {
 }
 
 type setpointExpectation struct {
+	AckFieldKey  string
 	FieldKey     string
 	Unit         string
 	TargetValue  float64
@@ -181,6 +186,8 @@ type setpointExpectation struct {
 }
 
 type trackedCommand struct {
+	sentAt                time.Time
+	switchUnverified      bool
 	log                   CommandLog
 	sessionID             string
 	pairedAckCmd          uint16
@@ -210,6 +217,7 @@ func (tc *trackedCommand) markDone() {
 
 // TerminalInfo supplies server-authoritative online status, live transport sessionID, site binding, and protocol binding.
 type TerminalInfo struct {
+	Unclaimed       bool
 	Exists          bool
 	Online          bool
 	ActiveSessionID string
@@ -220,18 +228,27 @@ type TerminalInfo struct {
 
 // Config wires dependencies into the V2.0 command receipt state machine.
 type Config struct {
-	Registry         *protocol.Registry
-	DefaultTimeout   time.Duration
-	LookupTerminal   func(deviceAddr string) TerminalInfo
-	SendFrameSession func(deviceAddr string, sessionID string, raw []byte) error
-	OnCommandUpdated func(log CommandLog)
-	OnAnomaly        func(anomaly protocol.FrameAnomalyLog)
+	// ReserveCommand must commit a unique pending record before any write to the device.
+	// An existing row means the caller did not acquire the right to transmit.
+	ReserveCommand          func(log CommandLog) (existing *CommandLog, err error)
+	LookupCommand           func(commandUID string) (*CommandLog, error)
+	CanControl              func(account, deviceAddr string) bool
+	RequireTemplateRevision bool
+	Registry                *protocol.Registry
+	DefaultTimeout          time.Duration
+	LookupTerminal          func(deviceAddr string) TerminalInfo
+	SendFrameSession        func(deviceAddr string, sessionID string, raw []byte) error
+	OnCommandUpdated        func(log CommandLog)
+	OnAnomaly               func(anomaly protocol.FrameAnomalyLog)
 }
 
 // Engine manages per-device SeqID allocation, session-isolated retries, strict paired-ACK & setpoint tolerance validation,
 // 10+4N post-issuance readback verification, capability enforcement, and offline anti-blind-control.
 type Engine struct {
-	cfg Config
+	// Serialize sends and retries for each device, never block receipt processing.
+	writers  [128]sync.Mutex
+	requests [128]sync.Mutex
+	cfg      Config
 
 	mu                sync.Mutex
 	nextID            int64
@@ -307,6 +324,7 @@ func (e *Engine) SeedLogs(logs []CommandLog) {
 			doneCh: make(chan struct{}),
 		}
 		close(tc.doneCh)
+		restoreCommandMetadata(&tc.log)
 		e.recordLocked(tc)
 	}
 }
@@ -347,11 +365,12 @@ func (e *Engine) IssueCommand(req SendCommandRequest, operatorAccount string) (C
 	if devAddr == "" {
 		return CommandLog{}, &ParamValidationError{Code: "MISSING_DEVICE_ADDR", Message: "必须明确指定目标设备编号 deviceAddr"}
 	}
-	if len(req.SlotValues) == 0 && len(req.Slots) > 0 {
-		req.SlotValues = make([]float64, len(req.Slots))
-		for i, item := range req.Slots {
-			req.SlotValues[i] = item.Value
-		}
+	if req.DeviceAddrSnake != "" && normalizeDeviceAddr(req.DeviceAddrSnake) != devAddr {
+		return CommandLog{}, validation(ErrCodeInvalidCommandParams, "控制请求指定的设备地址不一致")
+	}
+	req.DeviceAddr = devAddr
+	if err := normalizeInputs(&req); err != nil {
+		return CommandLog{}, err
 	}
 	issuedBy := strings.TrimSpace(operatorAccount)
 	if issuedBy == "" {
@@ -365,21 +384,72 @@ func (e *Engine) IssueCommand(req SendCommandRequest, operatorAccount string) (C
 	if e.cfg.LookupTerminal == nil {
 		return CommandLog{}, &ParamValidationError{Code: ErrCodeInvalidCommandParams, Message: "终端状态查询未就绪"}
 	}
+	if err := e.commandAllowed(issuedBy, devAddr); err != nil {
+		return CommandLog{}, err
+	}
+	// Do not hold either lock through the optional wait for the board response.
+	releaseDev := dispatchLock(&e.writers, devAddr)
+	releaseUID := func() {}
+	if req.CommandUID != "" {
+		releaseUID = dispatchLock(&e.requests, req.CommandUID)
+	}
+	released := false
+	release := func() {
+		if !released {
+			releaseUID()
+			releaseDev()
+			released = true
+		}
+	}
+	defer release()
 	tInfo := e.cfg.LookupTerminal(devAddr)
+	if tInfo.Unclaimed {
+		return CommandLog{}, validation("TERMINAL_UNCLAIMED", "设备尚未认领，禁止控制")
+	}
+	retryUID := strings.TrimSpace(req.RetryOfCommandUID)
+	if retryUID == "" {
+		retryUID = strings.TrimSpace(req.RetryCommandUID)
+	}
+	if retryUID != "" {
+		if req.TemplateRevision != 0 || req.TemplateID != "" || req.CmdHex != "" {
+			old := e.GetCommand(retryUID)
+			if req.TemplateRevision != 0 && req.TemplateRevision != old.TemplateRevision || req.TemplateID != "" && req.TemplateID != old.TemplateID {
+				return CommandLog{}, staleTemplate()
+			}
+			if req.CmdHex != "" {
+				n, err := protocol.ParseUint16Hex(req.CmdHex)
+				if err != nil || protocol.FormatCmdHex(n) != old.CmdHex {
+					return CommandLog{}, staleTemplate()
+				}
+			}
+		}
+		l, err := e.retry(retryUID, devAddr, tInfo.ActiveSessionID, issuedBy)
+		release()
+		if err != nil || l.ReceiptStatus != StatusPending {
+			return l, err
+		}
+		e.mu.Lock()
+		tc := e.byUID[retryUID]
+		e.mu.Unlock()
+		if wait := resolveWaitDuration(req.WaitMs); tc != nil && wait > 0 {
+			select {
+			case <-tc.doneCh:
+			case <-time.After(wait):
+			}
+		}
+		return e.GetCommand(retryUID), nil
+	}
+	fingerprint, err := commandFingerprint(req, issuedBy)
+	if err != nil {
+		return CommandLog{}, err
+	}
+	if existing, found, err := e.existingCommand(req.CommandUID, fingerprint); found || err != nil {
+		return existing, err
+	}
 
 	// Strictly use server-bound protocolVersion and templateId (forbid client override!)
 	protoVer := tInfo.ProtocolVersion
-	if protoVer != protocol.Version10Plus4N {
-		protoVer = protocol.Version14Plus4N
-	}
 	tplID := tInfo.TemplateID
-	if tplID == "" {
-		if protoVer == protocol.Version10Plus4N {
-			tplID = protocol.DefaultTemplate10ID
-		} else {
-			tplID = protocol.DefaultTemplate14ID
-		}
-	}
 	if tInfo.Exists {
 		if reqPV := strings.TrimSpace(req.ProtocolVersion); reqPV != "" && !strings.EqualFold(reqPV, protoVer) {
 			return CommandLog{}, &ParamValidationError{
@@ -387,12 +457,24 @@ func (e *Engine) IssueCommand(req SendCommandRequest, operatorAccount string) (C
 				Message: fmt.Sprintf("禁止覆盖终端已绑定协议版本 (%s)", protoVer),
 			}
 		}
-		if reqTID := strings.TrimSpace(req.TemplateID); reqTID != "" && !strings.EqualFold(reqTID, tplID) {
+		if reqTID := strings.TrimSpace(req.TemplateID); reqTID != "" && reqTID != tplID {
+			if e.cfg.RequireTemplateRevision || req.TemplateRevision != 0 {
+				return CommandLog{}, staleTemplate()
+			}
 			return CommandLog{}, &ParamValidationError{
 				Code:    "PROTOCOL_OVERRIDE_FORBIDDEN",
 				Message: fmt.Sprintf("禁止覆盖终端已绑定协议模板 (%s)", tplID),
 			}
 		}
+	}
+
+	// Only the exact active, server-bound template can authorize a write.
+	tpl, ok := e.cfg.Registry.GetStrict(tplID)
+	if !ok || tplID == "" || !tpl.IsActive || tpl.VersionType != protoVer ||
+		(protoVer != protocol.Version14Plus4N && protoVer != protocol.Version10Plus4N) ||
+		(req.TemplateRevision != 0 && req.TemplateRevision != tpl.Revision) ||
+		(e.cfg.RequireTemplateRevision && (req.TemplateRevision <= 0 || req.TemplateID != tplID || strings.TrimSpace(req.CmdHex) == "")) {
+		return CommandLog{}, staleTemplate()
 	}
 
 	// 1. MANDATORY ANTI-BLIND-CONTROL GUARD: must exist, be online, AND hold an active live transport session!
@@ -431,6 +513,11 @@ func (e *Engine) IssueCommand(req SendCommandRequest, operatorAccount string) (C
 			IssuedAt:        now,
 			Detail:          reasonMsg,
 		}
+		e.mu.Unlock()
+		if existing, ok, err := e.reserve(&rejLog, fingerprint); !ok {
+			return existing, err
+		}
+		e.mu.Lock()
 		tc := &trackedCommand{log: rejLog, doneCh: make(chan struct{})}
 		close(tc.doneCh)
 		e.recordLocked(tc)
@@ -446,69 +533,6 @@ func (e *Engine) IssueCommand(req SendCommandRequest, operatorAccount string) (C
 	}
 
 	activeSessionID := strings.TrimSpace(tInfo.ActiveSessionID)
-
-	// 2. Check explicit same-SeqID manual retry — STRICTLY restricted to the EXACT SAME transport session!
-	retryTargetUID := strings.TrimSpace(req.RetryOfCommandUID)
-	if retryTargetUID == "" {
-		retryTargetUID = strings.TrimSpace(req.RetryCommandUID)
-	}
-	if retryTargetUID != "" {
-		e.mu.Lock()
-		existing, ok := e.byUID[retryTargetUID]
-		if !ok || existing.log.DeviceAddr != devAddr || existing.log.ProtocolVersion != protocol.Version14Plus4N || existing.log.SeqID == 0 {
-			e.mu.Unlock()
-			return CommandLog{}, &ParamValidationError{Code: ErrCodeInvalidCommandParams, Message: "未找到可同号重试的原 14+4N 指令"}
-		}
-		if existing.sessionID != activeSessionID || existing.log.ReceiptStatus == StatusSessionDisconnected {
-			e.mu.Unlock()
-			return CommandLog{}, &ParamValidationError{
-				Code:    "CROSS_SESSION_RETRY_FORBIDDEN",
-				Message: "终端已重连或更换会话，严禁跨断线/重连自动或手动重发旧序号指令",
-			}
-		}
-		existing.log.RetryCount++
-		existing.log.StateVersion++
-		rawCopy := make([]byte, len(existing.rawFrame))
-		copy(rawCopy, existing.rawFrame)
-		sessID := existing.sessionID
-		logSnapshot := cloneLog(existing.log)
-		doneCh := existing.doneCh
-		isPending := existing.log.ReceiptStatus == StatusPending
-		e.mu.Unlock()
-
-		// Notify retry state BEFORE transmitting so fast receipts strictly follow and never regress.
-		e.notifyUpdated(logSnapshot)
-
-		if e.cfg.SendFrameSession != nil {
-			if sendErr := e.cfg.SendFrameSession(devAddr, sessID, rawCopy); sendErr != nil {
-				e.OnSessionBroken(devAddr, sessID)
-				return e.GetCommand(retryTargetUID), &TransportSendError{
-					Code:    ErrCodeTransportSendFailed,
-					Message: fmt.Sprintf("同会话重试发送失败: %v", sendErr),
-					Log:     e.GetCommand(retryTargetUID),
-				}
-			}
-		}
-
-		if isPending {
-			if waitDur := resolveWaitDuration(req.WaitMs); waitDur > 0 {
-				select {
-				case <-doneCh:
-				case <-time.After(waitDur):
-				}
-			}
-		}
-		return e.GetCommand(retryTargetUID), nil
-	}
-
-	// 3. Resolve bound ProtocolTemplate and validate downlink CommandDef & Capabilities (#7)
-	tpl, ok := e.cfg.Registry.GetStrict(tplID)
-	if !ok {
-		tpl, ok = e.cfg.Registry.Get(protoVer)
-	}
-	if !ok || tpl.VersionType != protoVer {
-		return CommandLog{}, &ParamValidationError{Code: ErrCodeInvalidCommandParams, Message: fmt.Sprintf("终端绑定协议模板 %s 不可用", tplID)}
-	}
 
 	cmdDef, cmdCode, err := selectControlCommand(tpl, req.CmdHex)
 	if err != nil {
@@ -555,18 +579,58 @@ func (e *Engine) IssueCommand(req SendCommandRequest, operatorAccount string) (C
 		pendingLabel = LabelPending14N
 	}
 
+	e.mu.Unlock()
 	rawBytes, encErr := protocol.EncodeFrame(tpl, addrUint16, cmdCode, seqID, slots)
 	if encErr != nil {
-		e.mu.Unlock()
 		return CommandLog{}, &ParamValidationError{Code: ErrCodeInvalidCommandParams, Message: encErr.Error()}
 	}
 
 	now := time.Now().UTC()
 	uid := strings.TrimSpace(req.CommandUID)
-	if uid == "" || e.byUID[uid] != nil {
+	if uid == "" {
 		uid = fmt.Sprintf("cmd-%d-%d", now.UnixMilli(), id)
 	}
 
+	cmdLog := CommandLog{
+		ID:               id,
+		CommandUID:       uid,
+		DeviceAddr:       devAddr,
+		SiteID:           tInfo.SiteID,
+		SessionID:        activeSessionID,
+		ProtocolVersion:  protoVer,
+		TemplateID:       tpl.ID,
+		TemplateRevision: tpl.Revision,
+		CmdHex:           protocol.FormatCmdHex(cmdCode),
+		SeqID:            seqID,
+		ActionLabel:      actionLabel,
+		PayloadJSON:      buildPayloadMap(req),
+		RawHex:           protocol.FormatHexSpaced(rawBytes),
+		ReceiptStatus:    StatusPending,
+		ReceiptLabel:     pendingLabel,
+		StateVersion:     1,
+		RetryCount:       0,
+		IssuedBy:         issuedBy,
+		IssuedAt:         now,
+	}
+
+	if existing, ok, err := e.reserve(&cmdLog, fingerprint); !ok {
+		return existing, err
+	}
+	if err := e.validateRoute(cmdLog); err != nil {
+		cmdLog.ReceiptStatus = StatusSessionDisconnected
+		cmdLog.ReceiptLabel = LabelSessionDisconnected
+		cmdLog.StateVersion++
+		cmdLog.Detail = err.Error()
+		tc := &trackedCommand{log: cmdLog, doneCh: make(chan struct{})}
+		tc.markDone()
+		e.mu.Lock()
+		e.recordLocked(tc)
+		e.mu.Unlock()
+		e.notifyUpdated(cmdLog)
+		return cmdLog, err
+	}
+	now = time.Now().UTC()
+	e.mu.Lock()
 	// Supersede any older pending command on this device cleanly
 	var superseded *CommandLog
 	if prev, hasPrev := e.activeByDevice[devAddr]; hasPrev && prev.log.ReceiptStatus == StatusPending {
@@ -579,29 +643,9 @@ func (e *Engine) IssueCommand(req SendCommandRequest, operatorAccount string) (C
 		superseded = &cp
 	}
 
-	cmdLog := CommandLog{
-		ID:              id,
-		CommandUID:      uid,
-		DeviceAddr:      devAddr,
-		SiteID:          tInfo.SiteID,
-		SessionID:       activeSessionID,
-		ProtocolVersion: protoVer,
-		TemplateID:      tpl.ID,
-		CmdHex:          protocol.FormatCmdHex(cmdCode),
-		SeqID:           seqID,
-		ActionLabel:     actionLabel,
-		PayloadJSON:     buildPayloadMap(req),
-		RawHex:          protocol.FormatHexSpaced(rawBytes),
-		ReceiptStatus:   StatusPending,
-		ReceiptLabel:    pendingLabel,
-		StateVersion:    1,
-		RetryCount:      0,
-		IssuedBy:        issuedBy,
-		IssuedAt:        now,
-	}
-
 	tc := &trackedCommand{
 		log:                   cmdLog,
+		switchUnverified:      parsedSpec.switchUnverified,
 		sessionID:             activeSessionID,
 		pairedAckCmd:          pairedAckCmd,
 		rawFrame:              rawBytes,
@@ -638,9 +682,23 @@ func (e *Engine) IssueCommand(req SendCommandRequest, operatorAccount string) (C
 		return e.GetCommand(uid), nil
 	}
 
+	if err := e.validateRoute(cmdLog); err != nil {
+		e.OnSessionBroken(devAddr, activeSessionID)
+		return e.GetCommand(uid), err
+	}
+	// A spontaneous uplink while reserving the command or publishing the
+	// pending event cannot count as a post-transmission readback.
+	e.mu.Lock()
+	if tc.log.ReceiptStatus != StatusPending || !time.Now().Before(tc.expiresAt) {
+		e.mu.Unlock()
+		e.onCommandTimeout(uid)
+		return e.GetCommand(uid), nil
+	}
+	tc.sentAt = time.Now().UTC()
+	e.mu.Unlock()
 	// 4. Transmit over bound session; NEVER swallow transport write failures as HTTP 200!
 	if e.cfg.SendFrameSession != nil {
-		if sendErr := e.cfg.SendFrameSession(devAddr, activeSessionID, rawBytes); sendErr != nil {
+		if sendErr := e.cfg.SendFrameSession(devAddr, activeSessionID, append([]byte(nil), rawBytes...)); sendErr != nil {
 			var failedSnap *CommandLog
 			e.mu.Lock()
 			if tc.log.ReceiptStatus == StatusPending {
@@ -666,6 +724,7 @@ func (e *Engine) IssueCommand(req SendCommandRequest, operatorAccount string) (C
 		}
 	}
 
+	release()
 	// 5. Optional clamped same-session automatic retry loop for 14+4N
 	autoRetries := clampInt(req.AutoRetries, 0, MaxAutoRetries)
 	if protoVer == protocol.Version14Plus4N && autoRetries > 0 {
@@ -687,52 +746,6 @@ func (e *Engine) IssueCommand(req SendCommandRequest, operatorAccount string) (C
 	return e.GetCommand(uid), nil
 }
 
-// ResendSameSeq explicitly re-transmits an existing pending 14+4N command on its EXACT original sessionID.
-func (e *Engine) ResendSameSeq(commandUID string, currentSessionID string) (CommandLog, error) {
-	e.mu.Lock()
-	tc, ok := e.byUID[commandUID]
-	if !ok {
-		e.mu.Unlock()
-		return CommandLog{}, &ParamValidationError{Code: ErrCodeInvalidCommandParams, Message: fmt.Sprintf("unknown commandUid %q", commandUID)}
-	}
-	if currentSessionID != "" && tc.sessionID != "" && tc.sessionID != currentSessionID {
-		e.mu.Unlock()
-		return CommandLog{}, &ParamValidationError{
-			Code:    "CROSS_SESSION_RETRY_FORBIDDEN",
-			Message: "终端会话已变更，禁止跨连接重发",
-		}
-	}
-	if tc.log.ReceiptStatus == StatusSessionDisconnected {
-		e.mu.Unlock()
-		return CommandLog{}, &ParamValidationError{
-			Code:    "SESSION_DISCONNECTED",
-			Message: "原会话已断开，禁止重发",
-		}
-	}
-	tc.log.RetryCount++
-	tc.log.StateVersion++
-	devAddr := tc.log.DeviceAddr
-	sessID := tc.sessionID
-	rawCopy := make([]byte, len(tc.rawFrame))
-	copy(rawCopy, tc.rawFrame)
-	snap := cloneLog(tc.log)
-	e.mu.Unlock()
-
-	e.notifyUpdated(snap)
-
-	if len(rawCopy) > 0 && e.cfg.SendFrameSession != nil {
-		if err := e.cfg.SendFrameSession(devAddr, sessID, rawCopy); err != nil {
-			e.OnSessionBroken(devAddr, sessID)
-			return e.GetCommand(commandUID), &TransportSendError{
-				Code:    ErrCodeTransportSendFailed,
-				Message: err.Error(),
-				Log:     e.GetCommand(commandUID),
-			}
-		}
-	}
-	return e.GetCommand(commandUID), nil
-}
-
 // OnIncomingFrame processes uplink 14+4N paired ACK frames and 10+4N post-issuance readback frames.
 // Returns true ONLY if the frame was a dedicated receipt/ACK frame (e.g. 0x8101).
 func (e *Engine) OnIncomingFrame(frame *protocol.DecodedFrame, incomingSessionID string) bool {
@@ -741,7 +754,13 @@ func (e *Engine) OnIncomingFrame(frame *protocol.DecodedFrame, incomingSessionID
 	}
 	devAddr := normalizeDeviceAddr(frame.DeviceAddr)
 
+	if frame.Direction == "downlink" {
+		return false
+	}
 	if frame.VersionType == protocol.Version10Plus4N {
+		if frame.Direction != "uplink" || frame.IsReceipt {
+			return frame.IsReceipt
+		}
 		e.verify10NReadback(devAddr, frame, incomingSessionID)
 		return frame.IsReceipt
 	}
@@ -764,12 +783,16 @@ func (e *Engine) handle14NReceipt(devAddr string, frame *protocol.DecodedFrame, 
 	e.mu.Lock()
 	active := e.activeByDevice[devAddr]
 
-	sessionMatches := active != nil && (active.sessionID == "" || incomingSessionID == "" || active.sessionID == incomingSessionID)
+	sessionMatches := active != nil && incomingSessionID != "" && active.sessionID == incomingSessionID && active.log.TemplateID == frame.TemplateID && (frame.TemplateRevision == 0 || frame.TemplateRevision == active.log.TemplateRevision)
 	cmdMatches := active != nil && frame.CmdCode == active.pairedAckCmd
 	seqMatches := active != nil && frame.SeqID > 0 && active.log.ProtocolVersion == protocol.Version14Plus4N && active.log.SeqID == frame.SeqID
 
 	if active != nil && seqMatches && sessionMatches && cmdMatches {
 		if active.log.ReceiptStatus == StatusPending {
+			if active.sentAt.IsZero() || now.Before(active.sentAt) {
+				e.mu.Unlock()
+				return
+			}
 			if now.After(active.expiresAt) {
 				active.log.ReceiptStatus = StatusUnknownOrTimeout
 				active.log.ReceiptLabel = LabelUnknownOrTimeout
@@ -800,7 +823,7 @@ func (e *Engine) handle14NReceipt(devAddr string, frame *protocol.DecodedFrame, 
 
 			// 2) V2.0 Golden Spec: exec_code == 1 means success; 0 = refused/unexecuted; >=2 = hardware fault!
 			codeInt := int(math.Round(execCode))
-			if codeInt != 1 {
+			if execCode != 1 {
 				active.log.ReceiptStatus = StatusExecFailed
 				active.log.ReceiptLabel = LabelExecFailed
 				active.log.StateVersion++
@@ -816,7 +839,7 @@ func (e *Engine) handle14NReceipt(devAddr string, frame *protocol.DecodedFrame, 
 			appliedSummaries := make([]string, 0, len(active.expectedSetpoints))
 			for _, sp := range active.expectedSetpoints {
 				appliedVal, hasApplied := lookupAppliedSetpoint(frame, sp)
-				if !hasApplied || frame.SlotCount < sp.AckSlotIndex+1 {
+				if !hasApplied || math.IsNaN(appliedVal) || math.IsInf(appliedVal, 0) || frame.SlotCount < sp.AckSlotIndex+1 {
 					active.log.ReceiptStatus = StatusInvalidReceipt
 					active.log.ReceiptLabel = LabelInvalidReceipt
 					active.log.StateVersion++
@@ -828,7 +851,9 @@ func (e *Engine) handle14NReceipt(devAddr string, frame *protocol.DecodedFrame, 
 					return
 				}
 				tol := sp.Tolerance
-				if tol <= 0 {
+				if sp.IsSwitch {
+					tol = 0
+				} else if tol <= 0 {
 					tol = DefaultPressureTolerance
 				}
 				diff := math.Abs(appliedVal - sp.TargetValue)
@@ -857,13 +882,19 @@ func (e *Engine) handle14NReceipt(devAddr string, frame *protocol.DecodedFrame, 
 
 			// All V2.0/V2.0.1 causal & tolerance checks passed!
 			active.log.ReceiptStatus = StatusAppliedConfirmed
-			active.log.ReceiptLabel = LabelAppliedConfirmed
+			active.log.ReceiptLabel = "设备报告已执行"
+			if active.switchUnverified {
+				active.log.ReceiptLabel = LabelAppliedConfirmed
+			}
 			active.log.StateVersion++
 			active.log.ConfirmedAt = &now
 			if len(appliedSummaries) > 0 {
-				active.log.Detail = fmt.Sprintf("同会话同号回执确认已生效 (SeqID=%d, exec_code=1, 回读: %s)", frame.SeqID, strings.Join(appliedSummaries, ", "))
+				active.log.Detail = fmt.Sprintf("设备同会话同号报告执行成功 (SeqID=%d, exec_code=1, 回读: %s)", frame.SeqID, strings.Join(appliedSummaries, ", "))
 			} else {
-				active.log.Detail = fmt.Sprintf("同会话同号回执确认已生效 (SeqID=%d, exec_code=1)", frame.SeqID)
+				active.log.Detail = fmt.Sprintf("设备同会话同号报告执行成功 (SeqID=%d, exec_code=1)", frame.SeqID)
+			}
+			if active.switchUnverified {
+				active.log.Detail += "；开关状态未核实"
 			}
 			active.markDone()
 			snap := cloneLog(active.log)
@@ -911,11 +942,11 @@ func (e *Engine) verify10NReadback(devAddr string, frame *protocol.DecodedFrame,
 	}
 
 	// Must be on the same session AND strictly after command IssuedAt (never match pre-command cached telemetry!)
-	if active.sessionID != "" && incomingSessionID != "" && active.sessionID != incomingSessionID {
+	if incomingSessionID == "" || active.sessionID != incomingSessionID || frame.TemplateID != active.log.TemplateID || (frame.TemplateRevision > 0 && frame.TemplateRevision != active.log.TemplateRevision) || now.After(active.expiresAt) {
 		e.mu.Unlock()
 		return
 	}
-	if !now.After(active.log.IssuedAt) {
+	if active.sentAt.IsZero() || !now.After(active.sentAt) {
 		e.mu.Unlock()
 		return
 	}
@@ -931,7 +962,7 @@ func (e *Engine) verify10NReadback(devAddr string, frame *protocol.DecodedFrame,
 
 	for _, sp := range active.readbackChecks {
 		actualVal, ok := lookupReadbackValue(frame.Values, sp, active.targetField, len(active.readbackChecks) == 1)
-		if !ok {
+		if !ok || math.IsNaN(actualVal) || math.IsInf(actualVal, 0) {
 			e.mu.Unlock()
 			return
 		}
@@ -992,65 +1023,6 @@ func (e *Engine) onCommandTimeout(uid string) {
 	e.mu.Unlock()
 
 	e.notifyUpdated(snap)
-}
-
-func (e *Engine) runAutoRetries(uid string, boundSessionID string, maxRetries int, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for attempt := 0; attempt < maxRetries; attempt++ {
-		e.mu.Lock()
-		tc, ok := e.byUID[uid]
-		if !ok {
-			e.mu.Unlock()
-			return
-		}
-		stopCh := tc.stopRetryCh
-		e.mu.Unlock()
-
-		select {
-		case <-stopCh:
-			return
-		case <-ticker.C:
-			e.mu.Lock()
-			tc2, ok2 := e.byUID[uid]
-			if !ok2 || tc2.log.ReceiptStatus != StatusPending || tc2.sessionID != boundSessionID {
-				e.mu.Unlock()
-				return
-			}
-			// Verify terminal is still on the exact same live session before auto-retrying
-			if e.cfg.LookupTerminal != nil {
-				curInfo := e.cfg.LookupTerminal(tc2.log.DeviceAddr)
-				if !curInfo.Online || curInfo.ActiveSessionID != boundSessionID {
-					tc2.log.ReceiptStatus = StatusSessionDisconnected
-					tc2.log.ReceiptLabel = LabelSessionDisconnected
-					tc2.log.StateVersion++
-					tc2.log.Detail = "自动重试前检测到会话已断开或重连，已终止重试"
-					tc2.markDone()
-					aborted := cloneLog(tc2.log)
-					e.mu.Unlock()
-					e.notifyUpdated(aborted)
-					return
-				}
-			}
-			tc2.log.RetryCount++
-			tc2.log.StateVersion++
-			devAddr := tc2.log.DeviceAddr
-			rawCopy := make([]byte, len(tc2.rawFrame))
-			copy(rawCopy, tc2.rawFrame)
-			snap := cloneLog(tc2.log)
-			e.mu.Unlock()
-
-			e.notifyUpdated(snap)
-
-			if len(rawCopy) > 0 && e.cfg.SendFrameSession != nil {
-				if err := e.cfg.SendFrameSession(devAddr, boundSessionID, rawCopy); err != nil {
-					e.OnSessionBroken(devAddr, boundSessionID)
-					return
-				}
-			}
-		}
-	}
 }
 
 // GetCommand returns a copy of a CommandLog by commandUID.
@@ -1133,6 +1105,7 @@ func (e *Engine) emitStaleAnomaly(now time.Time, devAddr string, frame *protocol
 		e.cfg.OnAnomaly(protocol.FrameAnomalyLog{
 			OccurredAt: now,
 			SourceAddr: devAddr,
+			DeviceAddr: devAddr,
 			Transport:  "tcp",
 			Reason:     protocol.AnomalyStaleSeqReceipt,
 			RawHex:     frame.RawHex,
@@ -1162,52 +1135,46 @@ func NewTerminalSeqDeduplicator(maxSize int) *TerminalSeqDeduplicator {
 
 // ExecuteOnce runs handler only on the first arrival of seqID and returns (receiptBytes, wasDuplicate).
 func (d *TerminalSeqDeduplicator) ExecuteOnce(seqID uint16, handler func() []byte) ([]byte, bool) {
-	d.mu.Lock()
-	if cached, exists := d.results[seqID]; exists && seqID != 0 {
-		cp := make([]byte, len(cached))
-		copy(cp, cached)
-		d.mu.Unlock()
-		return cp, true
+	if seqID == 0 {
+		return handler(), false
 	}
-	d.mu.Unlock()
-
+	// Serialize the physical effect with cache population, not only the map
+	// access. A concurrent duplicate must observe the first result.
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if cached, exists := d.results[seqID]; exists {
+		return append([]byte(nil), cached...), true
+	}
 	res := handler()
-
-	if seqID != 0 {
-		d.mu.Lock()
-		if cached, exists := d.results[seqID]; exists {
-			cp := make([]byte, len(cached))
-			copy(cp, cached)
-			d.mu.Unlock()
-			return cp, true
-		}
-		cp := make([]byte, len(res))
-		copy(cp, res)
-		d.results[seqID] = cp
-		d.order = append(d.order, seqID)
-		if len(d.order) > d.maxSize {
-			evict := d.order[0]
-			d.order = d.order[1:]
-			delete(d.results, evict)
-		}
-		d.mu.Unlock()
+	d.results[seqID] = append([]byte(nil), res...)
+	d.order = append(d.order, seqID)
+	if len(d.order) > d.maxSize {
+		delete(d.results, d.order[0])
+		d.order = d.order[1:]
 	}
 	return res, false
 }
 
 type controlSlotSpec struct {
+	switchUnverified  bool
 	targetField       string
 	expectedSetpoints []setpointExpectation
 	readbackChecks    []setpointExpectation
 }
 
 func isDownlinkCommand(c protocol.CommandDef) bool {
-	return c.IsControl || strings.EqualFold(c.Direction, "downlink") || strings.EqualFold(c.Direction, "down")
+	return !c.IsReceipt && c.IsControl && strings.EqualFold(c.Direction, "downlink")
 }
 
 func selectControlCommand(tpl protocol.ProtocolTemplate, requestedCmdHex string) (*protocol.CommandDef, uint16, error) {
 	var downlinks []*protocol.CommandDef
+	seenCodes := make(map[uint16]bool, len(tpl.Commands))
 	for i := range tpl.Commands {
+		code, err := protocol.ParseUint16Hex(tpl.Commands[i].CmdHex)
+		if err != nil || seenCodes[code] {
+			return nil, 0, validation(ErrCodeInvalidCommandParams, "模板命令码无效或重复，已禁止发送")
+		}
+		seenCodes[code] = true
 		if isDownlinkCommand(tpl.Commands[i]) {
 			downlinks = append(downlinks, &tpl.Commands[i])
 		}
@@ -1232,6 +1199,9 @@ func selectControlCommand(tpl protocol.ProtocolTemplate, requestedCmdHex string)
 		}
 		return cmdDef, code, nil
 	}
+	if len(downlinks) != 1 {
+		return nil, 0, validation(ErrCodeCommandNotDeclared, "模板包含多条命令，必须明确选择命令码")
+	}
 	code, err := protocol.ParseUint16Hex(downlinks[0].CmdHex)
 	if err != nil {
 		return nil, 0, &ParamValidationError{Code: ErrCodeInvalidCommandParams, Message: fmt.Sprintf("模板 %s 下行控制命令码格式无效: %v", tpl.ID, err)}
@@ -1240,9 +1210,7 @@ func selectControlCommand(tpl protocol.ProtocolTemplate, requestedCmdHex string)
 }
 
 func validateAndBuildControlSlots(req SendCommandRequest, cmdDef protocol.CommandDef, pairedAckDef *protocol.CommandDef, devAddr string) ([]float64, controlSlotSpec, error) {
-	spec := controlSlotSpec{
-		targetField: strings.TrimSpace(req.TargetField),
-	}
+	var spec controlSlotSpec
 
 	// Preserve strict CapabilityError (400 CAPABILITY_UNSUPPORTED) when caller explicitly invokes
 	// set_pressure / targetPressure on a command lacking set_pressure capability (e.g. legacy 10+4N 0x0102).
@@ -1262,13 +1230,13 @@ func validateAndBuildControlSlots(req SendCommandRequest, cmdDef protocol.Comman
 	}
 
 	expectedN := len(cmdDef.Slots)
-	if expectedN == 0 {
-		expectedN = cmdDef.ExpectedSlots
+	if expectedN != cmdDef.ExpectedSlots || expectedN > protocol.MaxSlotCount {
+		return nil, spec, validation(ErrCodeInvalidCommandParams, "模板槽位定义不完整")
 	}
 
 	var values []float64
 	if len(req.SlotValues) > 0 {
-		if expectedN > 0 && len(req.SlotValues) != expectedN {
+		if len(req.SlotValues) != expectedN {
 			return nil, spec, &ParamValidationError{
 				Code:    ErrCodeMissingRequiredSlots,
 				Message: fmt.Sprintf("控制命令 %s 声明了 %d 个必填参数槽位，实际收到 %d 个，严禁隐式补齐或裁剪槽位", cmdDef.CmdHex, expectedN, len(req.SlotValues)),
@@ -1286,7 +1254,7 @@ func validateAndBuildControlSlots(req SendCommandRequest, cmdDef protocol.Comman
 			if i < len(cmdDef.Slots) {
 				slot = cmdDef.Slots[i]
 			}
-			val, ok := resolveExplicitSlotValue(req, slot, expectedN)
+			val, ok := resolveExplicitSlotValue(req, slot)
 			if !ok {
 				keyName := slot.FieldKey
 				if keyName == "" {
@@ -1319,8 +1287,14 @@ func validateAndBuildControlSlots(req SendCommandRequest, cmdDef protocol.Comman
 			slot = cmdDef.Slots[i]
 		}
 		keyName := slot.FieldKey
+		if i < len(req.Slots) && req.Slots[i].Type != "" && !strings.EqualFold(req.Slots[i].Type, slot.DataType) {
+			return nil, spec, validation(ErrCodeInvalidCommandParams, "槽位类型与当前模板不符")
+		}
 		if keyName == "" {
 			keyName = fmt.Sprintf("slot_%d", i)
+		}
+		if explicit, ok := resolveExplicitSlotValue(req, slot); len(req.SlotValues) > 0 && ok && explicit != v {
+			return nil, spec, validation(ErrCodeInvalidCommandParams, "参数与槽位值不一致")
 		}
 		isSwitch := isSwitchSlot(slot)
 		if isSwitch && v != 0 && v != 1 {
@@ -1329,11 +1303,13 @@ func validateAndBuildControlSlots(req SendCommandRequest, cmdDef protocol.Comman
 				Message: fmt.Sprintf("开关槽位 %s 仅允许 0 或 1，收到 %v", keyName, v),
 			}
 		}
-		if strings.EqualFold(slot.DataType, protocol.SlotTypeUint32) && v < 0 {
-			return nil, spec, &ParamValidationError{
-				Code:    ErrCodeParamOutOfRange,
-				Message: fmt.Sprintf("无符号整型槽位 %s 不允许负值 %v", keyName, v),
+		if len(slot.EnumLabels) > 0 {
+			if _, ok := slot.EnumLabels[strconv.FormatFloat(v, 'f', -1, 64)]; !ok {
+				return nil, spec, validation(ErrCodeParamOutOfRange, fmt.Sprintf("槽位 %s 的值不在可选枚举中", keyName))
 			}
+		}
+		if _, err := protocol.EncodedValue(v, slot); err != nil {
+			return nil, spec, validation(ErrCodeParamOutOfRange, fmt.Sprintf("槽位 %s 不能按模板编码: %v", keyName, err))
 		}
 		if slot.Min != nil && v < *slot.Min-1e-9 {
 			return nil, spec, &ParamValidationError{
@@ -1356,11 +1332,9 @@ func validateAndBuildControlSlots(req SendCommandRequest, cmdDef protocol.Comman
 
 		// Record 10+4N readback check for every slot
 		rbTarget := v
-		if req.ExpectedValue != nil && expectedN == 1 {
-			rbTarget = *req.ExpectedValue
-		}
 		spec.readbackChecks = append(spec.readbackChecks, setpointExpectation{
 			FieldKey:    keyName,
+			AckFieldKey: slot.AckFieldKey,
 			Unit:        slot.Unit,
 			TargetValue: rbTarget,
 			Tolerance:   slot.Tolerance,
@@ -1372,7 +1346,8 @@ func validateAndBuildControlSlots(req SendCommandRequest, cmdDef protocol.Comman
 		hasMatchingAckSlot := false
 		ackIdx := ackSlotCursor
 		if pairedAckDef != nil {
-			if idx, ackTol, found := findPairedAckSlot(pairedAckDef, keyName); found {
+			if idx, ackTol, found := findPairedAckSlot(pairedAckDef, keyName, slot.AckFieldKey); found {
+				slot.AckFieldKey = pairedAckDef.Slots[idx].FieldKey
 				hasMatchingAckSlot = true
 				ackIdx = idx
 				if tol <= 0 && ackTol > 0 {
@@ -1380,17 +1355,24 @@ func validateAndBuildControlSlots(req SendCommandRequest, cmdDef protocol.Comman
 				}
 			}
 		}
-		if !isSwitch && (tol > 0 || hasMatchingAckSlot || keyName == "target_pressure") {
+		if isSwitch && !hasMatchingAckSlot && slot.AckFieldKey == "" {
+			spec.switchUnverified = true
+		}
+		if hasMatchingAckSlot || slot.AckFieldKey != "" || (!isSwitch && (tol > 0 || keyName == "target_pressure")) {
+			if slot.AckFieldKey != "" && !hasMatchingAckSlot && pairedAckDef != nil {
+				return nil, spec, validation(ErrCodeInvalidCommandParams, "回执字段未在模板中声明")
+			}
 			if tol <= 0 {
 				tol = DefaultPressureTolerance
 			}
 			spec.expectedSetpoints = append(spec.expectedSetpoints, setpointExpectation{
 				FieldKey:     keyName,
+				AckFieldKey:  slot.AckFieldKey,
 				Unit:         slot.Unit,
 				TargetValue:  v,
 				Tolerance:    tol,
 				AckSlotIndex: ackIdx,
-				IsSwitch:     false,
+				IsSwitch:     isSwitch,
 			})
 			ackSlotCursor++
 		}
@@ -1410,7 +1392,7 @@ func isSwitchSlot(slot protocol.SlotDef) bool {
 	return slot.FieldKey == "pump_switch"
 }
 
-func resolveExplicitSlotValue(req SendCommandRequest, slot protocol.SlotDef, expectedN int) (float64, bool) {
+func resolveExplicitSlotValue(req SendCommandRequest, slot protocol.SlotDef) (float64, bool) {
 	key := strings.TrimSpace(slot.FieldKey)
 	if key != "" {
 		camel := snakeToCamel(key)
@@ -1440,18 +1422,22 @@ func resolveExplicitSlotValue(req SendCommandRequest, slot protocol.SlotDef, exp
 			return v, true
 		}
 	}
-	if expectedN == 1 && req.ExpectedValue != nil {
-		return *req.ExpectedValue, true
-	}
+
 	return 0, false
 }
 
-func findPairedAckSlot(ackDef *protocol.CommandDef, fieldKey string) (int, float64, bool) {
+func findPairedAckSlot(ackDef *protocol.CommandDef, fieldKey, explicit string) (int, float64, bool) {
 	if ackDef == nil {
 		return 0, 0, false
 	}
 	candidates := appliedKeyCandidates(fieldKey)
+	if explicit != "" {
+		candidates = []string{explicit}
+	}
 	for i, s := range ackDef.Slots {
+		if s.FieldKey == "exec_code" || s.FieldKey == "exec_result_code" {
+			continue
+		}
 		for _, c := range candidates {
 			if strings.EqualFold(s.FieldKey, c) {
 				return i, s.Tolerance, true
@@ -1473,6 +1459,10 @@ func appliedKeyCandidates(fieldKey string) []string {
 			out = append(out, "applied_temp", "actual_temp")
 		}
 	}
+	if strings.HasSuffix(key, "_switch") {
+		stem := strings.TrimSuffix(key, "_switch")
+		out = append(out, "applied_"+stem, stem+"_running", stem+"_state")
+	}
 	out = append(out, "applied_"+key, "actual_"+key, "applied_value")
 	return out
 }
@@ -1488,6 +1478,10 @@ func lookupExecCode(vals map[string]float64) (float64, bool) {
 }
 
 func lookupAppliedSetpoint(frame *protocol.DecodedFrame, sp setpointExpectation) (float64, bool) {
+	if sp.AckFieldKey != "" {
+		v, ok := frame.Values[sp.AckFieldKey]
+		return v, ok
+	}
 	for _, key := range appliedKeyCandidates(sp.FieldKey) {
 		if v, ok := frame.Values[key]; ok {
 			return v, true
@@ -1503,6 +1497,10 @@ func lookupAppliedSetpoint(frame *protocol.DecodedFrame, sp setpointExpectation)
 }
 
 func lookupReadbackValue(vals map[string]float64, sp setpointExpectation, customField string, isSingle bool) (float64, bool) {
+	if sp.AckFieldKey != "" {
+		v, ok := vals[sp.AckFieldKey]
+		return v, ok
+	}
 	if isSingle && customField != "" {
 		if v, ok := vals[customField]; ok {
 			return v, true

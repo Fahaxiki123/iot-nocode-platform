@@ -10,7 +10,6 @@ import (
 	"io"
 	"log"
 	"math"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -49,7 +48,7 @@ var sqlReservedWords = map[string]bool{
 }
 
 var protectedSystemTables = map[string]bool{
-	"iot_users": true, "iot_site_permissions": true, "iot_schema_meta": true,
+	"iot_users": true, "iot_site_permissions": true, "iot_schema_meta": true, "iot_sessions": true,
 	"users": true, "roles": true, "roles_users": true, "collections": true,
 	"fields": true, "ui_schemas": true, "projects": true, "sites": true,
 	"terminals": true, "maintenance_records": true, "protocol_templates": true,
@@ -98,16 +97,18 @@ type policyTrackerState struct {
 }
 
 type terminalRuntimeUpdate struct {
-	deviceAddr        string
-	name              string
-	protocolVersion   string
-	templateID        string
-	onlineStatus      string
-	lon               *float64
-	lat               *float64
-	hasGPS            bool
-	seenAt            time.Time
-	latestMetricsJSON []byte
+	deviceAddr                  string
+	name                        string
+	protocolVersion             string
+	templateID                  string
+	onlineStatus                string
+	lon                         *float64
+	lat                         *float64
+	hasGPS                      bool
+	seenAt                      time.Time
+	latestMetricsJSON           []byte
+	regularAt, collectedAt      *time.Time
+	metricTimes, metricCommands []byte
 }
 
 // Manager coordinates role-separated PostgreSQL 16 pools (iot_app / iot_ingestor / iot_migrator),
@@ -125,8 +126,12 @@ type Manager struct {
 	auth              *auth.Manager
 	partitionInterval time.Duration
 
-	dbConnected atomic.Bool
-	uidSeq      atomic.Uint64
+	ledgerMu         sync.Mutex
+	authSyncMu       sync.Mutex
+	templateMu       sync.Mutex
+	templatesUnknown atomic.Bool
+	dbConnected      atomic.Bool
+	uidSeq           atomic.Uint64
 
 	framesReceivedTotal  atomic.Int64
 	framesPersistedTotal atomic.Int64
@@ -140,6 +145,7 @@ type Manager struct {
 	terminals          map[int64]TerminalLedger
 	terminalIDByAddr   map[string]int64
 	maintenanceRecords map[int64]MaintenanceRecord
+	schemaMu           sync.RWMutex // serializes metadata reloads/renames with physical inserts
 	tables             map[string]NoCodeTable
 	mappings           []FieldMapping
 	layouts            map[string]UILayout
@@ -242,7 +248,9 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 
 	if m.PGEnabled() {
 		// When PostgreSQL is configured, NEVER seed boot demo terminals or synthetic telemetry rows (#13, #32 Extra #6)!
-		m.seedSchemaMetadataOnlyLocked()
+		m.registry.ReplaceAll(nil)
+		m.templatesUnknown.Store(true)
+		m.mappings = nil
 	} else {
 		// Standalone / unit-test mode without PostgreSQL configured: seed V2.0 Golden ledger metadata (zero fake telemetryHistory!).
 		m.seedStandaloneDefaultsLocked()
@@ -317,70 +325,18 @@ func decAtomicNonNeg(a *atomic.Int64) {
 	}
 }
 
-func (m *Manager) ensureV12SchemaMigrated(ctx context.Context) {
-	if !m.ddlPG.Enabled() {
-		return
-	}
-	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	rows, err := m.ddlPG.Query(checkCtx, `
-		SELECT (to_regclass('public.iot_schema_meta') IS NOT NULL) AS has_meta,
-		       (to_regclass('public.projects') IS NOT NULL) AS has_projects
-	`)
-	cancel()
-	if err != nil || len(rows.Rows) == 0 {
-		return
-	}
-	r := rows.MapRows()[0]
-	hasMeta := derefBool(r["has_meta"], false)
-	hasProjects := derefBool(r["has_projects"], false)
-	if hasMeta || !hasProjects {
-		return
-	}
-
-	candidates := []string{
-		strings.TrimSpace(os.Getenv("MIGRATION_SQL_PATH")),
-		"../db/migrations/migrate_v1_2_to_v2.sql",
-		"/app/db/migrations/migrate_v1_2_to_v2.sql",
-		"db/migrations/migrate_v1_2_to_v2.sql",
-	}
-	var sqlPath string
-	for _, c := range candidates {
-		if c == "" {
-			continue
-		}
-		if fi, sErr := os.Stat(c); sErr == nil && !fi.IsDir() {
-			sqlPath = c
-			break
-		}
-	}
-	if sqlPath == "" {
-		log.Printf("[iot-gateway] detected v1.2 schema without iot_schema_meta, but migrate_v1_2_to_v2.sql was not found; skipping auto-migration")
-		return
-	}
-	rawSQL, rErr := os.ReadFile(sqlPath)
-	if rErr != nil {
-		log.Printf("[iot-gateway] failed to read migration script %s: %v", sqlPath, rErr)
-		return
-	}
-	migCtx, migCancel := context.WithTimeout(ctx, 30*time.Second)
-	defer migCancel()
-	if _, mErr := m.ddlPG.Exec(migCtx, string(rawSQL)); mErr != nil {
-		log.Printf("[iot-gateway] v1.2->v2.0.1 auto-migration from %s failed: %v", sqlPath, mErr)
-		return
-	}
-	log.Printf("[iot-gateway] applied v1.2->v2.0.1 schema migration automatically from %s", sqlPath)
-}
-
-// Start connects to PostgreSQL if configured, runs v1.2->v2.0.1 migration if needed, syncs authoritative metadata,
-// replays WAL, runs partition maintenance, and starts background batch writers, watchdog, and LISTEN hot-reload watcher.
+// Start loads a provisioned schema. Upgrades run separately through psql.
 func (m *Manager) Start(ctx context.Context) {
 	if m.PGEnabled() {
 		pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		if err := m.ingestPG.Ping(pingCtx); err == nil {
 			m.dbConnected.Store(true)
-			m.ensureV12SchemaMigrated(ctx)
-			_ = m.syncFromPostgres(ctx)
-			m.replayWAL(ctx)
+
+			if err := m.syncFromPostgres(ctx); err != nil {
+				m.dbConnected.Store(false)
+				log.Printf("initial metadata sync: %v", err)
+			}
+			m.replayAndRestoreCommands(ctx)
 			_, _ = m.RunPartitionMaintenance(ctx, 6, 0)
 		}
 		cancel()
@@ -483,175 +439,6 @@ func (m *Manager) drainRemainingToWAL() {
 
 // --- Auth Directory Persistence (public.iot_users + public.iot_site_permissions) ---
 
-// SyncAuthUsersFromPG loads authoritative users and site permissions from PostgreSQL into auth.Manager and snapshot.Hub.
-func (m *Manager) SyncAuthUsersFromPG(ctx context.Context) error {
-	if !m.ddlPG.Enabled() {
-		return nil
-	}
-	rows, err := m.ddlPG.Query(ctx, `
-		SELECT u.id, u.account, u.display_name, u.role, u.password_hash, u.is_active, u.updated_at,
-		       COALESCE(sp.allowed_site_group, 'SITE_GROUP_A') AS allowed_site_group,
-		       COALESCE(sp.can_control, FALSE) AS can_control,
-		       COALESCE(sp.can_edit_nocode, FALSE) AS can_edit_nocode
-		FROM public.iot_users u
-		LEFT JOIN public.iot_site_permissions sp ON sp.account = u.account
-		ORDER BY u.id ASC
-	`)
-	if err != nil {
-		return err
-	}
-	if len(rows.Rows) == 0 {
-		return nil
-	}
-
-	users := make([]auth.User, 0, len(rows.Rows))
-	perms := make(map[string]string, len(rows.Rows))
-	seen := make(map[string]bool, len(rows.Rows))
-	for _, r := range rows.MapRows() {
-		acct := strings.ToLower(strings.TrimSpace(derefStr(r["account"])))
-		if acct == "" || seen[acct] {
-			continue
-		}
-		seen[acct] = true
-		ua, _ := parseFlexibleTime(derefStr(r["updated_at"]))
-		grp := strings.ToUpper(strings.TrimSpace(derefStrDefault(r["allowed_site_group"], snapshot.SiteGroupA)))
-		u := auth.User{
-			ID:               derefInt64(r["id"]),
-			Account:          acct,
-			DisplayName:      derefStr(r["display_name"]),
-			Role:             derefStr(r["role"]),
-			AllowedSiteGroup: grp,
-			CanControl:       derefBool(r["can_control"], false),
-			CanEditNocode:    derefBool(r["can_edit_nocode"], false),
-			IsActive:         derefBool(r["is_active"], true),
-			PasswordHash:     derefStr(r["password_hash"]),
-			UpdatedAt:        ua,
-		}
-		users = append(users, u)
-		perms[acct] = grp
-	}
-
-	m.mu.RLock()
-	am := m.auth
-	m.mu.RUnlock()
-	if am != nil && len(users) > 0 {
-		am.ReplaceUsersFromDB(users)
-	}
-	if len(perms) > 0 {
-		m.hub.SetAccountPermissions(perms)
-	}
-	return nil
-}
-
-// SaveAuthUser creates or updates an operator account in public.iot_users & public.iot_site_permissions and syncs live sessions.
-func (m *Manager) SaveAuthUser(ctx context.Context, u auth.User, isCreate bool) (auth.User, error) {
-	u.Account = strings.ToLower(strings.TrimSpace(u.Account))
-	if err := ValidateSQLIdentifier(u.Account); err != nil || len(u.Account) < 3 {
-		return auth.User{}, fmt.Errorf("%w: account %q must be 3..63 lowercase alphanumeric/underscore chars", ErrInvalidIdentifier, u.Account)
-	}
-	if u.AllowedSiteGroup == "" {
-		u.AllowedSiteGroup = snapshot.SiteGroupA
-	} else {
-		u.AllowedSiteGroup = strings.ToUpper(strings.TrimSpace(u.AllowedSiteGroup))
-	}
-	if u.Role == "" {
-		if u.AllowedSiteGroup == snapshot.SiteGroupAll {
-			u.Role = "global_admin"
-		} else {
-			u.Role = "site_operator"
-		}
-	}
-	if strings.TrimSpace(u.DisplayName) == "" {
-		u.DisplayName = u.Account
-	}
-	now := time.Now().UTC()
-	u.UpdatedAt = now
-
-	m.mu.RLock()
-	am := m.auth
-	m.mu.RUnlock()
-
-	if am != nil {
-		if existing, exists := am.GetUserWithHash(u.Account); exists {
-			if isCreate && !m.ddlPG.Enabled() {
-				return auth.User{}, ErrDuplicateAccount
-			}
-			if u.ID == 0 {
-				u.ID = existing.ID
-			}
-			if u.PasswordHash == "" {
-				u.PasswordHash = existing.PasswordHash
-			}
-		} else if !isCreate && !m.ddlPG.Enabled() {
-			return auth.User{}, ErrNotFound
-		}
-	}
-
-	if m.ddlPG.Enabled() {
-		if !m.IsDBConnected() {
-			return auth.User{}, ErrDatabaseUnavailable
-		}
-		if isCreate {
-			insRows, err := m.ddlPG.Query(ctx, `
-				INSERT INTO public.iot_users (account, display_name, role, password_hash, is_active, created_at, updated_at)
-				VALUES ($1, $2, $3, $4, $5, $6, $6)
-				RETURNING id
-			`, u.Account, u.DisplayName, u.Role, u.PasswordHash, u.IsActive, now)
-			if err != nil {
-				var pgErr *PGError
-				if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-					return auth.User{}, ErrDuplicateAccount
-				}
-				return auth.User{}, err
-			}
-			if len(insRows.Rows) > 0 && len(insRows.Rows[0]) > 0 {
-				u.ID = derefInt64(insRows.Rows[0][0])
-			}
-		} else {
-			updRows, err := m.ddlPG.Query(ctx, `
-				UPDATE public.iot_users
-				SET display_name = $1,
-				    role = $2,
-				    password_hash = CASE WHEN $3 <> '' THEN $3 ELSE password_hash END,
-				    is_active = $4,
-				    updated_at = $5
-				WHERE account = $6
-				RETURNING id, password_hash
-			`, u.DisplayName, u.Role, u.PasswordHash, u.IsActive, now, u.Account)
-			if err != nil {
-				return auth.User{}, err
-			}
-			if len(updRows.Rows) == 0 {
-				return auth.User{}, ErrNotFound
-			}
-			u.ID = derefInt64(updRows.Rows[0][0])
-			if len(updRows.Rows[0]) > 1 && u.PasswordHash == "" {
-				u.PasswordHash = derefStr(updRows.Rows[0][1])
-			}
-		}
-
-		// Keep iot_site_permissions strictly single-row per account when allowed_site_group changes
-		_, _ = m.ddlPG.Exec(ctx, `DELETE FROM public.iot_site_permissions WHERE account = $1 AND allowed_site_group <> $2`, u.Account, u.AllowedSiteGroup)
-		if _, err := m.ddlPG.Exec(ctx, `
-			INSERT INTO public.iot_site_permissions (account, role, allowed_site_group, can_control, can_edit_nocode, created_at)
-			VALUES ($1, $2, $3, $4, $5, $6)
-			ON CONFLICT (account, allowed_site_group) DO UPDATE SET
-				role = EXCLUDED.role,
-				can_control = EXCLUDED.can_control,
-				can_edit_nocode = EXCLUDED.can_edit_nocode
-		`, u.Account, u.Role, u.AllowedSiteGroup, u.CanControl, u.CanEditNocode, now); err != nil {
-			return auth.User{}, err
-		}
-	}
-
-	m.hub.SetAccountPermissions(map[string]string{u.Account: u.AllowedSiteGroup})
-	if am != nil {
-		return am.UpsertUser(u), nil
-	}
-	u.PasswordHash = ""
-	return u, nil
-}
-
 // --- Decoupled Telemetry Ingestion, Combined Policy Engine & WAL Persistence ---
 
 // ProjectMappedAliases copies decoded frame values and adds every mapped targetColumn alias
@@ -707,7 +494,10 @@ func (m *Manager) ProcessTelemetryFrame(frame *protocol.DecodedFrame, snap snaps
 		frameLatPtr = &latV
 	}
 
+	times, _ := json.Marshal(snap.MetricCollectedAt)
+	commands, _ := json.Marshal(snap.MetricCommands)
 	rtUpdate := terminalRuntimeUpdate{
+		regularAt: snap.LastRegularAt, collectedAt: snap.LastCollectedAt, metricTimes: times, metricCommands: commands,
 		deviceAddr:        snap.DeviceAddr,
 		name:              snap.Name,
 		protocolVersion:   snap.ProtocolVersion,
@@ -733,6 +523,10 @@ func (m *Manager) ProcessTelemetryFrame(frame *protocol.DecodedFrame, snap snaps
 			ts := now
 			tl.OnlineStatus = snap.OnlineStatus
 			tl.LastSeenAt = &ts
+			tl.LastRegularAt = snap.LastRegularAt
+			tl.LastCollectedAt = snap.LastCollectedAt
+			tl.MetricCollectedAt = snap.MetricCollectedAt
+			tl.MetricCommands = snap.MetricCommands
 			tl.LatestMetrics = snap.LatestMetrics
 			if hasNewGPS && !tl.ManualCoordOverride {
 				tl.Lon = cloneFloat64Ptr(frameLonPtr)
@@ -765,6 +559,7 @@ func (m *Manager) ProcessTelemetryFrame(frame *protocol.DecodedFrame, snap snaps
 			locTs = &ts
 		}
 		tl := TerminalLedger{
+			ClaimStatus: snap.ClaimStatus, CommMode: snap.CommMode,
 			ID:                tid,
 			DeviceAddr:        snap.DeviceAddr,
 			Name:              snap.Name,
@@ -792,6 +587,14 @@ func (m *Manager) ProcessTelemetryFrame(frame *protocol.DecodedFrame, snap snaps
 		snap.ID = tid
 	}
 
+	if snap.ClaimStatus == snapshot.ClaimPending {
+		m.mu.Unlock()
+		if !m.PGEnabled() {
+			m.hub.BindTerminalDatabaseID(snap.DeviceAddr, snap.ID, 0, 0, "")
+		}
+		m.framesThrottledTotal.Add(1)
+		return
+	}
 	// 2. Map decoded slot values of THIS frame onto target tables via field_mappings
 	perTableValues := make(map[string]map[string]float64)
 	for _, mp := range m.mappings {
@@ -832,6 +635,7 @@ func (m *Manager) ProcessTelemetryFrame(frame *protocol.DecodedFrame, snap snaps
 	tablesSnapshot := make(map[string]NoCodeTable, len(perTableValues))
 	for tbl := range perTableValues {
 		if meta, ok := m.tables[tbl]; ok {
+			meta.Columns = append([]NoCodeColumn(nil), meta.Columns...)
 			tablesSnapshot[tbl] = meta
 		} else {
 			tablesSnapshot[tbl] = NoCodeTable{
@@ -853,6 +657,7 @@ func (m *Manager) ProcessTelemetryFrame(frame *protocol.DecodedFrame, snap snaps
 			continue
 		}
 		row := m.buildTelemetryRow(tbl, frame, snap, vals, reason, now)
+		row.ColumnIDs = targetColumnIDs(tablesSnapshot[tbl], row.Metrics)
 		if !m.PGEnabled() {
 			m.appendTelemetryMemory(&row)
 			if tbl == "telemetry_records" {
@@ -867,6 +672,9 @@ func (m *Manager) ProcessTelemetryFrame(frame *protocol.DecodedFrame, snap snaps
 			QueuedAt:  now,
 			Telemetry: &row,
 		}
+		if tbl == "telemetry_records" {
+			rec.Runtime = captureWALRuntime(snap, rtUpdate)
+		}
 		m.enqueueOrPersistWAL(rec, policy.WALEnabled)
 	}
 }
@@ -877,6 +685,7 @@ func (m *Manager) RecordCommandLog(logEntry receipt.CommandLog) {
 	uid := logEntry.CommandUID
 	if uid == "" {
 		uid = fmt.Sprintf("cmdlog-%d-%d", time.Now().UTC().UnixNano(), m.uidSeq.Add(1))
+		logEntry.CommandUID = uid
 	}
 	rec := WALRecord{
 		RecordUID:  uid,
@@ -898,10 +707,17 @@ func (m *Manager) RecordAnomaly(a protocol.FrameAnomalyLog) protocol.FrameAnomal
 	}
 	a.Transport = tr
 	if strings.TrimSpace(a.RecordUID) == "" {
-		a.RecordUID = fmt.Sprintf("anom-%d-%s-%s-%d", a.OccurredAt.UTC().UnixNano(), tr, a.Reason, m.uidSeq.Add(1))
+		a.RecordUID = fmt.Sprintf("anom-%d-%s-%d", a.OccurredAt.UTC().UnixNano(), tr, m.uidSeq.Add(1))
 	}
 
+	// Freeze ownership before queuing. A remote network endpoint is not a
+	// device identifier, and a later reassignment must not move this event.
+	a.DeviceAddr = protocol.NormalizeDeviceAddr(a.DeviceAddr)
+	a.SiteID = 0
 	m.mu.Lock()
+	if tid, ok := m.terminalIDByAddr[a.DeviceAddr]; ok && a.DeviceAddr != "" {
+		a.SiteID = m.terminals[tid].SiteID
+	}
 	m.nextAnomalyID++
 	a.ID = m.nextAnomalyID
 	m.anomalies = append(m.anomalies, a)
@@ -958,52 +774,35 @@ func (m *Manager) enqueueOrPersistWAL(rec WALRecord, walEnabled bool) {
 	}
 }
 
-// ListAnomalies returns recent frame anomaly logs newest-first, querying PostgreSQL when connected.
-func (m *Manager) ListAnomalies(ctx context.Context, limit int) []protocol.FrameAnomalyLog {
-	if limit <= 0 {
-		limit = 100
-	}
-	if limit > 1000 {
-		limit = 1000
-	}
-	if m.ingestPG.Enabled() && m.IsDBConnected() {
-		qCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		rows, err := m.ingestPG.Query(qCtx, `
-			SELECT id, COALESCE(record_uid, '') AS record_uid, occurred_at, source_addr, transport, reason, raw_hex
-			FROM public.frame_anomaly_logs
-			ORDER BY occurred_at DESC, id DESC
-			LIMIT $1
-		`, limit)
-		cancel()
-		if err == nil {
-			out := make([]protocol.FrameAnomalyLog, 0, len(rows.Rows))
-			for _, r := range rows.MapRows() {
-				ts, _ := parseFlexibleTime(derefStr(r["occurred_at"]))
-				out = append(out, protocol.FrameAnomalyLog{
-					ID:         derefInt64(r["id"]),
-					RecordUID:  derefStr(r["record_uid"]),
-					OccurredAt: ts,
-					SourceAddr: derefStr(r["source_addr"]),
-					Transport:  derefStr(r["transport"]),
-					Reason:     derefStr(r["reason"]),
-					RawHex:     derefStr(r["raw_hex"]),
-				})
-			}
-			return out
-		}
-	}
+// SaveProtocolTemplate upserts a ProtocolTemplate in PostgreSQL (via ddlPG) and protocol.Registry.
+var ErrTemplateStale = errors.New("模板不存在或已修改，请刷新后重新绑定")
 
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := make([]protocol.FrameAnomalyLog, 0, min(limit, len(m.anomalies)))
-	for i := len(m.anomalies) - 1; i >= 0 && len(out) < limit; i-- {
-		out = append(out, m.anomalies[i])
-	}
-	return out
+func (m *Manager) TemplatesReady() bool {
+	return !m.templatesUnknown.Load() && (!m.PGEnabled() || m.IsDBConnected())
 }
 
-// SaveProtocolTemplate upserts a ProtocolTemplate in PostgreSQL (via ddlPG) and protocol.Registry.
 func (m *Manager) SaveProtocolTemplate(ctx context.Context, tpl protocol.ProtocolTemplate) (protocol.ProtocolTemplate, error) {
+	m.templateMu.Lock()
+	defer m.templateMu.Unlock()
+	if !m.TemplatesReady() {
+		return protocol.ProtocolTemplate{}, ErrDatabaseUnavailable
+	}
+	tpl.ID = strings.TrimSpace(tpl.ID)
+	if tpl.ID == "" || len(tpl.ID) > 64 || strings.TrimSpace(tpl.Name) == "" {
+		return protocol.ProtocolTemplate{}, fmt.Errorf("%w: 模板编号和名称必填", ErrInvalidIdentifier)
+	}
+	seen := make(map[uint16]bool)
+	for _, cmd := range tpl.Commands {
+		code, err := protocol.ParseUint16Hex(cmd.CmdHex)
+		if err != nil || seen[code] {
+			return protocol.ProtocolTemplate{}, fmt.Errorf("%w: 无效或重复的命令号", ErrInvalidIdentifier)
+		}
+		seen[code] = true
+	}
+	old, exists := m.registry.GetStrict(tpl.ID)
+	if (tpl.Revision != 0 && (!exists || tpl.Revision != old.Revision)) || (tpl.Revision == 0 && exists) {
+		return protocol.ProtocolTemplate{}, ErrTemplateStale
+	}
 	norm := protocol.NormalizeTemplate(tpl)
 	if norm.SpecStatus == "" {
 		norm.SpecStatus = protocol.SpecStatusPendingBoardLock
@@ -1012,27 +811,29 @@ func (m *Manager) SaveProtocolTemplate(ctx context.Context, tpl protocol.Protoco
 		if !m.IsDBConnected() {
 			return protocol.ProtocolTemplate{}, ErrDatabaseUnavailable
 		}
-		cmdsJSON, _ := json.Marshal(norm.Commands)
-		_, err := m.ddlPG.Exec(ctx, `
-			INSERT INTO public.protocol_templates (id, name, version_type, header_hex, tail_hex, endianness, checksum_algo, commands, is_active, updated_at, spec_status)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11)
-			ON CONFLICT (id) DO UPDATE SET
-				name = EXCLUDED.name,
-				version_type = EXCLUDED.version_type,
-				header_hex = EXCLUDED.header_hex,
-				tail_hex = EXCLUDED.tail_hex,
-				endianness = EXCLUDED.endianness,
-				checksum_algo = EXCLUDED.checksum_algo,
-				commands = EXCLUDED.commands,
-				is_active = EXCLUDED.is_active,
-				updated_at = EXCLUDED.updated_at,
-				spec_status = EXCLUDED.spec_status
-		`, norm.ID, norm.Name, norm.VersionType, norm.HeaderHex, norm.TailHex, norm.Endianness, norm.ChecksumAlgo, string(cmdsJSON), norm.IsActive, time.Now().UTC(), norm.SpecStatus)
+		cmdsJSON, err := json.Marshal(norm.Commands)
 		if err != nil {
 			return protocol.ProtocolTemplate{}, err
 		}
+		args := []any{norm.ID, norm.Name, norm.VersionType, norm.HeaderHex, norm.TailHex, norm.Endianness, norm.ChecksumAlgo, string(cmdsJSON), norm.IsActive, time.Now().UTC(), norm.SpecStatus}
+		query := "INSERT INTO public.protocol_templates (id,name,version_type,header_hex,tail_hex,endianness,checksum_algo,commands,is_active,updated_at,spec_status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11) ON CONFLICT (id) DO NOTHING RETURNING revision"
+		if exists {
+			query = "UPDATE public.protocol_templates SET name=$2,version_type=$3,header_hex=$4,tail_hex=$5,endianness=$6,checksum_algo=$7,commands=$8::jsonb,is_active=$9,updated_at=$10,spec_status=$11,revision=revision+1 WHERE id=$1 AND revision=$12 RETURNING revision"
+			args = append(args, tpl.Revision)
+		}
+		rows, err := m.ddlPG.Query(ctx, query, args...)
+		if err != nil {
+			return protocol.ProtocolTemplate{}, err
+		}
+		if len(rows.Rows) != 1 {
+			return protocol.ProtocolTemplate{}, ErrTemplateStale
+		}
+		norm.Revision = int(derefInt64(rows.Rows[0][0]))
+	} else {
+		norm.Revision = tpl.Revision + 1
 	}
 	saved := m.registry.Upsert(norm)
+	m.syncHubTerminals()
 	return saved, nil
 }
 
@@ -1072,6 +873,7 @@ func (m *Manager) GetNoCodeTable(tableName string) (NoCodeTable, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	t, ok := m.tables[strings.ToLower(strings.TrimSpace(tableName))]
+	t.Columns = append([]NoCodeColumn(nil), t.Columns...)
 	return t, ok
 }
 
@@ -1155,6 +957,8 @@ func (m *Manager) CreateNoCodeTable(ctx context.Context, tableName string, displ
 // AddNoCodeColumn invokes ONLY the controlled SECURITY DEFINER `nocode_add_or_update_column` function
 // and optionally binds ANY (templateId, cmdHex, fieldKey) protocol slot to the column (#14, #32 Extra #2).
 func (m *Manager) AddNoCodeColumn(ctx context.Context, tableName string, col NoCodeColumn, bind *FieldMapping) (NoCodeColumn, error) {
+	m.schemaMu.Lock()
+	defer m.schemaMu.Unlock()
 	tableName = strings.ToLower(strings.TrimSpace(tableName))
 	col.ColKey = strings.ToLower(strings.TrimSpace(col.ColKey))
 	if err := ValidateSQLIdentifier(tableName); err != nil {
@@ -1173,6 +977,21 @@ func (m *Manager) AddNoCodeColumn(ctx context.Context, tableName string, col NoC
 
 	col.TableName = tableName
 	col.DataType = normalizeNoCodeDataType(col.DataType)
+	if protectedCoreColumns[col.ColKey] || tableName == "terminals" {
+		return NoCodeColumn{}, fmt.Errorf("%w: reserved column on %s", ErrInvalidIdentifier, tableName)
+	}
+	if bind != nil && strings.TrimSpace(bind.FieldKey) != "" {
+		if err := m.validateBinding(*bind, col); err != nil {
+			return NoCodeColumn{}, err
+		}
+	}
+	if existing, ok := m.GetNoCodeTable(tableName); ok {
+		for _, current := range existing.Columns {
+			if current.ColKey == col.ColKey && normalizeNoCodeDataType(current.DataType) != col.DataType {
+				return NoCodeColumn{}, ErrColumnTypeImmutable
+			}
+		}
+	}
 	if strings.TrimSpace(col.DisplayName) == "" {
 		col.DisplayName = col.ColKey
 	}
@@ -1186,10 +1005,15 @@ func (m *Manager) AddNoCodeColumn(ctx context.Context, tableName string, col NoC
 		if !m.IsDBConnected() {
 			return NoCodeColumn{}, ErrDatabaseUnavailable
 		}
-		if _, err := m.ddlPG.Exec(ctx, `SELECT public.nocode_add_or_update_column($1, $2, $3, $4, $5, $6)`,
-			tableName, col.ColKey, col.DisplayName, col.DataType, col.Unit, col.SortOrder); err != nil {
+		out, err := m.ddlPG.Query(ctx, `SELECT public.nocode_add_or_update_column($1, $2, $3, $4, $5, $6)->>'column_id'`,
+			tableName, col.ColKey, col.DisplayName, col.DataType, col.Unit, col.SortOrder)
+		if err != nil {
 			return NoCodeColumn{}, err
 		}
+		if len(out.Rows) != 1 || len(out.Rows[0]) == 0 || derefInt64(out.Rows[0][0]) <= 0 {
+			return NoCodeColumn{}, errors.New("missing persisted column ID, check database migration")
+		}
+		col.ID = derefInt64(out.Rows[0][0])
 	}
 
 	m.mu.Lock()
@@ -1204,8 +1028,12 @@ func (m *Manager) AddNoCodeColumn(ctx context.Context, tableName string, col NoC
 		}
 	}
 	if !found {
-		m.nextColumnID++
-		col.ID = m.nextColumnID
+		if col.ID <= 0 {
+			m.nextColumnID++
+			col.ID = m.nextColumnID
+		} else if col.ID > m.nextColumnID {
+			m.nextColumnID = col.ID
+		}
 		tbl.Columns = append(tbl.Columns, col)
 	}
 	tbl.UpdatedAt = now
@@ -1216,12 +1044,9 @@ func (m *Manager) AddNoCodeColumn(ctx context.Context, tableName string, col NoC
 		fm := *bind
 		fm.TargetTable = tableName
 		fm.TargetColumn = col.ColKey
-		if _, err := m.UpsertMapping(ctx, fm); err != nil {
+		if _, err := m.upsertMappingLocked(ctx, fm); err != nil {
 			return col, err
 		}
-	}
-	if m.ddlPG.Enabled() {
-		_ = m.syncNoCodeMetadataFromPG(ctx)
 	}
 	return col, nil
 }
@@ -1229,6 +1054,8 @@ func (m *Manager) AddNoCodeColumn(ctx context.Context, tableName string, col NoC
 // PatchNoCodeColumn updates displayName, unit, sortOrder, or safely renames a non-core column on a registered no-code table.
 // Changing an existing column's dataType is explicitly rejected with ErrColumnTypeImmutable (HTTP 400 UNSUPPORTED_COLUMN_TYPE_CHANGE, #7).
 func (m *Manager) PatchNoCodeColumn(ctx context.Context, tableName string, colKey string, newColKey string, displayName *string, dataType *string, unit *string, sortOrder *int) (NoCodeColumn, error) {
+	m.schemaMu.Lock()
+	defer m.schemaMu.Unlock()
 	tableName = strings.ToLower(strings.TrimSpace(tableName))
 	colKey = strings.ToLower(strings.TrimSpace(colKey))
 	if err := ValidateSQLIdentifier(tableName); err != nil {
@@ -1243,7 +1070,7 @@ func (m *Manager) PatchNoCodeColumn(ctx context.Context, tableName string, colKe
 		if err := ValidateSQLIdentifier(targetKey); err != nil {
 			return NoCodeColumn{}, err
 		}
-		if protectedCoreColumns[colKey] || protectedCoreColumns[targetKey] {
+		if protectedColumn(tableName, colKey) || protectedColumn(tableName, targetKey) {
 			return NoCodeColumn{}, fmt.Errorf("%w: core column %q cannot be renamed", ErrInvalidIdentifier, colKey)
 		}
 	}
@@ -1257,10 +1084,13 @@ func (m *Manager) PatchNoCodeColumn(ctx context.Context, tableName string, colKe
 	idx := -1
 	var col NoCodeColumn
 	for i := range tbl.Columns {
+		if targetKey != colKey && tbl.Columns[i].ColKey == targetKey {
+			m.mu.RUnlock()
+			return NoCodeColumn{}, &PGError{Code: "42701", Message: "该列名已使用"}
+		}
 		if tbl.Columns[i].ColKey == colKey {
 			idx = i
 			col = tbl.Columns[i]
-			break
 		}
 	}
 	m.mu.RUnlock()
@@ -1297,16 +1127,8 @@ func (m *Manager) PatchNoCodeColumn(ctx context.Context, tableName string, colKe
 				return NoCodeColumn{}, err
 			}
 		} else {
-			if _, err := m.ddlPG.Exec(ctx, fmt.Sprintf("ALTER TABLE public.%s RENAME COLUMN %s TO %s", tableName, colKey, targetKey)); err != nil {
-				return NoCodeColumn{}, err
-			}
-			_, _ = m.ddlPG.Exec(ctx, `UPDATE public.field_mappings SET target_column = $1, updated_at = $2 WHERE target_table = $3 AND target_column = $4`,
-				targetKey, now, tableName, colKey)
-			if _, err := m.ddlPG.Exec(ctx, `
-				UPDATE public.nocode_columns
-				SET col_key = $1, display_name = $2, unit = $3, sort_order = $4, updated_at = $5
-				WHERE table_name = $6 AND col_key = $7
-			`, targetKey, col.DisplayName, col.Unit, col.SortOrder, now, tableName, colKey); err != nil {
+			if _, err := m.ddlPG.Exec(ctx, `SELECT public.nocode_rename_column($1,$2,$3,$4,$5,$6)`,
+				tableName, colKey, targetKey, col.DisplayName, col.Unit, col.SortOrder); err != nil {
 				return NoCodeColumn{}, err
 			}
 		}
@@ -1326,6 +1148,15 @@ func (m *Manager) PatchNoCodeColumn(ctx context.Context, tableName string, colKe
 		m.tables[tableName] = tblCur
 	}
 	if targetKey != colKey {
+		for i := range m.telemetryHistory {
+			row := &m.telemetryHistory[i]
+			if row.TableName == tableName {
+				if v, ok := row.Metrics[colKey]; ok {
+					row.Metrics[targetKey] = v
+					delete(row.Metrics, colKey)
+				}
+			}
+		}
 		for i := range m.mappings {
 			if m.mappings[i].TargetTable == tableName && m.mappings[i].TargetColumn == colKey {
 				m.mappings[i].TargetColumn = targetKey
@@ -1383,6 +1214,12 @@ func (m *Manager) ListMappings() []FieldMapping {
 
 // UpsertMapping creates or updates a protocol field mapping across ANY templateId and cmdHex (#14).
 func (m *Manager) UpsertMapping(ctx context.Context, fm FieldMapping) (FieldMapping, error) {
+	m.schemaMu.Lock()
+	defer m.schemaMu.Unlock()
+	return m.upsertMappingLocked(ctx, fm)
+}
+
+func (m *Manager) upsertMappingLocked(ctx context.Context, fm FieldMapping) (FieldMapping, error) {
 	fm.TargetTable = strings.ToLower(strings.TrimSpace(fm.TargetTable))
 	if fm.TargetTable == "" {
 		fm.TargetTable = "telemetry_records"
@@ -1415,6 +1252,9 @@ func (m *Manager) UpsertMapping(ctx context.Context, fm FieldMapping) (FieldMapp
 	}
 	if fm.TargetColumn == "lon" || fm.TargetColumn == "lat" {
 		fm.SyncToLedgerGPS = true
+	}
+	if err := m.validateMapping(fm); err != nil {
+		return FieldMapping{}, err
 	}
 	fm.UpdatedAt = time.Now().UTC()
 
@@ -1467,6 +1307,8 @@ func (m *Manager) UpsertMapping(ctx context.Context, fm FieldMapping) (FieldMapp
 
 // DeleteMapping removes a field mapping by ID.
 func (m *Manager) DeleteMapping(ctx context.Context, id int64) error {
+	m.schemaMu.Lock()
+	defer m.schemaMu.Unlock()
 	if m.ddlPG.Enabled() {
 		if !m.IsDBConnected() {
 			return ErrDatabaseUnavailable
@@ -1568,7 +1410,7 @@ func (m *Manager) listLedgerFromPG(ctx context.Context, account string, entity s
 		rows, err := m.appPG.QueryAsAccount(qCtx, account, `
 			SELECT t.id, t.device_addr, t.name, COALESCE(t.project_id, 0) AS project_id, COALESCE(p.name, '') AS project_name,
 			       COALESCE(t.site_id, 0) AS site_id, COALESCE(s.name, '') AS site_name, COALESCE(s.site_group, '') AS site_group,
-			       t.protocol_version, COALESCE(t.template_id, '') AS template_id,
+			       t.claim_status,t.comm_mode,t.report_interval_sec,t.max_missed_reports,t.grace_sec,t.last_regular_at,t.last_collected_at,t.metric_collected_at,t.metric_commands,t.protocol_version, COALESCE(t.template_id, '') AS template_id,
 			       t.lon, t.lat, t.coord_system, t.manual_coord_override, t.location_updated_at,
 			       t.online_status, t.last_seen_at, t.latest_metrics, t.firmware_ver, t.remark, t.created_at, t.updated_at
 			FROM public.terminals t
@@ -1584,12 +1426,14 @@ func (m *Manager) listLedgerFromPG(ctx context.Context, account string, entity s
 			tl := parseTerminalLedgerMapRow(r)
 			if live, ok := m.hub.GetTerminal(tl.DeviceAddr); ok {
 				tl.OnlineStatus = live.OnlineStatus
+				tl.LastCollectedAt = live.LastCollectedAt
+				tl.LastRegularAt = live.LastRegularAt
+				tl.MetricCommands = live.MetricCommands
+				tl.MetricCollectedAt = live.MetricCollectedAt
 				if live.LastSeenAt != nil && (tl.LastSeenAt == nil || live.LastSeenAt.After(*tl.LastSeenAt)) {
 					tl.LastSeenAt = live.LastSeenAt
 				}
-				if len(live.LatestMetrics) > 0 {
-					tl.LatestMetrics = live.LatestMetrics
-				}
+				tl.LatestMetrics = live.LatestMetrics
 				if !tl.ManualCoordOverride && live.Lon != nil && live.Lat != nil {
 					tl.Lon = cloneFloat64Ptr(live.Lon)
 					tl.Lat = cloneFloat64Ptr(live.Lat)
@@ -1642,6 +1486,7 @@ func (m *Manager) listLedgerFromPG(ctx context.Context, account string, entity s
 }
 
 func (m *Manager) listLedgerInMemory(account string, entity string) (any, error) {
+	admin := m.isAdministrator(account)
 	allowedGrp := m.hub.AllowedSiteGroup(account)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -1651,7 +1496,7 @@ func (m *Manager) listLedgerInMemory(account string, entity string) (any, error)
 		allowedProjectIDs := make(map[int64]bool)
 		if allowedGrp != snapshot.SiteGroupAll {
 			for _, s := range m.sites {
-				if strings.EqualFold(s.SiteGroup, allowedGrp) {
+				if snapshot.IsSiteGroupAllowed(allowedGrp, s.SiteGroup) {
 					allowedProjectIDs[s.ProjectID] = true
 				}
 			}
@@ -1688,7 +1533,7 @@ func (m *Manager) listLedgerInMemory(account string, entity string) (any, error)
 			if s.SiteGroup != "" {
 				grp = s.SiteGroup
 			}
-			if !snapshot.IsSiteGroupAllowed(allowedGrp, grp) {
+			if (t.ClaimStatus == snapshot.ClaimPending && !admin) || (t.ClaimStatus != snapshot.ClaimPending && !snapshot.IsSiteGroupAllowed(allowedGrp, grp)) {
 				continue
 			}
 			t.SiteGroup = grp
@@ -1742,6 +1587,11 @@ func (m *Manager) listLedgerInMemory(account string, entity string) (any, error)
 // CreateLedger creates a row in projects, sites, terminals, or maintenance_records using RETURNING id (#32 Extra #4)
 // and enforcing both app-level RBAC and PostgreSQL iot_app FORCE ROW LEVEL SECURITY (#3).
 func (m *Manager) CreateLedger(ctx context.Context, account string, entity string, rawJSON []byte) (any, error) {
+	m.ledgerMu.Lock()
+	defer m.ledgerMu.Unlock()
+	if !m.mayWriteLedger(account, entity, 0, rawJSON) {
+		return nil, ErrForbiddenSiteGroup
+	}
 	allowedGrp := m.hub.AllowedSiteGroup(account)
 	now := time.Now().UTC()
 
@@ -1867,14 +1717,9 @@ func (m *Manager) CreateLedger(ctx context.Context, account string, entity strin
 		}
 
 		m.mu.RLock()
-		if t.SiteID == 0 {
-			for _, s := range m.sites {
-				if snapshot.IsSiteGroupAllowed(allowedGrp, s.SiteGroup) {
-					t.SiteID = s.ID
-					t.ProjectID = s.ProjectID
-					break
-				}
-			}
+		if _, exists := m.terminalIDByAddr[t.DeviceAddr]; exists {
+			m.mu.RUnlock()
+			return nil, &PGError{Code: "23505", Message: "设备地址已存在，请核对登记或待认领设备"}
 		}
 		site, hasSite := m.sites[t.SiteID]
 		if hasSite && !snapshot.IsSiteGroupAllowed(allowedGrp, site.SiteGroup) {
@@ -1887,16 +1732,21 @@ func (m *Manager) CreateLedger(ctx context.Context, account string, entity strin
 		prjName := m.projects[t.ProjectID].Name
 		m.mu.RUnlock()
 
-		if t.ProtocolVersion != protocol.Version10Plus4N {
-			t.ProtocolVersion = protocol.Version14Plus4N
+		if !hasSite || t.ProjectID != site.ProjectID {
+			return nil, errors.New("请明确选择正确的项目和站点")
 		}
-		if t.TemplateID == "" {
-			if t.ProtocolVersion == protocol.Version10Plus4N {
-				t.TemplateID = protocol.DefaultTemplate10ID
-			} else {
-				t.TemplateID = protocol.DefaultTemplate14ID
-			}
+		if err := m.checkBinding(&t); err != nil {
+			return nil, err
 		}
+		t.ClaimStatus = snapshot.ClaimClaimed
+		t.ID = 0
+		t.OnlineStatus = "offline"
+		t.LatestMetrics = nil
+		t.LastSeenAt = nil
+		t.LastRegularAt = nil
+		t.LastCollectedAt = nil
+		t.MetricCollectedAt = nil
+		t.MetricCommands = nil
 		if t.CoordSystem == "" {
 			t.CoordSystem = "WGS84"
 		}
@@ -1935,13 +1785,13 @@ func (m *Manager) CreateLedger(ctx context.Context, account string, entity strin
 				INSERT INTO public.terminals (
 					device_addr, name, project_id, site_id, protocol_version, template_id,
 					lon, lat, coord_system, manual_coord_override, location_updated_at,
-					online_status, firmware_ver, remark, created_at, updated_at
+					online_status, firmware_ver, remark, created_at, updated_at, comm_mode,report_interval_sec,max_missed_reports,grace_sec
 				)
-				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15)
+				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15,$16,$17,$18,$19)
 				RETURNING id
 			`, t.DeviceAddr, t.Name, nullZeroID(t.ProjectID), nullZeroID(t.SiteID), t.ProtocolVersion, t.TemplateID,
 				t.Lon, t.Lat, t.CoordSystem, t.ManualCoordOverride, t.LocationUpdatedAt,
-				t.OnlineStatus, t.FirmwareVer, t.Remark, now)
+				t.OnlineStatus, t.FirmwareVer, t.Remark, now, t.CommMode, t.ReportIntervalSec, t.MaxMissedReports, t.GraceSec)
 			if err != nil {
 				return nil, mapRLSError(err)
 			}
@@ -2034,6 +1884,20 @@ func (m *Manager) CreateLedger(ctx context.Context, account string, entity strin
 
 // UpdateLedger updates an existing ledger row enforcing RBAC site-group isolation and PostgreSQL FORCE RLS.
 func (m *Manager) UpdateLedger(ctx context.Context, account string, entity string, id int64, rawJSON []byte) (any, error) {
+	return m.updateLedger(ctx, account, entity, id, rawJSON, false)
+}
+func (m *Manager) ClaimTerminal(ctx context.Context, account string, id int64, rawJSON []byte) (any, error) {
+	if !m.isAdministrator(account) {
+		return nil, ErrForbiddenSiteGroup
+	}
+	return m.updateLedger(ctx, account, "terminals", id, rawJSON, true)
+}
+func (m *Manager) updateLedger(ctx context.Context, account string, entity string, id int64, rawJSON []byte, claim bool) (any, error) {
+	m.ledgerMu.Lock()
+	defer m.ledgerMu.Unlock()
+	if !m.mayWriteLedger(account, entity, id, rawJSON) {
+		return nil, ErrForbiddenSiteGroup
+	}
 	allowedGrp := m.hub.AllowedSiteGroup(account)
 	now := time.Now().UTC()
 
@@ -2126,7 +1990,22 @@ func (m *Manager) UpdateLedger(ctx context.Context, account string, entity strin
 		if ok && origSite.SiteGroup != "" && !snapshot.IsSiteGroupAllowed(allowedGrp, origSite.SiteGroup) {
 			return nil, ErrForbiddenSiteGroup
 		}
+		if !ok {
+			return nil, ErrNotFound
+		}
+		if (cur.ClaimStatus == snapshot.ClaimPending) != claim {
+			return nil, ErrForbiddenSiteGroup
+		}
+		old := cur
 		oldAddr := cur.DeviceAddr
+		cur.LatestMetrics = nil
+		cur.MetricCollectedAt = nil
+		cur.MetricCommands = nil
+		cur.LastRegularAt = nil
+		cur.LastCollectedAt = nil
+		cur.LastSeenAt = nil
+		cur.Lon = cloneFloat64Ptr(cur.Lon)
+		cur.Lat = cloneFloat64Ptr(cur.Lat)
 
 		// Check if rawJSON explicitly clears lon/lat to null
 		var rawFields map[string]json.RawMessage
@@ -2144,9 +2023,30 @@ func (m *Manager) UpdateLedger(ctx context.Context, account string, entity strin
 
 		cur.DeviceAddr = protocol.NormalizeDeviceAddr(cur.DeviceAddr)
 		m.mu.RLock()
+		if other := m.terminalIDByAddr[cur.DeviceAddr]; other != 0 && other != id {
+			m.mu.RUnlock()
+			return nil, errors.New("设备地址已存在")
+		}
 		newSite, hasNewSite := m.sites[cur.SiteID]
 		prjName := m.projects[cur.ProjectID].Name
 		m.mu.RUnlock()
+		if !hasNewSite || newSite.ProjectID != cur.ProjectID {
+			return nil, errors.New("请选择匹配项目的站点")
+		}
+		if claim && (oldAddr != cur.DeviceAddr || old.ProtocolVersion != cur.ProtocolVersion || old.TemplateID != cur.TemplateID) {
+			return nil, errors.New("认领时请先核对原上报地址和协议模板")
+		}
+		if err := m.checkBinding(&cur); err != nil {
+			return nil, err
+		}
+		cur.ClaimStatus = snapshot.ClaimClaimed
+		cur.OnlineStatus = old.OnlineStatus
+		cur.LatestMetrics = old.LatestMetrics
+		cur.LastRegularAt = old.LastRegularAt
+		cur.LastCollectedAt = old.LastCollectedAt
+		cur.LastSeenAt = old.LastSeenAt
+		cur.MetricCollectedAt = old.MetricCollectedAt
+		cur.MetricCommands = old.MetricCommands
 		if hasNewSite && !snapshot.IsSiteGroupAllowed(allowedGrp, newSite.SiteGroup) {
 			return nil, ErrForbiddenSiteGroup
 		}
@@ -2180,12 +2080,13 @@ func (m *Manager) UpdateLedger(ctx context.Context, account string, entity strin
 				UPDATE public.terminals
 				SET device_addr=$1, name=$2, project_id=$3, site_id=$4, protocol_version=$5, template_id=$6,
 				    lon=$7, lat=$8, coord_system=$9, manual_coord_override=$10, location_updated_at=$11,
-				    online_status=$12, firmware_ver=$13, remark=$14, updated_at=$15
-				WHERE id=$16
+				    online_status=$12, firmware_ver=$13, remark=$14, updated_at=$15, claim_status='claimed',
+ comm_mode=$17,report_interval_sec=$18,max_missed_reports=$19,grace_sec=$20
+ WHERE id=$16 AND claim_status=$21
 				RETURNING id
 			`, cur.DeviceAddr, cur.Name, nullZeroID(cur.ProjectID), nullZeroID(cur.SiteID), cur.ProtocolVersion, cur.TemplateID,
 				cur.Lon, cur.Lat, cur.CoordSystem, cur.ManualCoordOverride, cur.LocationUpdatedAt,
-				cur.OnlineStatus, cur.FirmwareVer, cur.Remark, now, id)
+				cur.OnlineStatus, cur.FirmwareVer, cur.Remark, now, id, cur.CommMode, cur.ReportIntervalSec, cur.MaxMissedReports, cur.GraceSec, old.ClaimStatus)
 			if err != nil {
 				return nil, mapRLSError(err)
 			}
@@ -2251,6 +2152,25 @@ func (m *Manager) UpdateLedger(ctx context.Context, account string, entity strin
 
 // DeleteLedger removes a ledger row enforcing RBAC site-group isolation and PostgreSQL FORCE RLS.
 func (m *Manager) DeleteLedger(ctx context.Context, account string, entity string, id int64) error {
+	m.ledgerMu.Lock()
+	defer m.ledgerMu.Unlock()
+	if !m.mayWriteLedger(account, entity, id, nil) {
+		return ErrForbiddenSiteGroup
+	}
+	if entity == "sites" {
+		m.mu.RLock()
+		hasTerminals := false
+		for _, t := range m.terminals {
+			if t.SiteID == id {
+				hasTerminals = true
+				break
+			}
+		}
+		m.mu.RUnlock()
+		if hasTerminals {
+			return errors.New("请先移走站点下的终端")
+		}
+	}
 	allowedGrp := m.hub.AllowedSiteGroup(account)
 
 	switch entity {
@@ -2376,22 +2296,50 @@ func mapRLSError(err error) error {
 // --- UI Layouts (Mode A Grid & Mode B Free Canvas SCADA) ---
 
 // ListLayouts returns saved Mode A and Mode B layouts.
-func (m *Manager) ListLayouts(mode string) []UILayout {
+func (m *Manager) ListLayouts(ctx context.Context, u auth.User, mode string) ([]UILayout, error) {
+	if m.appPG.Enabled() {
+		rows, err := m.appPG.QueryAsAccount(ctx, u.Account, `SELECT id,layout_key,mode,title,config_json,site_group,owner_account,is_global,updated_at FROM public.ui_layouts WHERE ($1='' OR mode=$1) ORDER BY site_group,layout_key`, mode)
+		if err != nil {
+			return nil, err
+		}
+		items := make([]UILayout, 0, len(rows.Rows))
+		for _, r := range rows.MapRows() {
+			ts, _ := parseFlexibleTime(derefStr(r["updated_at"]))
+			var config map[string]any
+			if err := json.Unmarshal([]byte(derefStr(r["config_json"])), &config); err != nil {
+				return nil, err
+			}
+			items = append(items, UILayout{ID: derefInt64(r["id"]), LayoutKey: derefStr(r["layout_key"]), Mode: derefStr(r["mode"]), Title: derefStr(r["title"]), ConfigJSON: config, SiteGroup: derefStr(r["site_group"]), OwnerAccount: derefStr(r["owner_account"]), IsGlobal: derefBool(r["is_global"], false), UpdatedAt: ts})
+		}
+		return items, nil
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]UILayout, 0, len(m.layouts))
 	for _, l := range m.layouts {
+		if !auth.IsAdmin(u) && !l.IsGlobal && (l.SiteGroup == "" || l.SiteGroup == "ALL" || !snapshot.IsSiteGroupAllowed(u.AllowedSiteGroup, l.SiteGroup)) {
+			continue
+		}
 		if mode != "" && !strings.EqualFold(l.Mode, mode) {
 			continue
 		}
 		out = append(out, l)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].LayoutKey < out[j].LayoutKey })
-	return out
+	return out, nil
 }
 
 // SaveLayout upserts a Mode A or Mode B UI layout configuration.
-func (m *Manager) SaveLayout(ctx context.Context, layout UILayout) (UILayout, error) {
+func (m *Manager) SaveLayout(ctx context.Context, u auth.User, layout UILayout) (UILayout, error) {
+	layout.SiteGroup = strings.TrimSpace(strings.ToUpper(layout.SiteGroup))
+	if layout.SiteGroup == "" {
+		layout.SiteGroup = u.AllowedSiteGroup
+	}
+	if !auth.ValidSiteGroup(layout.SiteGroup) || (!auth.IsAdmin(u) && (layout.SiteGroup == "ALL" || layout.IsGlobal || !u.Grant(layout.SiteGroup).CanEditNocode)) {
+		return UILayout{}, ErrForbiddenSiteGroup
+	}
+	layout.OwnerAccount = u.Account
+	key := layout.SiteGroup + "#"
 	layout.LayoutKey = strings.TrimSpace(layout.LayoutKey)
 	if layout.LayoutKey == "" {
 		if layout.Mode == "" {
@@ -2409,22 +2357,22 @@ func (m *Manager) SaveLayout(ctx context.Context, layout UILayout) (UILayout, er
 		layout.ConfigJSON = map[string]any{}
 	}
 	layout.UpdatedAt = time.Now().UTC()
-
-	if m.ddlPG.Enabled() {
+	key += layout.LayoutKey
+	if m.appPG.Enabled() {
 		if !m.IsDBConnected() {
 			return UILayout{}, ErrDatabaseUnavailable
 		}
 		cfgBytes, _ := json.Marshal(layout.ConfigJSON)
-		rows, err := m.ddlPG.Query(ctx, `
-			INSERT INTO public.ui_layouts (layout_key, mode, title, config_json, updated_at)
-			VALUES ($1, $2, $3, $4::jsonb, $5)
-			ON CONFLICT (layout_key) DO UPDATE SET
+		rows, err := m.appPG.QueryAsAccount(ctx, u.Account, `
+ INSERT INTO public.ui_layouts (layout_key, mode, title, config_json, updated_at,site_group,owner_account,is_global)
+			VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,$8)
+ ON CONFLICT (site_group,layout_key) DO UPDATE SET owner_account=EXCLUDED.owner_account, is_global=EXCLUDED.is_global,
 				mode = EXCLUDED.mode,
 				title = EXCLUDED.title,
 				config_json = EXCLUDED.config_json,
 				updated_at = EXCLUDED.updated_at
 			RETURNING id
-		`, layout.LayoutKey, layout.Mode, layout.Title, string(cfgBytes), layout.UpdatedAt)
+		`, layout.LayoutKey, layout.Mode, layout.Title, string(cfgBytes), layout.UpdatedAt, layout.SiteGroup, layout.OwnerAccount, layout.IsGlobal)
 		if err != nil {
 			return UILayout{}, err
 		}
@@ -2434,7 +2382,7 @@ func (m *Manager) SaveLayout(ctx context.Context, layout UILayout) (UILayout, er
 	}
 
 	m.mu.Lock()
-	if existing, ok := m.layouts[layout.LayoutKey]; ok && layout.ID == 0 {
+	if existing, ok := m.layouts[key]; ok && layout.ID == 0 {
 		layout.ID = existing.ID
 	} else if layout.ID == 0 {
 		m.nextLayoutID++
@@ -2442,7 +2390,7 @@ func (m *Manager) SaveLayout(ctx context.Context, layout UILayout) (UILayout, er
 	} else if layout.ID > m.nextLayoutID {
 		m.nextLayoutID = layout.ID
 	}
-	m.layouts[layout.LayoutKey] = layout
+	m.layouts[key] = layout
 	m.mu.Unlock()
 	return layout, nil
 }
@@ -2460,9 +2408,7 @@ func (m *Manager) resolveWhitelistedQueryTable(req QueryRequest) (string, NoCode
 	if err := ValidateSQLIdentifier(tableName); err != nil {
 		return "", NoCodeTable{}, err
 	}
-	m.mu.RLock()
-	tblMeta, exists := m.tables[tableName]
-	m.mu.RUnlock()
+	tblMeta, exists := m.GetNoCodeTable(tableName)
 	if !exists || tableName == "terminals" {
 		return "", NoCodeTable{}, fmt.Errorf("%w: %q", ErrInvalidQueryTable, tableName)
 	}
@@ -3302,20 +3248,6 @@ func (m *Manager) runBatchWorker(ctx context.Context) {
 	}
 }
 
-func (m *Manager) defaultSiteForAutoDiscovery() (siteID int64, projectID int64, siteGroup string) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	for _, s := range m.sites {
-		if strings.EqualFold(s.SiteGroup, snapshot.SiteGroupA) {
-			return s.ID, s.ProjectID, s.SiteGroup
-		}
-	}
-	for _, s := range m.sites {
-		return s.ID, s.ProjectID, s.SiteGroup
-	}
-	return 0, 0, snapshot.SiteGroupA
-}
-
 func (m *Manager) upsertTerminalRuntimePG(ctx context.Context, u terminalRuntimeUpdate) {
 	pCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
@@ -3339,37 +3271,30 @@ func (m *Manager) upsertTerminalRuntimePG(ctx context.Context, u terminalRuntime
 				    location_updated_at = CASE WHEN manual_coord_override THEN location_updated_at ELSE $3 END,
 				    online_status = $6,
 				    last_seen_at = $3,
-				    latest_metrics = $4::jsonb,
+				    latest_metrics = $4::jsonb,last_regular_at=$7,last_collected_at=$8,metric_collected_at=$9::jsonb,metric_commands=$10::jsonb,
 				    updated_at = $3
-				WHERE device_addr = $5
-			`, u.lon, u.lat, u.seenAt, string(u.latestMetricsJSON), u.deviceAddr, st)
+				WHERE device_addr = $5 AND (last_seen_at IS NULL OR last_seen_at <= $3) AND template_id=$11
+			`, u.lon, u.lat, u.seenAt, string(u.latestMetricsJSON), u.deviceAddr, st, u.regularAt, u.collectedAt, string(u.metricTimes), string(u.metricCommands), u.templateID)
 		} else {
 			_, _ = m.ingestPG.Exec(pCtx, `
 				UPDATE public.terminals
 				SET online_status = $4,
 				    last_seen_at = $1,
-				    latest_metrics = $2::jsonb,
+				    latest_metrics = $2::jsonb,last_regular_at=$5,last_collected_at=$6,metric_collected_at=$7::jsonb,metric_commands=$8::jsonb,
 				    updated_at = $1
-				WHERE device_addr = $3
-			`, u.seenAt, string(u.latestMetricsJSON), u.deviceAddr, st)
+				WHERE device_addr = $3 AND (last_seen_at IS NULL OR last_seen_at <= $1) AND template_id=$9
+			`, u.seenAt, string(u.latestMetricsJSON), u.deviceAddr, st, u.regularAt, u.collectedAt, string(u.metricTimes), string(u.metricCommands), u.templateID)
 		}
 		return
 	}
 
 	// Auto-discovered unregistered 2nd device (#14, #32 Extra #4): upsert into PG terminals RETURNING real BIGSERIAL id!
-	defSiteID, defPrjID, defGrp := m.defaultSiteForAutoDiscovery()
+	var defSiteID, defPrjID int64
 	protoVer := u.protocolVersion
 	if protoVer != protocol.Version10Plus4N {
 		protoVer = protocol.Version14Plus4N
 	}
 	tplID := u.templateID
-	if tplID == "" {
-		if protoVer == protocol.Version10Plus4N {
-			tplID = protocol.DefaultTemplate10ID
-		} else {
-			tplID = protocol.DefaultTemplate14ID
-		}
-	}
 	name := u.name
 	if name == "" {
 		name = "自动发现终端 " + u.deviceAddr
@@ -3384,18 +3309,11 @@ func (m *Manager) upsertTerminalRuntimePG(ctx context.Context, u terminalRuntime
 		INSERT INTO public.terminals (
 			device_addr, name, project_id, site_id, protocol_version, template_id,
 			lon, lat, coord_system, manual_coord_override, location_updated_at,
-			online_status, last_seen_at, latest_metrics, created_at, updated_at
+			online_status, last_seen_at, latest_metrics, created_at, updated_at,claim_status
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'WGS84', FALSE, $9, $10, $11, $12::jsonb, $11, $11)
-		ON CONFLICT (device_addr) DO UPDATE SET
-			online_status = EXCLUDED.online_status,
-			last_seen_at = EXCLUDED.last_seen_at,
-			latest_metrics = EXCLUDED.latest_metrics,
-			lon = CASE WHEN terminals.manual_coord_override OR EXCLUDED.lon IS NULL THEN terminals.lon ELSE EXCLUDED.lon END,
-			lat = CASE WHEN terminals.manual_coord_override OR EXCLUDED.lat IS NULL THEN terminals.lat ELSE EXCLUDED.lat END,
-			location_updated_at = CASE WHEN terminals.manual_coord_override OR EXCLUDED.location_updated_at IS NULL THEN terminals.location_updated_at ELSE EXCLUDED.location_updated_at END,
-			updated_at = EXCLUDED.last_seen_at
-		RETURNING id, COALESCE(site_id, 0) AS site_id, COALESCE(project_id, 0) AS project_id
+		VALUES ($1, $2, $3, $4, $5, NULLIF($6,''), $7, $8, 'WGS84', FALSE, $9, $10, $11, $12::jsonb, $11, $11,'pending_claim')
+		ON CONFLICT (device_addr) DO NOTHING
+ RETURNING id, COALESCE(site_id, 0) AS site_id, COALESCE(project_id, 0) AS project_id
 	`, u.deviceAddr, name, nullZeroID(defPrjID), nullZeroID(defSiteID), protoVer, tplID, u.lon, u.lat, locAt, st, u.seenAt, string(u.latestMetricsJSON))
 	if err != nil || len(rows.Rows) == 0 {
 		return
@@ -3412,13 +3330,12 @@ func (m *Manager) upsertTerminalRuntimePG(ctx context.Context, u terminalRuntime
 	m.mu.Lock()
 	site := m.sites[sid]
 	grp := site.SiteGroup
-	if grp == "" {
-		grp = defGrp
-	}
+
 	var metricsMap map[string]any
 	_ = json.Unmarshal(u.latestMetricsJSON, &metricsMap)
 	seenCopy := u.seenAt
 	m.terminals[dbID] = TerminalLedger{
+		ClaimStatus: snapshot.ClaimPending, CommMode: "always_online",
 		ID:                dbID,
 		DeviceAddr:        u.deviceAddr,
 		Name:              name,
@@ -3472,7 +3389,16 @@ func (m *Manager) runDBWatchdog(ctx context.Context) {
 			}
 			wasOffline := !m.dbConnected.Swap(true)
 			if wasOffline {
-				_ = m.syncFromPostgres(ctx)
+				// Discard pooled connections left over from the failed server.
+				m.appPG.Close()
+				m.ddlPG.Close()
+				m.ingestPG.Close()
+				if err := m.syncFromPostgres(ctx); err != nil {
+					m.dbConnected.Store(false)
+					log.Printf("initial metadata sync: %v", err)
+				}
+				m.replayAndRestoreCommands(ctx)
+				continue
 			} else if ticks%3 == 0 {
 				sCtx, sc := context.WithTimeout(ctx, 4*time.Second)
 				_ = m.syncNoCodeMetadataFromPG(sCtx)
@@ -3494,6 +3420,11 @@ func (m *Manager) replayWAL(ctx context.Context) {
 	_, _, err := m.wal.Replay(func(rec WALRecord) (bool, error) {
 		isPrimary := isPrimaryTelemetryRecord(rec)
 		pErr := m.persistWALRecordToPG(ctx, rec)
+		if pErr == nil && isPrimary && rec.Runtime != nil {
+			// Keep the checkpoint until both the historical row and the
+			// guarded latest-value update have completed.
+			pErr = m.restoreWALRuntime(ctx, rec.Telemetry, rec.Runtime)
+		}
 		if pErr == nil {
 			if isPrimary {
 				m.framesPersistedTotal.Add(1)
@@ -3530,37 +3461,7 @@ func (m *Manager) persistWALRecordToPG(ctx context.Context, rec WALRecord) error
 		if rec.CommandLog == nil {
 			return nil
 		}
-		cl := rec.CommandLog
-		addr := protocol.NormalizeDeviceAddr(cl.DeviceAddr)
-		sid := cl.SiteID
-		if sid <= 0 {
-			m.mu.RLock()
-			if tid := m.terminalIDByAddr[addr]; tid > 0 {
-				sid = m.terminals[tid].SiteID
-			}
-			m.mu.RUnlock()
-		}
-		payloadBytes, _ := json.Marshal(cl.PayloadJSON)
-		_, err := m.ingestPG.Exec(pCtx, `
-			INSERT INTO public.command_logs (
-				command_uid, device_addr, protocol_version, cmd_hex, seq_id,
-				action_label, payload_json, raw_hex, receipt_status, receipt_label,
-				retry_count, issued_by, issued_at, confirmed_at, site_id, session_id
-			)
-			VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-			ON CONFLICT (command_uid) DO UPDATE SET
-				receipt_status = EXCLUDED.receipt_status,
-				receipt_label = EXCLUDED.receipt_label,
-				retry_count = GREATEST(command_logs.retry_count, EXCLUDED.retry_count),
-				confirmed_at = COALESCE(EXCLUDED.confirmed_at, command_logs.confirmed_at),
-				site_id = COALESCE(EXCLUDED.site_id, command_logs.site_id),
-				session_id = CASE WHEN EXCLUDED.session_id <> '' THEN EXCLUDED.session_id ELSE command_logs.session_id END
-			WHERE command_logs.receipt_status = 'pending'
-			   OR (EXCLUDED.receipt_status = command_logs.receipt_status AND EXCLUDED.retry_count > command_logs.retry_count)
-		`, cl.CommandUID, addr, cl.ProtocolVersion, cl.CmdHex, int(cl.SeqID),
-			cl.ActionLabel, string(payloadBytes), cl.RawHex, cl.ReceiptStatus, cl.ReceiptLabel,
-			cl.RetryCount, cl.IssuedBy, cl.IssuedAt, cl.ConfirmedAt, nullZeroID(sid), cl.SessionID)
-		return err
+		return m.persistCommand(pCtx, *rec.CommandLog)
 
 	case "anomaly":
 		if rec.Anomaly == nil {
@@ -3579,10 +3480,10 @@ func (m *Manager) persistWALRecordToPG(ctx context.Context, rec WALRecord) error
 			uid = fmt.Sprintf("anom-wal-%d-%d", a.OccurredAt.UTC().UnixNano(), m.uidSeq.Add(1))
 		}
 		_, err := m.ingestPG.Exec(pCtx, `
-			INSERT INTO public.frame_anomaly_logs (record_uid, occurred_at, source_addr, transport, reason, raw_hex)
-			VALUES ($1, $2, $3, $4, $5, $6)
+			INSERT INTO public.frame_anomaly_logs (record_uid, occurred_at, source_addr, transport, reason, raw_hex, device_addr, site_id, detail)
+			VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, ''), $8, $9)
 			ON CONFLICT (record_uid) DO NOTHING
-		`, uid, a.OccurredAt, a.SourceAddr, tr, a.Reason, a.RawHex)
+		`, uid, a.OccurredAt, a.SourceAddr, tr, a.Reason, a.RawHex, a.DeviceAddr, nullZeroID(a.SiteID), a.Detail)
 		return err
 	}
 	return nil
@@ -3606,18 +3507,12 @@ func (m *Manager) resolveVerifiedTerminalAndSite(addr string, rowTerminalID int6
 			sid = rowSiteID
 		}
 	}
-	if sid == 0 {
-		for _, s := range m.sites {
-			if strings.EqualFold(s.SiteGroup, snapshot.SiteGroupA) {
-				sid = s.ID
-				break
-			}
-		}
-	}
 	return 0, sid
 }
 
 func (m *Manager) insertTelemetryPG(ctx context.Context, row TelemetryRow) error {
+	m.schemaMu.RLock()
+	defer m.schemaMu.RUnlock()
 	tbl := row.TableName
 	if tbl == "" {
 		tbl = "telemetry_records"
@@ -3647,7 +3542,13 @@ func (m *Manager) insertTelemetryPG(ctx context.Context, row TelemetryRow) error
 		tid, sid = m.resolveVerifiedTerminalAndSite(row.DeviceAddr, row.TerminalID, row.SiteID)
 	}
 
-	metricsBytes, _ := json.Marshal(row.Metrics)
+	if err := m.resolveQueuedColumns(tbl, &row); err != nil {
+		return err
+	}
+	metricsBytes, err := json.Marshal(row.Metrics)
+	if err != nil {
+		return &PGError{Code: "22023", Message: "Invalid telemetry metrics: " + err.Error()}
+	}
 
 	if tbl == "telemetry_records" {
 		extraCols, extraArgs := m.collectExtraColumnValues(tbl, row.Metrics, map[string]bool{
@@ -3670,10 +3571,6 @@ func (m *Manager) insertTelemetryPG(ctx context.Context, row TelemetryRow) error
 
 		sqlStr := buildIdempotentInsertSQL(tbl, colNames, 15, "(record_uid, recorded_at)")
 		_, err := m.ingestPG.Exec(ctx, sqlStr, args...)
-		if err != nil && len(extraCols) > 0 {
-			baseSQL := buildIdempotentInsertSQL(tbl, colNames[:17], 15, "(record_uid, recorded_at)")
-			_, err = m.ingestPG.Exec(ctx, baseSQL, args[:17]...)
-		}
 		return err
 	}
 
@@ -3690,11 +3587,7 @@ func (m *Manager) insertTelemetryPG(ctx context.Context, row TelemetryRow) error
 	args = append(args, extraArgs...)
 
 	sqlStr := buildIdempotentInsertSQL(tbl, colNames, 5, "(record_uid)")
-	_, err := m.ingestPG.Exec(ctx, sqlStr, args...)
-	if err != nil && len(extraCols) > 0 {
-		baseSQL := buildIdempotentInsertSQL(tbl, colNames[:7], 5, "(record_uid)")
-		_, err = m.ingestPG.Exec(ctx, baseSQL, args[:7]...)
-	}
+	_, err = m.ingestPG.Exec(ctx, sqlStr, args...)
 	return err
 }
 
@@ -3737,20 +3630,27 @@ func buildIdempotentInsertSQL(tableName string, cols []string, jsonbIdx int, con
 
 // --- Authoritative PostgreSQL Metadata Sync (Purges Any Boot State!) ---
 
-func (m *Manager) syncProtocolTemplatesFromPG(ctx context.Context) error {
+func (m *Manager) syncProtocolTemplatesFromPG(ctx context.Context) (loadErr error) {
+	m.templateMu.Lock()
+	defer m.templateMu.Unlock()
+	defer func() { m.templatesUnknown.Store(loadErr != nil) }()
 	tRows, err := m.ingestPG.Query(ctx, `
-		SELECT id, name, version_type, header_hex, tail_hex, endianness, checksum_algo, commands, is_active, updated_at, COALESCE(spec_status, 'pending_board_lock') AS spec_status
+		SELECT id, revision, name, version_type, header_hex, tail_hex, endianness, checksum_algo, commands, is_active, updated_at, COALESCE(spec_status, 'pending_board_lock') AS spec_status
 		FROM public.protocol_templates
 		ORDER BY id
 	`)
-	if err != nil || len(tRows.Rows) == 0 {
+	if err != nil {
 		return err
 	}
 	var tpls []protocol.ProtocolTemplate
 	for _, r := range tRows.MapRows() {
-		cmds, _ := protocol.ParseCommandsJSON([]byte(derefStr(r["commands"])))
+		cmds, parseErr := protocol.ParseCommandsJSON([]byte(derefStr(r["commands"])))
+		if parseErr != nil {
+			return parseErr
+		}
 		ts, _ := parseFlexibleTime(derefStr(r["updated_at"]))
 		tpls = append(tpls, protocol.ProtocolTemplate{
+			Revision:     int(derefInt64(r["revision"])),
 			ID:           derefStr(r["id"]),
 			Name:         derefStr(r["name"]),
 			VersionType:  derefStr(r["version_type"]),
@@ -3765,6 +3665,7 @@ func (m *Manager) syncProtocolTemplatesFromPG(ctx context.Context) error {
 		})
 	}
 	m.registry.ReplaceAll(tpls)
+	m.syncHubTerminals()
 	return nil
 }
 
@@ -3773,19 +3674,23 @@ func (m *Manager) syncFromPostgres(ctx context.Context) error {
 	defer cancel()
 
 	// 1. Auth directory & site permissions (public.iot_users + public.iot_site_permissions)
-	_ = m.SyncAuthUsersFromPG(sCtx)
+	if err := m.SyncAuthUsersFromPG(sCtx); err != nil {
+		return err
+	}
 
 	// 2. Protocol templates
-	_ = m.syncProtocolTemplatesFromPG(sCtx)
+	if err := m.syncProtocolTemplatesFromPG(sCtx); err != nil {
+		return err
+	}
 
 	// 3. Query Projects, Sites, Terminals, Maintenance Records, UI Layouts BEFORE swapping in-memory state
 	prjRows, prjErr := m.ingestPG.Query(sCtx, `SELECT id, code, name, region, owner_org, remark, created_at, updated_at FROM public.projects ORDER BY id`)
 	siteRows, siteErr := m.ingestPG.Query(sCtx, `SELECT id, project_id, code, name, address, site_group, contact_person, created_at, updated_at FROM public.sites ORDER BY id`)
-	termRows, termErr := m.ingestPG.Query(sCtx, `SELECT id, device_addr, name, project_id, site_id, protocol_version, template_id, lon, lat, coord_system, manual_coord_override, location_updated_at, online_status, last_seen_at, latest_metrics, firmware_ver, remark, created_at, updated_at FROM public.terminals ORDER BY id`)
+	termRows, termErr := m.ingestPG.Query(sCtx, `SELECT id, device_addr, name, project_id, site_id, protocol_version, template_id,claim_status,comm_mode,report_interval_sec,max_missed_reports,grace_sec,last_regular_at,last_collected_at,metric_collected_at,metric_commands, lon, lat, coord_system, manual_coord_override, location_updated_at, online_status, last_seen_at, latest_metrics, firmware_ver, remark, created_at, updated_at FROM public.terminals ORDER BY id`)
 	maintRows, maintErr := m.ingestPG.Query(sCtx, `SELECT id, terminal_id, site_id, maintainer, record_type, summary, handled_at, created_at FROM public.maintenance_records ORDER BY id`)
-	layRows, layErr := m.ingestPG.Query(sCtx, `SELECT id, layout_key, mode, title, config_json, updated_at FROM public.ui_layouts ORDER BY id`)
-
-	// Purge any boot / pre-sync state cleanly (#32 Extra #6)
+	if err := errors.Join(prjErr, siteErr, termErr, maintErr); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	m.telemetryHistory = nil
 	if prjErr == nil {
@@ -3864,90 +3769,41 @@ func (m *Manager) syncFromPostgres(ctx context.Context) error {
 		}
 	}
 
-	if layErr == nil {
-		m.layouts = make(map[string]UILayout, len(layRows.Rows))
-		m.nextLayoutID = 0
-		for _, r := range layRows.MapRows() {
-			id := derefInt64(r["id"])
-			key := derefStr(r["layout_key"])
-			cfg := map[string]any{}
-			if cs := derefStr(r["config_json"]); cs != "" {
-				_ = json.Unmarshal([]byte(cs), &cfg)
-			}
-			ua, _ := parseFlexibleTime(derefStr(r["updated_at"]))
-			m.layouts[key] = UILayout{
-				ID: id, LayoutKey: key, Mode: derefStr(r["mode"]),
-				Title: derefStr(r["title"]), ConfigJSON: cfg, UpdatedAt: ua,
-			}
-			if id > m.nextLayoutID {
-				m.nextLayoutID = id
-			}
-		}
-	}
-	receiptsEng := m.receipts
 	m.mu.Unlock()
 
-	_ = m.syncNoCodeMetadataFromPG(sCtx)
+	if err := m.syncNoCodeMetadataFromPG(sCtx); err != nil {
+		return err
+	}
 
 	if termErr == nil {
-		m.hub.PurgeAll()
+		keep := make(map[string]bool)
+		m.mu.RLock()
+		for addr := range m.terminalIDByAddr {
+			keep[addr] = true
+		}
+		m.mu.RUnlock()
+		m.hub.PruneTerminals(keep)
 		m.syncHubTerminals()
 	}
 
-	// 4. Restore LATEST 500 command logs (`ORDER BY id DESC LIMIT 500` -> fixes SeqID wrap/reuse after 500+ commands #5!)
-	if receiptsEng != nil {
-		if cRows, err := m.ingestPG.Query(sCtx, `
-			SELECT id, command_uid, device_addr, protocol_version, cmd_hex, seq_id, action_label,
-			       payload_json, raw_hex, receipt_status, receipt_label, retry_count, issued_by,
-			       issued_at, confirmed_at, COALESCE(site_id, 0) AS site_id, COALESCE(session_id, '') AS session_id
-			FROM public.command_logs
-			ORDER BY id DESC
-			LIMIT 500
-		`); err == nil && len(cRows.Rows) > 0 {
-			var logs []receipt.CommandLog
-			for _, r := range cRows.MapRows() {
-				ia, _ := parseFlexibleTime(derefStr(r["issued_at"]))
-				var caPtr *time.Time
-				if ca, err := parseFlexibleTime(derefStr(r["confirmed_at"])); err == nil && !ca.IsZero() {
-					caPtr = &ca
-				}
-				pm := map[string]any{}
-				if ps := derefStr(r["payload_json"]); ps != "" {
-					_ = json.Unmarshal([]byte(ps), &pm)
-				}
-				logs = append(logs, receipt.CommandLog{
-					ID:              derefInt64(r["id"]),
-					CommandUID:      derefStr(r["command_uid"]),
-					DeviceAddr:      protocol.NormalizeDeviceAddr(derefStr(r["device_addr"])),
-					SiteID:          derefInt64(r["site_id"]),
-					SessionID:       derefStr(r["session_id"]),
-					ProtocolVersion: derefStr(r["protocol_version"]),
-					CmdHex:          derefStr(r["cmd_hex"]),
-					SeqID:           uint16(derefInt64(r["seq_id"])),
-					ActionLabel:     derefStr(r["action_label"]),
-					PayloadJSON:     pm,
-					RawHex:          derefStr(r["raw_hex"]),
-					ReceiptStatus:   derefStr(r["receipt_status"]),
-					ReceiptLabel:    derefStr(r["receipt_label"]),
-					RetryCount:      int(derefInt64(r["retry_count"])),
-					IssuedBy:        derefStr(r["issued_by"]),
-					IssuedAt:        ia,
-					ConfirmedAt:     caPtr,
-				})
-			}
-			receiptsEng.SeedLogs(logs)
-		}
-	}
 	return nil
 }
 
 func (m *Manager) syncNoCodeMetadataFromPG(ctx context.Context) error {
+	m.schemaMu.Lock()
+	defer m.schemaMu.Unlock()
 	tRows, err := m.ingestPG.Query(ctx, `SELECT table_name, display_name, is_system, storage_policy, created_at, updated_at FROM public.nocode_tables ORDER BY table_name`)
 	if err != nil || len(tRows.Rows) == 0 {
 		return err
 	}
-	cRows, _ := m.ingestPG.Query(ctx, `SELECT id, table_name, col_key, display_name, data_type, unit, sort_order, updated_at FROM public.nocode_columns ORDER BY sort_order, id`)
-	mRows, _ := m.ingestPG.Query(ctx, `SELECT id, template_id, cmd_hex, field_key, target_table, target_column, sync_to_ledger_gps, updated_at FROM public.field_mappings ORDER BY id`)
+	cRows, err := m.ingestPG.Query(ctx, `SELECT id, table_name, col_key, display_name, data_type, unit, sort_order, updated_at FROM public.nocode_columns ORDER BY sort_order, id`)
+	if err != nil {
+		return err
+	}
+	mRows, err := m.ingestPG.Query(ctx, `SELECT id, template_id, cmd_hex, field_key, target_table, target_column, sync_to_ledger_gps, updated_at FROM public.field_mappings ORDER BY id`)
+	if err != nil {
+		return err
+	}
 
 	newTables := make(map[string]NoCodeTable, len(tRows.Rows))
 	for _, r := range tRows.MapRows() {
@@ -4056,7 +3912,21 @@ func parseTerminalLedgerMapRow(r map[string]*string) TerminalLedger {
 	}
 	ca, _ := parseFlexibleTime(derefStr(r["created_at"]))
 	ua, _ := parseFlexibleTime(derefStr(r["updated_at"]))
+	var times map[string]time.Time
+	var commands map[string]string
+	_ = json.Unmarshal([]byte(derefStr(r["metric_collected_at"])), &times)
+	_ = json.Unmarshal([]byte(derefStr(r["metric_commands"])), &commands)
+	parseDate := func(key string) *time.Time {
+		v, err := parseFlexibleTime(derefStr(r[key]))
+		if err != nil || v.IsZero() {
+			return nil
+		}
+		return &v
+	}
 	return TerminalLedger{
+		ClaimStatus: derefStr(r["claim_status"]), CommMode: derefStr(r["comm_mode"]),
+		ReportIntervalSec: int(derefInt64(r["report_interval_sec"])), MaxMissedReports: int(derefInt64(r["max_missed_reports"])), GraceSec: int(derefInt64(r["grace_sec"])),
+		LastRegularAt: parseDate("last_regular_at"), LastCollectedAt: parseDate("last_collected_at"), MetricCollectedAt: times, MetricCommands: commands,
 		ID:                  id,
 		DeviceAddr:          addr,
 		Name:                derefStr(r["name"]),
@@ -4126,7 +3996,11 @@ func (m *Manager) syncSingleHubTerminal(t TerminalLedger) {
 		pName = t.ProjectName
 	}
 
+	tpl, _ := m.registry.GetStrict(t.TemplateID)
 	m.hub.UpsertTerminal(snapshot.TerminalSnapshot{
+		ClaimStatus: t.ClaimStatus, CommMode: t.CommMode,
+		ReportIntervalSec: t.ReportIntervalSec, MaxMissedReports: t.MaxMissedReports, GraceSec: t.GraceSec,
+		TemplateRevision: tpl.Revision, LastCommAt: t.LastSeenAt, LastRegularAt: t.LastRegularAt, LastCollectedAt: t.LastCollectedAt, MetricCollectedAt: t.MetricCollectedAt, MetricCommands: t.MetricCommands,
 		ID:                  t.ID,
 		DeviceAddr:          t.DeviceAddr,
 		Name:                t.Name,
@@ -4256,7 +4130,7 @@ func (m *Manager) seedStandaloneDefaultsLocked() {
 			Lon: fPtr(120.1086), Lat: fPtr(30.8924), HasGPS: true, LocationSource: "gps_auto", CoordSystem: "WGS84", LocationUpdatedAt: &recentTs,
 			OnlineStatus: "online", LastSeenAt: &recentTs, FirmwareVer: "v2.4.1",
 			LatestMetrics: map[string]any{"temperature": 22.4, "pressure": 0.42, "flow_rate": 385.6, "voltage": 381.2, "pump_running": true, "alarm_code": 0},
-			Remark: "主供水变频泵组，GPS自动定位", CreatedAt: now, UpdatedAt: now,
+			Remark:        "主供水变频泵组，GPS自动定位", CreatedAt: now, UpdatedAt: now,
 		},
 		{
 			ID: 2, DeviceAddr: "0x0102", Name: "太湖取水口2#恒压备泵终端", ProjectID: 1, SiteID: 1,
@@ -4264,7 +4138,7 @@ func (m *Manager) seedStandaloneDefaultsLocked() {
 			Lon: fPtr(120.1125), Lat: fPtr(30.8941), HasGPS: true, LocationSource: "gps_auto", CoordSystem: "WGS84", LocationUpdatedAt: &recentTs,
 			OnlineStatus: "online", LastSeenAt: &recentTs, FirmwareVer: "v2.4.1",
 			LatestMetrics: map[string]any{"temperature": 21.8, "pressure": 0.41, "flow_rate": 362.0, "voltage": 380.5, "pump_running": true, "alarm_code": 0},
-			Remark: "双泵并联运行备泵", CreatedAt: now, UpdatedAt: now,
+			Remark:        "双泵并联运行备泵", CreatedAt: now, UpdatedAt: now,
 		},
 		{
 			ID: 3, DeviceAddr: "0x0103", Name: "南岸出厂主干管超压监测终端", ProjectID: 1, SiteID: 1,
@@ -4272,7 +4146,7 @@ func (m *Manager) seedStandaloneDefaultsLocked() {
 			Lon: fPtr(120.1168), Lat: fPtr(30.8895), HasGPS: true, LocationSource: "gps_auto", CoordSystem: "WGS84", LocationUpdatedAt: &recentTs,
 			OnlineStatus: "alarm", LastSeenAt: &recentTs, FirmwareVer: "v2.4.1",
 			LatestMetrics: map[string]any{"temperature": 26.9, "pressure": 0.78, "flow_rate": 412.3, "voltage": 379.0, "pump_running": true, "alarm_code": 2},
-			Remark: "管网高压告警(alarm_code=2)", CreatedAt: now, UpdatedAt: now,
+			Remark:        "管网高压告警(alarm_code=2)", CreatedAt: now, UpdatedAt: now,
 		},
 		{
 			ID: 4, DeviceAddr: "0x0104", Name: "滨湖大道1#地下阀门井终端", ProjectID: 1, SiteID: 1,
@@ -4280,7 +4154,7 @@ func (m *Manager) seedStandaloneDefaultsLocked() {
 			Lon: fPtr(120.1210), Lat: fPtr(30.8862), HasGPS: true, LocationSource: "manual_locked", ManualCoordOverride: true, CoordSystem: "WGS84", LocationUpdatedAt: &recentTs,
 			OnlineStatus: "online", LastSeenAt: &recentTs, FirmwareVer: "v2.3.8",
 			LatestMetrics: map[string]any{"temperature": 19.5, "pressure": 0.39, "flow_rate": 210.4, "voltage": 24.2, "pump_running": false, "alarm_code": 0},
-			Remark: "已开启 manual_coord_override 锁定人工测绘 WGS-84 坐标", CreatedAt: now, UpdatedAt: now,
+			Remark:        "已开启 manual_coord_override 锁定人工测绘 WGS-84 坐标", CreatedAt: now, UpdatedAt: now,
 		},
 		{
 			ID: 5, DeviceAddr: "0x0201", Name: "秀洲调蓄池进水总管测控终端", ProjectID: 1, SiteID: 2,
@@ -4288,7 +4162,7 @@ func (m *Manager) seedStandaloneDefaultsLocked() {
 			Lon: fPtr(120.7352), Lat: fPtr(30.7685), HasGPS: true, LocationSource: "gps_auto", CoordSystem: "WGS84", LocationUpdatedAt: &recentTs,
 			OnlineStatus: "online", LastSeenAt: &recentTs, FirmwareVer: "v2.4.1",
 			LatestMetrics: map[string]any{"temperature": 20.6, "pressure": 0.35, "flow_rate": 295.8, "voltage": 380.1, "pump_running": true, "alarm_code": 0},
-			Remark: "平原调蓄进水主力监测点", CreatedAt: now, UpdatedAt: now,
+			Remark:        "平原调蓄进水主力监测点", CreatedAt: now, UpdatedAt: now,
 		},
 		{
 			ID: 6, DeviceAddr: "0x0202", Name: "运河支线末端离线检修终端", ProjectID: 1, SiteID: 2,
@@ -4296,7 +4170,7 @@ func (m *Manager) seedStandaloneDefaultsLocked() {
 			Lon: fPtr(120.7420), Lat: fPtr(30.7630), HasGPS: true, LocationSource: "gps_auto", CoordSystem: "WGS84", LocationUpdatedAt: &offlineTs,
 			OnlineStatus: "offline", LastSeenAt: &offlineTs, FirmwareVer: "v2.4.0",
 			LatestMetrics: map[string]any{"temperature": 18.2, "pressure": 0.00, "flow_rate": 0.0, "voltage": 0.0, "pump_running": false, "alarm_code": 0},
-			Remark: "离线终端样本：用于验证 HTTP 409 离线禁止盲控保护", CreatedAt: now, UpdatedAt: now,
+			Remark:        "离线终端样本：用于验证 HTTP 409 离线禁止盲控保护", CreatedAt: now, UpdatedAt: now,
 		},
 		{
 			ID: 7, DeviceAddr: "0x0203", Name: "调蓄站存量10+4N排污泵终端（无GPS模块）", ProjectID: 1, SiteID: 2,
@@ -4304,7 +4178,7 @@ func (m *Manager) seedStandaloneDefaultsLocked() {
 			Lon: nil, Lat: nil, HasGPS: false, LocationSource: "unknown", CoordSystem: "WGS84", LocationUpdatedAt: nil,
 			OnlineStatus: "online", LastSeenAt: &recentTs, FirmwareVer: "v1.1.2-legacy",
 			LatestMetrics: map[string]any{"temperature": 23.1, "pressure": 0.28, "voltage": 380.0, "pump_running": true},
-			Remark: "老协议 10+4N 无 GPS 终端 (#17 样本1)：lon/lat 为 NULL", CreatedAt: now, UpdatedAt: now,
+			Remark:        "老协议 10+4N 无 GPS 终端 (#17 样本1)：lon/lat 为 NULL", CreatedAt: now, UpdatedAt: now,
 		},
 		{
 			ID: 8, DeviceAddr: "0x0301", Name: "青弋江一级高扬程提水主泵终端", ProjectID: 2, SiteID: 3,
@@ -4312,7 +4186,7 @@ func (m *Manager) seedStandaloneDefaultsLocked() {
 			Lon: fPtr(118.4265), Lat: fPtr(30.6954), HasGPS: true, LocationSource: "gps_auto", CoordSystem: "WGS84", LocationUpdatedAt: &recentTs,
 			OnlineStatus: "online", LastSeenAt: &recentTs, FirmwareVer: "v2.4.1",
 			LatestMetrics: map[string]any{"temperature": 24.7, "pressure": 0.64, "flow_rate": 340.2, "voltage": 382.4, "pump_running": true, "alarm_code": 0},
-			Remark: "二区 SITE_GROUP_B 核心泵站", CreatedAt: now, UpdatedAt: now,
+			Remark:        "二区 SITE_GROUP_B 核心泵站", CreatedAt: now, UpdatedAt: now,
 		},
 		{
 			ID: 9, DeviceAddr: "0x0302", Name: "皖南高位清水池存量10+4N终端（无GPS模块）", ProjectID: 2, SiteID: 3,
@@ -4320,7 +4194,7 @@ func (m *Manager) seedStandaloneDefaultsLocked() {
 			Lon: nil, Lat: nil, HasGPS: false, LocationSource: "unknown", CoordSystem: "WGS84", LocationUpdatedAt: nil,
 			OnlineStatus: "online", LastSeenAt: &recentTs, FirmwareVer: "v1.0.9-legacy",
 			LatestMetrics: map[string]any{"temperature": 19.8, "pressure": 0.51, "voltage": 379.5, "pump_running": true},
-			Remark: "老协议 10+4N 无 GPS 终端 (#17 样本2)：lon/lat 为 NULL", CreatedAt: now, UpdatedAt: now,
+			Remark:        "老协议 10+4N 无 GPS 终端 (#17 样本2)：lon/lat 为 NULL", CreatedAt: now, UpdatedAt: now,
 		},
 		{
 			ID: 10, DeviceAddr: "0x0303", Name: "山区远端减压阀室离线10+4N终端", ProjectID: 2, SiteID: 3,
@@ -4328,7 +4202,7 @@ func (m *Manager) seedStandaloneDefaultsLocked() {
 			Lon: fPtr(118.4392), Lat: fPtr(30.7035), HasGPS: true, LocationSource: "manual_locked", ManualCoordOverride: true, CoordSystem: "WGS84", LocationUpdatedAt: &offlineTs,
 			OnlineStatus: "offline", LastSeenAt: &offlineTs, FirmwareVer: "v1.0.8-legacy",
 			LatestMetrics: map[string]any{"temperature": 16.4, "pressure": 0.12, "voltage": 0.0, "pump_running": false},
-			Remark: "山区存量 10+4N 离线终端", CreatedAt: now, UpdatedAt: now,
+			Remark:        "山区存量 10+4N 离线终端", CreatedAt: now, UpdatedAt: now,
 		},
 	}
 	for _, tl := range seedTerms {
@@ -4536,12 +4410,10 @@ func decodePGTelemetryMapRows(rows PGRows) []map[string]any {
 		}
 		for col, valPtr := range mr {
 			if valPtr == nil {
-				// Preserve explicit SQL NULL for nullable columns (alarm_code, flow_rate, lon, lat, etc.)
-				switch col {
-				case "temperature", "pressure", "flow_rate", "voltage", "pump_running", "alarm_code", "lon", "lat":
-					item[col] = nil
-					item[snakeToCamel(col)] = nil
-				}
+				// Physical columns are authoritative for detail, aggregates and CSV.
+				// A stale JSON alias must not mask NULL after an old partial write.
+				item[col] = nil
+				item[snakeToCamel(col)] = nil
 				continue
 			}
 			val := *valPtr

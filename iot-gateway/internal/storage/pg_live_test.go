@@ -89,7 +89,20 @@ ALTER DEFAULT PRIVILEGES FOR ROLE iot_migrator IN SCHEMA public GRANT EXECUTE ON
 	}
 
 	initDir := filepath.Clean(filepath.Join("..", "..", "..", "db", "init"))
-	for _, fname := range []string{"01_schema.sql", "02_partitions.sql", "03_nocode_bridge.sql", "04_seed_demo.sql"} {
+	for _, fname := range []string{"01_schema.sql", "02_partitions.sql", "03_nocode_bridge.sql", "04_seed_bootstrap.sql", "../seeds/demo_water_legacy.sql"} {
+		if fname == "../seeds/demo_water_legacy.sql" {
+			rows, err := ephemeralAdminPool.Query(ctx, "SELECT schema_version, init_complete, (SELECT COUNT(*) FROM public.iot_users), (SELECT COUNT(*) FROM public.terminals) FROM public.iot_schema_meta WHERE id=1")
+			if err != nil || len(rows.Rows) != 1 || derefStr(rows.Rows[0][0]) != "2.0.2" || derefStr(rows.Rows[0][1]) != "t" || derefStr(rows.Rows[0][2]) != "0" || derefStr(rows.Rows[0][3]) != "0" {
+				t.Fatalf("empty bootstrap must be healthy before optional demo fixtures: %+v err=%v", rows, err)
+			}
+			cfg := ephemeralAdminCfg
+			cfg.User, cfg.Password = "iot_migrator", envStrOrDefault("IOT_MIGRATOR_PASSWORD", "iot_migrator_2026")
+			if !t.Run("EmptyBootstrapAndRecovery", func(t *testing.T) {
+				testEmptyBootstrapAndRecovery(t, ctx, cfg)
+			}) {
+				t.FailNow()
+			}
+		}
 		sqlBytes, rErr := os.ReadFile(filepath.Join(initDir, fname))
 		if rErr != nil {
 			t.Fatalf("read %s: %v", fname, rErr)
@@ -103,10 +116,15 @@ ALTER DEFAULT PRIVILEGES FOR ROLE iot_migrator IN SCHEMA public GRANT EXECUTE ON
 	ingestPwd := envStrOrDefault("IOT_INGESTOR_PASSWORD", "iot_ingestor_2026")
 	migratorPwd := envStrOrDefault("IOT_MIGRATOR_PASSWORD", "iot_migrator_2026")
 
+	roleConfig := func(user, password string) PGConfig {
+		cfg := ephemeralAdminCfg // retain the same TLS requirements for all three roles
+		cfg.User, cfg.Password = user, password
+		return cfg
+	}
 	roles := MultiRolePGConfigs{
-		App:      PGConfig{Host: adminCfg.Host, Port: adminCfg.Port, User: "iot_app", Password: appPwd, Database: ephemeralDB, Enabled: true},
-		Ingest:   PGConfig{Host: adminCfg.Host, Port: adminCfg.Port, User: "iot_ingestor", Password: ingestPwd, Database: ephemeralDB, Enabled: true},
-		Migrator: PGConfig{Host: adminCfg.Host, Port: adminCfg.Port, User: "iot_migrator", Password: migratorPwd, Database: ephemeralDB, Enabled: true},
+		App:      roleConfig("iot_app", appPwd),
+		Ingest:   roleConfig("iot_ingestor", ingestPwd),
+		Migrator: roleConfig("iot_migrator", migratorPwd),
 	}
 
 	reg := protocol.NewDefaultRegistry()
@@ -157,6 +175,9 @@ ALTER DEFAULT PRIVILEGES FOR ROLE iot_migrator IN SCHEMA public GRANT EXECUTE ON
 	if err != nil {
 		t.Fatalf("ListLedger(operator_site_a): %v", err)
 	}
+	if n := len(rawA.([]TerminalLedger)); n != 7 {
+		t.Fatalf("expected 7 terminals for group A, got %d", n)
+	}
 	for _, tl := range rawA.([]TerminalLedger) {
 		if tl.SiteGroup != "SITE_GROUP_A" {
 			t.Fatalf("RLS leak: operator_site_a saw terminal %s in %s", tl.DeviceAddr, tl.SiteGroup)
@@ -166,6 +187,9 @@ ALTER DEFAULT PRIVILEGES FOR ROLE iot_migrator IN SCHEMA public GRANT EXECUTE ON
 	rawB, err := mgr.ListLedger(ctx, "operator_site_b", "terminals")
 	if err != nil {
 		t.Fatalf("ListLedger(operator_site_b): %v", err)
+	}
+	if n := len(rawB.([]TerminalLedger)); n != 3 {
+		t.Fatalf("expected 3 terminals for group B, got %d", n)
 	}
 	for _, tl := range rawB.([]TerminalLedger) {
 		if tl.SiteGroup != "SITE_GROUP_B" {
@@ -279,6 +303,15 @@ ALTER DEFAULT PRIVILEGES FOR ROLE iot_migrator IN SCHEMA public GRANT EXECUTE ON
 	if err != nil || !strings.Contains(pmRes.EnsuredResult, "checked=") {
 		t.Fatalf("RunPartitionMaintenance failed: res=%+v err=%v", pmRes, err)
 	}
+	t.Run("NoCodeColumnAtomicRenameAndReject", func(t *testing.T) {
+		testNoCodeColumnAtomicRename(t, ctx, mgr)
+	})
+	t.Run("ScopedRLSAndLegacyReadOnly", func(t *testing.T) {
+		testScopedRLSAndLegacyReadOnly(t, ctx, mgr, ephemeralAdminPool)
+	})
+	t.Run("CommandReservationsAndAudit", func(t *testing.T) {
+		testCommandReservationsAndAudit(t, ctx, mgr)
+	})
 }
 
 func envStrOrDefault(key, def string) string {

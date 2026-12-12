@@ -40,6 +40,9 @@ type ManagerOptions struct {
 
 // User represents an operator account in public.iot_users joined with public.iot_site_permissions.
 type User struct {
+	Scopes           []Scope   `json:"scopes"`
+	CanManageAssets  bool      `json:"canManageAssets"`
+	CanAckAlarm      bool      `json:"canAckAlarm"`
 	ID               int64     `json:"id"`
 	Account          string    `json:"account"`
 	DisplayName      string    `json:"displayName"`
@@ -186,6 +189,8 @@ func HashPasswordWithFixedSalt(plain string, saltHex string) (string, error) {
 
 // Manager manages operator accounts and cryptographically random server-side sessions.
 type Manager struct {
+	db                   SessionStore
+	sessionKey           []byte
 	mu                   sync.RWMutex
 	users                map[string]User // lower(account) -> User
 	order                []string
@@ -227,6 +232,8 @@ func NewManagerWithOptions(opts ManagerOptions) *Manager {
 	}
 	if !opts.EmptyUntilDBSynced {
 		for _, u := range DefaultSeedUsers() {
+			u.CanManageAssets = true
+			u.CanAckAlarm = true
 			m.upsertUserLocked(u)
 		}
 	}
@@ -260,9 +267,6 @@ func isDefaultDemoPassword(plain string) bool {
 // ReplaceUsersFromDB replaces the in-memory user directory with authoritative rows from public.iot_users + iot_site_permissions,
 // revoking sessions of disabled, deleted, or privilege/scope-changed users immediately.
 func (m *Manager) ReplaceUsersFromDB(users []User) {
-	if len(users) == 0 {
-		return
-	}
 	m.mu.Lock()
 	prevUsers := m.users
 	m.users = make(map[string]User, len(users))
@@ -274,15 +278,16 @@ func (m *Manager) ReplaceUsersFromDB(users []User) {
 	m.dbSynced = true
 
 	revokedAccounts := make(map[string]struct{})
+	for acct, prev := range prevUsers {
+		if u, ok := m.users[acct]; !ok || !SameAuthority(prev, u) {
+			revokedAccounts[acct] = struct{}{}
+		}
+	}
 	for tok, sess := range m.sessions {
 		acctKey := strings.ToLower(sess.User.Account)
 		u, exists := m.users[acctKey]
 		prev, hadPrev := prevUsers[acctKey]
-		scopeOrCredChanged := hadPrev && (prev.AllowedSiteGroup != u.AllowedSiteGroup ||
-			prev.Role != u.Role ||
-			prev.PasswordHash != u.PasswordHash ||
-			prev.CanControl != u.CanControl ||
-			prev.CanEditNocode != u.CanEditNocode)
+		scopeOrCredChanged := hadPrev && !SameAuthority(prev, u)
 		if !exists || !u.IsActive || scopeOrCredChanged {
 			delete(m.sessions, tok)
 			revokedAccounts[acctKey] = struct{}{}
@@ -290,6 +295,11 @@ func (m *Manager) ReplaceUsersFromDB(users []User) {
 		}
 		sess.User = sanitizeUser(u)
 		m.sessions[tok] = sess
+	}
+	if m.db != nil {
+		for acct := range revokedAccounts {
+			_ = m.db.DeleteAccountSessions(acct)
+		}
 	}
 	hook := m.onAccountRevoked
 	m.mu.Unlock()
@@ -342,6 +352,16 @@ func (m *Manager) Login(account string, password string) (Session, error) {
 	}
 
 	m.mu.Lock()
+	if fresh, ok := m.users[key]; !ok || !SameAuthority(user, fresh) {
+		m.mu.Unlock()
+		return Session{}, ErrInvalidCredentials
+	}
+	if m.db != nil {
+		if err := m.db.SaveSession(m.tokenHash(token), user, now, sess.ExpiresAt); err != nil {
+			m.mu.Unlock()
+			return Session{}, ErrAuthBackendUnavailable
+		}
+	}
 	m.sweepExpiredLocked(now)
 	m.sessions[token] = sess
 	m.mu.Unlock()
@@ -349,18 +369,23 @@ func (m *Manager) Login(account string, password string) (Session, error) {
 }
 
 // Logout revokes a session token and notifies any revocation hook (e.g. closing active WebSocket connections).
-func (m *Manager) Logout(token string) {
+func (m *Manager) Logout(token string) error {
 	tok := strings.TrimSpace(token)
 	if tok == "" {
-		return
+		return nil
 	}
 	m.mu.Lock()
+	var err error
+	if m.db != nil {
+		err = m.db.DeleteSession(m.tokenHash(tok))
+	}
 	delete(m.sessions, tok)
 	hook := m.onSessionRevoked
 	m.mu.Unlock()
 	if hook != nil {
 		hook(tok)
 	}
+	return err
 }
 
 // RevokeAccountSessions immediately invalidates every active session belonging to account.
@@ -370,6 +395,9 @@ func (m *Manager) RevokeAccountSessions(account string) []string {
 		return nil
 	}
 	m.mu.Lock()
+	if m.db != nil {
+		_ = m.db.DeleteAccountSessions(key)
+	}
 	var revoked []string
 	for tok, sess := range m.sessions {
 		if strings.EqualFold(sess.User.Account, key) {
@@ -396,6 +424,11 @@ func (m *Manager) AuthenticateRequest(r *http.Request, allowQueryToken bool) (Us
 
 	m.mu.RLock()
 	sess, ok := m.sessions[tok]
+	if m.db != nil && len(tok) == 64 {
+		var err error
+		sess, err = m.db.LoadSession(m.tokenHash(tok))
+		ok = err == nil && sess.User.Account != ""
+	}
 	if !ok {
 		m.mu.RUnlock()
 		return User{}, "", ErrUnauthenticated
@@ -452,12 +485,10 @@ func (m *Manager) UpsertUser(u User) User {
 	prev, existed := m.users[key]
 	saved := m.upsertUserLocked(u)
 
-	mustRevoke := !saved.IsActive || (existed && (prev.AllowedSiteGroup != saved.AllowedSiteGroup ||
-		prev.Role != saved.Role ||
-		prev.PasswordHash != saved.PasswordHash ||
-		prev.CanControl != saved.CanControl ||
-		prev.CanEditNocode != saved.CanEditNocode))
-
+	mustRevoke := !saved.IsActive || (existed && !SameAuthority(prev, saved))
+	if mustRevoke && m.db != nil {
+		_ = m.db.DeleteAccountSessions(key)
+	}
 	for tok, sess := range m.sessions {
 		if strings.EqualFold(sess.User.Account, saved.Account) {
 			if mustRevoke {
@@ -482,23 +513,28 @@ func (m *Manager) GetUserWithHash(account string) (User, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	u, ok := m.users[strings.ToLower(strings.TrimSpace(account))]
+	u.Scopes = append([]Scope(nil), u.Scopes...)
 	return u, ok
 }
 
 // IsAdmin checks whether u holds global admin privileges.
 func IsAdmin(u User) bool {
-	return strings.EqualFold(u.Account, "admin") ||
-		strings.EqualFold(u.Role, "global_admin") ||
-		(strings.EqualFold(u.AllowedSiteGroup, "ALL") && u.CanEditNocode)
+	return u.IsActive && u.Role == "global_admin" && u.AllowedSiteGroup == "ALL"
+}
+
+func (m *Manager) tokenHash(token string) string {
+	mac := hmac.New(sha256.New, m.sessionKey)
+	mac.Write([]byte(token))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 func (m *Manager) upsertUserLocked(u User) User {
 	key := strings.ToLower(strings.TrimSpace(u.Account))
 	u.Account = key
-	if u.AllowedSiteGroup == "" {
-		u.AllowedSiteGroup = "SITE_GROUP_A"
-	} else {
-		u.AllowedSiteGroup = strings.ToUpper(strings.TrimSpace(u.AllowedSiteGroup))
+	if err := u.NormalizeScopes(); err != nil {
+		u.IsActive = false
+		u.Scopes = nil
+		u.AllowedSiteGroup = ""
 	}
 	if u.Role == "" {
 		u.Role = "site_operator"
@@ -541,5 +577,6 @@ func (m *Manager) sweepExpiredLocked(now time.Time) {
 func sanitizeUser(u User) User {
 	cp := u
 	cp.PasswordHash = ""
+	cp.Scopes = append([]Scope(nil), u.Scopes...)
 	return cp
 }

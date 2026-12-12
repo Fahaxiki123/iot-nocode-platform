@@ -1,5 +1,5 @@
 -- =============================================================================
--- 分散终端远程监控与无代码配置平台 (V2.0.1)
+-- 分散终端远程监控与无代码配置平台 (V2.0.2)
 -- 00_roles.sql — 最小权限数据库角色参数化初始化 (支持 -v 环境变量驱动 + 开发安全回退)
 --
 -- 用法:
@@ -14,35 +14,35 @@ SET client_encoding = 'UTF8';
 SET standard_conforming_strings = on;
 
 \if :{?iot_migrator_pwd}
-SELECT set_config('iot.explicit_migrator_pwd', '1', false);
-SELECT set_config('iot.init_migrator_pwd', :'iot_migrator_pwd', false);
+SELECT set_config('iot.explicit_migrator_pwd', '1', false) AS _iot_variable \gset
+SELECT set_config('iot.init_migrator_pwd', :'iot_migrator_pwd', false) AS _iot_variable \gset
 \else
-SELECT set_config('iot.explicit_migrator_pwd', '0', false);
-SELECT set_config('iot.init_migrator_pwd', 'iot_migrator_2026', false);
+SELECT set_config('iot.explicit_migrator_pwd', '0', false) AS _iot_variable \gset
+SELECT set_config('iot.init_migrator_pwd', 'iot_migrator_2026', false) AS _iot_variable \gset
 \endif
 
 \if :{?iot_ingestor_pwd}
-SELECT set_config('iot.explicit_ingestor_pwd', '1', false);
-SELECT set_config('iot.init_ingestor_pwd', :'iot_ingestor_pwd', false);
+SELECT set_config('iot.explicit_ingestor_pwd', '1', false) AS _iot_variable \gset
+SELECT set_config('iot.init_ingestor_pwd', :'iot_ingestor_pwd', false) AS _iot_variable \gset
 \else
-SELECT set_config('iot.explicit_ingestor_pwd', '0', false);
-SELECT set_config('iot.init_ingestor_pwd', 'iot_ingestor_2026', false);
+SELECT set_config('iot.explicit_ingestor_pwd', '0', false) AS _iot_variable \gset
+SELECT set_config('iot.init_ingestor_pwd', 'iot_ingestor_2026', false) AS _iot_variable \gset
 \endif
 
 \if :{?iot_app_pwd}
-SELECT set_config('iot.explicit_app_pwd', '1', false);
-SELECT set_config('iot.init_app_pwd', :'iot_app_pwd', false);
+SELECT set_config('iot.explicit_app_pwd', '1', false) AS _iot_variable \gset
+SELECT set_config('iot.init_app_pwd', :'iot_app_pwd', false) AS _iot_variable \gset
 \else
-SELECT set_config('iot.explicit_app_pwd', '0', false);
-SELECT set_config('iot.init_app_pwd', 'iot_app_2026', false);
+SELECT set_config('iot.explicit_app_pwd', '0', false) AS _iot_variable \gset
+SELECT set_config('iot.init_app_pwd', 'iot_app_2026', false) AS _iot_variable \gset
 \endif
 
 \if :{?nocobase_pwd}
-SELECT set_config('iot.explicit_nocobase_pwd', '1', false);
-SELECT set_config('iot.init_nocobase_pwd', :'nocobase_pwd', false);
+SELECT set_config('iot.explicit_nocobase_pwd', '1', false) AS _iot_variable \gset
+SELECT set_config('iot.init_nocobase_pwd', :'nocobase_pwd', false) AS _iot_variable \gset
 \else
-SELECT set_config('iot.explicit_nocobase_pwd', '0', false);
-SELECT set_config('iot.init_nocobase_pwd', 'nocobase_2026', false);
+SELECT set_config('iot.explicit_nocobase_pwd', '0', false) AS _iot_variable \gset
+SELECT set_config('iot.init_nocobase_pwd', 'nocobase_2026', false) AS _iot_variable \gset
 \endif
 
 DO $$
@@ -65,6 +65,9 @@ BEGIN
             WHEN 'nocobase_user' THEN current_setting('iot.explicit_nocobase_pwd')
         END;
 
+        IF v_explicit='1' AND COALESCE(v_pwd,'')='' THEN
+            RAISE EXCEPTION 'Empty role password is not allowed for %',v_role;
+        END IF;
         IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
             EXECUTE format(
                 'CREATE ROLE %I WITH LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS',
@@ -96,14 +99,14 @@ REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 GRANT USAGE, CREATE ON SCHEMA public TO iot_migrator, nocobase_user;
 GRANT USAGE ON SCHEMA public TO iot_ingestor, iot_app;
 
--- 配置 iot_migrator 后续创建表、序列与函数的默认最小授权
--- 注：敏感认证/审计表 (iot_users, iot_site_permissions, command_logs, frame_anomaly_logs)
---     会在 01_schema.sql 中显式对 nocobase_user 执行 REVOKE ALL，实现最小可见面收敛。
+-- NocoBase owns its own metadata. Platform business access is explicitly read-only.
 ALTER DEFAULT PRIVILEGES FOR ROLE iot_migrator IN SCHEMA public
-    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO iot_app, iot_ingestor, nocobase_user;
-
+    REVOKE ALL ON TABLES FROM nocobase_user;
 ALTER DEFAULT PRIVILEGES FOR ROLE iot_migrator IN SCHEMA public
-    GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO iot_app, iot_ingestor, nocobase_user;
-
+    REVOKE ALL ON SEQUENCES FROM nocobase_user;
 ALTER DEFAULT PRIVILEGES FOR ROLE iot_migrator IN SCHEMA public
-    GRANT EXECUTE ON FUNCTIONS TO iot_app, iot_ingestor, nocobase_user;
+    REVOKE ALL ON FUNCTIONS FROM nocobase_user;
+ALTER DEFAULT PRIVILEGES FOR ROLE iot_migrator IN SCHEMA public
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO iot_app, iot_ingestor;
+ALTER DEFAULT PRIVILEGES FOR ROLE iot_migrator IN SCHEMA public
+    GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO iot_app, iot_ingestor;

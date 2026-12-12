@@ -57,22 +57,26 @@
             @change="loadSelectedTemplate"
             aria-label="选择协议模板"
           >
+            <option v-if="editingTpl._isNewDraft" :value="editingTpl.id">{{ editingTpl.name }}（草稿）</option>
+            <option v-if="!editingTpl.id" value="" disabled>暂无模板</option>
             <option v-for="p in store.protocols" :key="p.id" :value="p.id">
-              {{ friendlyTemplateTitle(p) }}
+              {{ friendlyTemplateTitle(p) }} · 修订 {{ p.revision }}{{ p.isActive ? '' : '（已停用）' }}
             </option>
           </select>
           <button
             type="button"
             class="btn btn-sm"
-            :disabled="!canEditNocodeConfig"
+            :disabled="!canEditNocodeConfig || savingTpl || !!store.protocolsError"
             @click="createNewTemplate"
           >
             + 新建协议模板
           </button>
+          <button class="btn btn-sm" type="button" :disabled="!canEditNocodeConfig || savingTpl || !editingTpl.id || !!store.protocolsError"
+            @click="duplicateTemplate">复制为草稿</button>
           <button
             type="button"
             class="btn btn-primary"
-            :disabled="savingTpl || !canEditNocodeConfig"
+            :disabled="savingTpl || !canEditNocodeConfig || !editingTpl.id || !!store.protocolsError || staleDraft"
             @click="saveTemplate"
           >
             {{ savingTpl ? '保存中...' : '保存配置' }}
@@ -84,6 +88,43 @@
         当前登录账号仅具查看与在线测试权限；如需修改协议模板结构，请使用管理员账号登录。
       </div>
 
+      <div v-if="store.protocolsError" class="readonly-hint-banner" role="alert">
+        模板状态未知，已暂停控制与保存。{{ store.protocolsError }}
+        <button type="button" class="btn btn-xs" @click="retryProtocolLoad">重试</button>
+      </div>
+      <div v-else-if="!editingTpl.id" class="readonly-hint-banner">尚无协议模板。请按终端报文说明创建模板并测包，再登记或认领设备。</div>
+      <template v-else>
+      <div v-if="staleDraft" class="readonly-hint-banner" role="alert">
+        此模板已被修改或删除。可将当前内容复制为新草稿，或放弃本地编辑。
+        <button type="button" class="btn btn-xs" @click="discardDraft">放弃并重新载入</button>
+      </div>
+      <div class="cmd-basic-row">
+        <label class="form-field">模板名称
+          <input class="input" v-model.trim="editingTpl.name" :disabled="!canEditNocodeConfig" />
+        </label>
+        <label class="checkbox-inline">
+          <input type="checkbox" v-model="editingTpl.isActive" :disabled="!canEditNocodeConfig" />启用此模板
+        </label>
+      </div>
+      <p v-if="editingTpl._isNewDraft" class="scope-note">草稿尚未关联设备。请先测包，保存并启用后再到设备台账中绑定。</p>
+      <details v-else-if="impact && canEditNocodeConfig" class="advanced-accordion impact">
+        <summary>
+          保存影响预览 · {{ impact.devices.length }} 台设备，{{ impact.mappings.length }} 条映射，{{ impact.widgets.length }} 个页面组件
+          <span v-if="impact.controls" class="badge badge-warn">{{ impact.controls }} 个控制按钮需重新绑定</span>
+          <span v-if="impact.invalid" class="badge badge-warn">{{ impact.invalid }} 条映射将失效</span>
+        </summary>
+        <div class="accordion-body">
+          <p>按当前账号已加载的台账、映射和已保存页面统计。保存后修订号递增，旧版固定按钮将锁定。</p>
+          <p v-if="!editingTpl.isActive || impact.versionChanged">停用模板或变更协议结构后，原设备的绑定将无法继续使用。</p>
+          <ul>
+            <li v-for="device in impact.devices" :key="device.id">{{ device.siteGroup || '待认领' }} · {{ device.name }}（{{ device.deviceAddr }}）</li>
+            <li v-for="mapping in impact.mappings" :key="mapping.id">
+              {{ mapping.targetTable }}.{{ mapping.targetColumn }} ← 0x{{ mapping.cmdHex }} / {{ mapping.fieldKey }} · {{ mapping.valid ? '请核对字段含义与单位' : '映射失效' }}
+            </li>
+            <li v-for="item in impact.widgets" :key="item.key">{{ item.label }} · {{ item.control ? '需重新绑定' : '请核对测点与单位' }}</li>
+          </ul>
+        </div>
+      </details>
       <!-- Command Type Selector Bar -->
       <div class="cmd-selector-bar">
         <div class="cmd-pills">
@@ -123,7 +164,7 @@
           </div>
           <div class="form-field" style="min-width: 175px">
             <label>通讯方向</label>
-            <select class="select" v-model="activeCommand.direction" :disabled="!canEditNocodeConfig">
+            <select class="select" v-model="activeCommand.direction" :disabled="!canEditNocodeConfig" @change="onDirectionChanged">
               <option value="uplink">设备主动上报</option>
               <option value="downlink">平台远程控制下发</option>
               <option value="receipt">设备执行结果回执</option>
@@ -138,6 +179,10 @@
               maxlength="4"
             />
           </div>
+          <div v-if="activeCommand.direction === 'downlink' && editingTpl.versionType === '14+4N'" class="form-field">
+            <label>配对回执编号</label>
+            <input class="input code-text" :disabled="!canEditNocodeConfig" v-model.trim="activeCommand.pairedCmdHex" placeholder="如 0x8101" />
+          </div>
           <div class="add-slot-btn-wrap">
             <button
               type="button"
@@ -147,8 +192,14 @@
             >
               + 添加数据项
             </button>
+            <button class="btn btn-sm btn-danger" type="button" :disabled="!canEditNocodeConfig" @click="removeCommand">移除指令</button>
           </div>
         </div>
+
+        <label v-if="activeCommand.direction === 'uplink'" class="checkbox-inline event-option">
+          <input type="checkbox" v-model="activeCommand.eventOnly" :disabled="!canEditNocodeConfig" />
+          仅作事件上报。突发告警可更新测点，常规签到时间和失联判定时间保持不变。
+        </label>
 
         <div class="table-wrap slots-table-wrap">
           <table class="data-table slots-data-table">
@@ -198,6 +249,9 @@
                     v-model.number="slot.scale"
                     :disabled="!canEditNocodeConfig"
                   />
+                  <label>偏移
+                    <input type="number" class="input" step="any" v-model.number="slot.offset" :disabled="!canEditNocodeConfig" />
+                  </label>
                 </td>
                 <td>
                   <input
@@ -289,6 +343,10 @@
                       <option value="BD09">百度坐标转换</option>
                     </select>
                   </div>
+                  <label v-if="activeCommand.direction === 'downlink'">
+                    回读字段
+                    <input class="input" v-model.trim="slot.ackFieldKey" :disabled="!canEditNocodeConfig" placeholder="回执中的标识" />
+                  </label>
                 </td>
                 <td style="text-align: right; white-space: nowrap">
                   <button
@@ -313,10 +371,6 @@
       <details class="advanced-accordion">
         <summary>高级通讯帧参数（帧头、帧尾、校验算法与字节顺序 — 技术人员可展开查看）</summary>
         <div class="accordion-body form-grid">
-          <div class="form-field">
-            <label>协议模板显示名称</label>
-            <input class="input" v-model="editingTpl.name" :disabled="!canEditNocodeConfig" />
-          </div>
           <div class="form-field">
             <label>协议结构版本</label>
             <select class="select" v-model="editingTpl.versionType" :disabled="!canEditNocodeConfig">
@@ -350,6 +404,7 @@
           </div>
         </div>
       </details>
+      </template>
     </section>
 
     <!-- ==================== 2. 报文在线解析测试 ==================== -->
@@ -360,11 +415,12 @@
             <h2 class="card-title">设备报文在线解析与校验测试</h2>
             <div class="card-subtitle">粘贴现场设备抓包数据，或点击下方示例调用服务端真实解析引擎校验数值与经纬度</div>
           </div>
-          <button type="button" class="btn btn-primary" :disabled="previewLoading" @click="runHexPreview">
+          <button type="button" class="btn btn-primary" :disabled="previewLoading || !editingTpl.id || !rawHexInput.trim()" @click="runHexPreview">
             {{ previewLoading ? '正在解析...' : '开始解析验证' }}
           </button>
         </div>
 
+        <div v-if="!editingTpl.id" class="readonly-hint-banner">请先在协议设置中选择或创建模板。</div>
         <div class="preset-bar">
           <span class="preset-label">快速填入示例：</span>
           <button
@@ -511,7 +567,7 @@
             :class="{ active: activeLogTab === 'commands' }"
             @click="activeLogTab = 'commands'"
           >
-            远程控制回执记录（{{ store.commandLogs.length }}）
+            远程控制回执记录
           </button>
           <button
             type="button"
@@ -519,13 +575,18 @@
             :class="{ active: activeLogTab === 'anomalies' }"
             @click="activeLogTab = 'anomalies'"
           >
-            通讯异常自动恢复记录（{{ store.anomalyLogs.length }}）
+            通信异常记录
           </button>
         </div>
 
         <button type="button" class="btn btn-sm" @click="refreshAuditLogs">刷新记录</button>
       </div>
 
+      <div class="scope-row" style="margin-bottom: 12px">
+        <button class="btn btn-xs" :disabled="auditLoading || auditPage === 1" @click="goToAuditPage(auditPage - 1)">上一页</button>
+        <span>第 {{ auditPage }} 页</span>
+        <button class="btn btn-xs" :disabled="auditLoading || !hasMoreAudit" @click="goToAuditPage(auditPage + 1)">下一页</button>
+      </div>
       <!-- Command Receipts Table -->
       <div v-if="activeLogTab === 'commands'" class="table-wrap">
         <table class="data-table">
@@ -541,7 +602,7 @@
             </tr>
           </thead>
           <tbody>
-            <tr v-for="cmd in store.commandLogs.slice(0, 30)" :key="cmd.commandUid || cmd.id">
+            <tr v-for="cmd in displayedAuditRows" :key="cmd.commandUid || cmd.id">
               <td class="num-tabular">{{ formatDateTime(cmd.issuedAt) }}</td>
               <td class="code-text cell-bold">{{ cmd.deviceAddr }}</td>
               <td><span class="badge badge-offline">{{ cmd.protocolVersion }}</span></td>
@@ -557,7 +618,7 @@
               </td>
               <td>{{ cmd.issuedBy || '-' }}</td>
             </tr>
-            <tr v-if="store.commandLogs.length === 0">
+            <tr v-if="displayedAuditRows.length === 0">
               <td colspan="7" class="empty-msg">暂无远程控制操作记录</td>
             </tr>
           </tbody>
@@ -577,7 +638,7 @@
             </tr>
           </thead>
           <tbody>
-            <tr v-for="anom in store.anomalyLogs.slice(0, 30)" :key="anom.id">
+            <tr v-for="anom in displayedAuditRows" :key="anom.id">
               <td class="num-tabular">{{ formatDateTime(anom.occurredAt) }}</td>
               <td class="code-text">{{ anom.transport }} · {{ anom.sourceAddr }}</td>
               <td>
@@ -586,8 +647,8 @@
               <td>{{ anom.recoveryAction }}</td>
               <td class="code-text hex-snippet" :title="anom.rawHex">{{ anom.rawHex }}</td>
             </tr>
-            <tr v-if="store.anomalyLogs.length === 0">
-              <td colspan="5" class="empty-msg">通讯链路运行良好，暂无异常报文记录</td>
+            <tr v-if="displayedAuditRows.length === 0">
+              <td colspan="5" class="empty-msg">当前页无异常记录</td>
             </tr>
           </tbody>
         </table>
@@ -603,7 +664,7 @@
         </div>
         <div style="display: flex; gap: 10px">
           <button type="button" class="btn btn-sm" @click="loadAuthUsers">刷新列表</button>
-          <button type="button" class="btn btn-primary btn-sm" @click="openCreateUserModal">+ 新增账号</button>
+          <button type="button" class="btn btn-primary btn-sm" :disabled="!store.authUser?.hasScopeData" @click="openCreateUserModal">+ 新增账号</button>
         </div>
       </div>
 
@@ -625,25 +686,17 @@
             <tr v-for="u in store.usersList" :key="u.account">
               <td class="code-text cell-bold">{{ u.account }}</td>
               <td>{{ u.displayName }}</td>
-              <td>{{ u.isAdmin ? '全局管理员' : '站点运维专员' }}</td>
-              <td><span class="badge badge-info">{{ u.scopeLabel }} ({{ u.allowedSiteGroup }})</span></td>
-              <td>
-                <span class="badge" :class="u.canControl ? 'badge-online' : 'badge-offline'">
-                  {{ u.canControl ? '允许控制' : '仅只读监看' }}
-                </span>
-              </td>
-              <td>
-                <span class="badge" :class="u.canEditNocode ? 'badge-online' : 'badge-offline'">
-                  {{ u.canEditNocode ? '允许配置' : '禁止修改' }}
-                </span>
-              </td>
+              <td>{{ u.isAdmin ? '全局管理员' : u.role === 'viewer' ? '观察员' : '操作员' }}</td>
+              <td>{{ u.scopeLabel }}</td>
+              <td>{{ permissionGroups(u, 'canControl') }}</td>
+              <td>{{ permissionGroups(u, 'canEditNocode') }}</td>
               <td>
                 <span class="badge" :class="u.isActive ? 'badge-online' : 'badge-alarm'">
                   {{ u.isActive ? '正常启用' : '已停用' }}
                 </span>
               </td>
               <td style="text-align: right">
-                <button type="button" class="btn btn-xs" @click="openEditUserModal(u)">编辑权限 / 重置密码</button>
+                <button type="button" class="btn btn-xs" :disabled="!u.hasScopeData" @click="openEditUserModal(u)">编辑权限 / 重置密码</button>
               </td>
             </tr>
             <tr v-if="store.usersList.length === 0">
@@ -682,26 +735,40 @@
               class="input"
               type="password"
               v-model="userForm.password"
-              :placeholder="isEditingUser ? '不修改密码请留空' : '至少 8 位密码'"
+              autocomplete="new-password"
+              :placeholder="isEditingUser ? '不修改密码请留空' : '至少 ' + store.passwordMinBytes + ' 字节'"
             />
+            <span class="scope-note">生产环境至少 16 字节，请使用独立密码。</span>
           </div>
           <div class="form-field">
-            <label>可访问站点范围</label>
-            <select class="select" v-model="userForm.allowedSiteGroup">
-              <option value="ALL">全部站点 (ALL)</option>
-              <option value="SITE_GROUP_A">一区站点 (SITE_GROUP_A)</option>
-              <option value="SITE_GROUP_B">二区站点 (SITE_GROUP_B)</option>
+            <label>账号角色</label>
+            <select class="select" v-model="userForm.role" @change="onRoleChanged">
+              <option value="viewer">观察员（只读）</option>
+              <option value="operator">操作员</option>
+              <option value="global_admin">全局管理员（可管理账号）</option>
             </select>
           </div>
-          <div class="form-field" style="grid-column: 1 / -1; gap: 10px">
-            <label class="checkbox-inline">
-              <input type="checkbox" v-model="userForm.canControl" />
-              <span>允许下发远程启停与设参控制指令</span>
-            </label>
-            <label class="checkbox-inline">
-              <input type="checkbox" v-model="userForm.canEditNocode" />
-              <span>允许修改协议模板、无代码表结构与入库策略</span>
-            </label>
+          <div class="form-field" style="grid-column: 1 / -1">
+            <label>管理范围与权限</label>
+            <p class="scope-note">选择全部站点不会提升账号角色。分组配置权限只允许编辑该组布局。全局配置权限还允许修改协议与表结构。</p>
+            <div class="scope-row" v-for="(s, index) in userForm.scopes" :key="index">
+              <select class="select" v-model="s.siteGroup" :disabled="userForm.role === 'global_admin'" aria-label="站点分组">
+                <option value="" disabled>选择分组</option>
+                <option v-if="userForm.scopes.length === 1" value="ALL">全部站点</option>
+                <option v-for="group in siteGroups" :key="group" :value="group">{{ group }}</option>
+              </select>
+              <template v-if="userForm.role !== 'viewer'">
+                <label class="checkbox-inline"><input type="checkbox" v-model="s.canControl" />控制</label>
+                <label class="checkbox-inline"><input type="checkbox" v-model="s.canManageAssets" />台账</label>
+                <label class="checkbox-inline"><input type="checkbox" v-model="s.canEditNocode" />配置</label>
+                <label class="checkbox-inline"><input type="checkbox" v-model="s.canAckAlarm" />告警确认</label>
+              </template>
+              <button v-if="userForm.scopes.length > 1" class="btn btn-xs" @click="userForm.scopes.splice(index, 1)">移除</button>
+            </div>
+            <button v-if="userForm.role !== 'global_admin' && !userForm.scopes.some(s => s.siteGroup === 'ALL')"
+              type="button" class="btn btn-sm" :disabled="userForm.scopes.length >= siteGroups.length" @click="addScope">+ 添加分组</button>
+          </div>
+          <div class="form-field" style="grid-column: 1 / -1">
             <label class="checkbox-inline">
               <input type="checkbox" v-model="userForm.isActive" />
               <span>账号启用状态（取消勾选后立即禁止登录）</span>
@@ -723,32 +790,39 @@
 <script setup>
 import { ref, reactive, computed, watch, onMounted } from 'vue';
 import {
-  store,
+  store, siteGroups, loadProtocols,
   RECEIPT_META,
   isAdminUser,
   canEditNocodeConfig,
   formatReceiptBadgeText,
   apiRequest,
   previewProtocolHex,
-  loadCommandAndAnomalyLogs,
+  loadCommandAndAnomalyLogs, loadAuditPage,
   loadAuthUsers,
   pushToast,
   formatDateTime
 } from '../store/platformStore.js';
 import { getBuiltInHexPresets } from '../utils/protocolCodec.js';
+import { copyTemplateDraft, templateImpact } from '../utils/templateImpact.js';
 
 const activeSubTab = ref('config');
 const activeLogTab = ref('commands');
 
-const presets = computed(() => getBuiltInHexPresets(store.protocols));
-const selectedTplId = ref(store.protocols[0]?.id || 'tpl-14n-default');
+const presets = computed(() => getBuiltInHexPresets(editingTpl.value.id ? [editingTpl.value] : []));
+const selectedTplId = ref(store.protocols[0]?.id || '');
 const editingTpl = ref(cloneTpl(store.protocols[0]));
 const activeCmdIdx = ref(0);
 const savingTpl = ref(false);
+const impact = computed(() => templateImpact(editingTpl.value, store));
+const staleDraft = computed(() => {
+  const draft = editingTpl.value;
+  if (!draft.id || draft._isNewDraft) return false;
+  const current = store.protocols.find(p => p.id === draft.id);
+  return !current || !draft.revision || current.revision !== draft.revision;
+});
 
-const initialPresets = getBuiltInHexPresets(store.protocols);
-const activePresetKey = ref(initialPresets[0].key);
-const rawHexInput = ref(initialPresets[0].hex);
+const activePresetKey = ref(presets.value[0]?.key || '');
+const rawHexInput = ref(presets.value[0]?.hex || '');
 const previewLoading = ref(false);
 const previewResult = ref(null);
 const previewError = ref('');
@@ -761,10 +835,8 @@ const userForm = reactive({
   account: '',
   displayName: '',
   password: '',
-  role: 'site_operator',
-  allowedSiteGroup: 'SITE_GROUP_A',
-  canControl: true,
-  canEditNocode: false,
+  role: 'viewer',
+  scopes: [],
   isActive: true
 });
 
@@ -772,7 +844,7 @@ function cloneTpl(tpl) {
   return JSON.parse(
     JSON.stringify(
       tpl || {
-        id: 'tpl-14n-custom',
+        id: '',
         name: '自定义设备通讯模板',
         versionType: '14+4N',
         specStatus: 'pending_board_lock',
@@ -819,16 +891,7 @@ function friendlyAnomalyReason(reason) {
 }
 
 function friendlyAnomalyExplain(anom) {
-  if (anom.reason === 'crc_mismatch') {
-    return `字节偏移 ${anom.offset ?? 0} 处检测到校验码不一致，系统已自动跳过异常字节并重新对齐后续正常数据。`;
-  }
-  if (anom.reason === 'bad_length') {
-    return `字节偏移 ${anom.offset ?? 0} 处报文帧长非法，系统已自动滑动 1 字节重同步。`;
-  }
-  if (anom.reason === 'incomplete_frame_timeout') {
-    return '半帧等待超过 500ms 截止时间，系统已记录超时异常并向后滑动恢复后续正常帧。';
-  }
-  return anom.message || anom.reason;
+  return anom.message || friendlyAnomalyReason(anom.reason);
 }
 
 function loadSelectedTemplate() {
@@ -836,12 +899,44 @@ function loadSelectedTemplate() {
   if (found) {
     editingTpl.value = cloneTpl(found);
     activeCmdIdx.value = 0;
+    previewResult.value = null;
+    previewError.value = '';
+    activePresetKey.value = presets.value[0]?.key || '';
+    rawHexInput.value = presets.value[0]?.hex || '';
   }
+}
+
+async function retryProtocolLoad() {
+  try { await loadProtocols(); }
+  catch (err) { pushToast(err.message, 'error'); }
+}
+
+function discardDraft() {
+  const current = store.protocols.find(p => p.id === selectedTplId.value);
+  editingTpl.value = cloneTpl(current);
+  if (current) loadSelectedTemplate();
+  else selectedTplId.value = '';
+}
+
+function onDirectionChanged() {
+  const cmd = activeCommand.value;
+  cmd.eventOnly = false;
+  cmd.isControl = cmd.direction === 'downlink';
+  cmd.isReceipt = cmd.direction === 'receipt';
+  delete cmd.pairedCmdHex;
+  delete cmd.capabilities;
+}
+
+function duplicateTemplate() {
+  if (!canEditNocodeConfig.value || !editingTpl.value.id) return;
+  const id = 'tpl-' + crypto.getRandomValues(new Uint32Array(2)).join('-');
+  startDraft(copyTemplateDraft(editingTpl.value, id));
+  pushToast('已复制协议定义。副本默认停用，不含设备、凭据、权限、映射和待发指令。', 'info');
 }
 
 function createNewTemplate() {
   if (!canEditNocodeConfig.value) return;
-  const newId = `tpl-custom-${Date.now().toString().slice(-4)}`;
+  const newId = 'tpl-' + crypto.getRandomValues(new Uint32Array(2)).join('-');
   const fresh = {
     id: newId,
     name: `自定义设备协议 (${newId.slice(-4)})`,
@@ -858,20 +953,29 @@ function createNewTemplate() {
         cmdHex: '0005',
         name: '扩展传感器数据上报',
         direction: 'uplink',
-        expectedSlots: 3,
-        slots: [
-          { slotIndex: 0, fieldKey: 'water_level', label: '水池液位', dataType: 'float32', scale: 1, offset: 0, unit: 'm', gpsRole: 'none', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-          { slotIndex: 1, fieldKey: 'lon', label: '经度坐标', dataType: 'float32', scale: 1, offset: 0, unit: '°E', gpsRole: 'lon', gpsFormat: 'float_deg', coordSystem: 'WGS84' },
-          { slotIndex: 2, fieldKey: 'lat', label: '纬度坐标', dataType: 'float32', scale: 1, offset: 0, unit: '°N', gpsRole: 'lat', gpsFormat: 'float_deg', coordSystem: 'WGS84' }
-        ]
+        expectedSlots: 1,
+        slots: [{ slotIndex: 0, fieldKey: 'metric_1', label: '测点 1', dataType: 'float32', scale: 1, offset: 0, unit: '', gpsRole: 'none' }]
       }
     ]
   };
-  store.protocols.push(fresh);
-  selectedTplId.value = newId;
-  editingTpl.value = cloneTpl(fresh);
-  activeCmdIdx.value = 0;
+  startDraft(fresh);
   pushToast('已新建协议模板草稿，配置完成后请点击「保存配置」', 'info');
+}
+
+function startDraft(fresh) {
+  previewResult.value = null;
+  previewError.value = '';
+  selectedTplId.value = fresh.id;
+  editingTpl.value = cloneTpl(fresh);
+  activePresetKey.value = presets.value[0]?.key || '';
+  rawHexInput.value = presets.value[0]?.hex || '';
+  activeCmdIdx.value = 0;
+}
+
+function removeCommand() {
+  if (!canEditNocodeConfig.value || !activeCommand.value) return;
+  editingTpl.value.commands.splice(activeCmdIdx.value, 1);
+  activeCmdIdx.value = 0;
 }
 
 function addCommand() {
@@ -970,28 +1074,41 @@ function removeSlot(sIdx) {
 }
 
 async function saveTemplate() {
-  if (!canEditNocodeConfig.value) return;
+  if (!canEditNocodeConfig.value || savingTpl.value || staleDraft.value || store.protocolsError) return;
   savingTpl.value = true;
   try {
+    if (!editingTpl.value.name?.trim()) throw new Error('请填写模板名称');
+    const used = new Set();
     for (const c of editingTpl.value.commands) {
+      if (!/^[0-9a-f]{1,4}$/i.test(c.cmdHex)) throw new Error('请填写合法十六进制命令码');
+      c.cmdHex = c.cmdHex.toUpperCase().padStart(4, '0');
+      if (used.has(c.cmdHex)) throw new Error('命令编号不能重复');
+      used.add(c.cmdHex);
+      const fields = new Set(c.slots.map(s => s.fieldKey.trim()));
+      if (fields.size !== c.slots.length || fields.has('')) throw new Error('字段标识不能为空或重复');
+      c.isControl = c.direction === 'downlink';
+      c.isReceipt = c.direction === 'receipt';
+      c.eventOnly = c.direction === 'uplink' && c.eventOnly === true;
+      if (!c.isControl) delete c.capabilities;
+      if (c.direction === 'uplink') delete c.pairedCmdHex;
       const isDownlink = c.direction === 'downlink';
       const slots = (c.slots || []).map((s, idx) => {
-        const widget = isDownlink ? getSlotControlWidget(s) : s.controlWidget || s.controlKind;
+        const widget = isDownlink ? getSlotControlWidget(s) : undefined;
+        if (!Number.isFinite(s.scale) || !s.scale || !Number.isFinite(s.offset ?? 0)) throw new Error('请提供非零倍率和有效偏移');
         const parsedMin = s.min === '' || s.min === null || s.min === undefined ? null : Number(s.min);
         const parsedMax = s.max === '' || s.max === null || s.max === undefined ? null : Number(s.max);
         return {
           ...s,
           slotIndex: idx,
-          key: s.fieldKey,
+          fieldKey: s.fieldKey.trim(),
+          key: s.fieldKey.trim(),
+          ackFieldKey: isDownlink ? s.ackFieldKey : undefined,
           name: s.label,
           controlWidget: widget || undefined,
           controlKind: widget || undefined,
           min: Number.isFinite(parsedMin) ? parsedMin : null,
           max: Number.isFinite(parsedMax) ? parsedMax : null,
-          enumLabels:
-            widget === 'switch' && s.enumLabels && typeof s.enumLabels === 'object'
-              ? { ...s.enumLabels }
-              : undefined
+          enumLabels: s.enumLabels && Object.keys(s.enumLabels).length ? { ...s.enumLabels } : undefined
         };
       });
       c.slots = slots;
@@ -1000,13 +1117,12 @@ async function saveTemplate() {
       c.slotCount = slots.length;
       c.expectedN = slots.length;
     }
-    const existingIdx = store.protocols.findIndex((p) => p.id === editingTpl.value.id);
     const isNewDraft = Boolean(editingTpl.value._isNewDraft);
     const cleanBody = cloneTpl(editingTpl.value);
     delete cleanBody._isNewDraft;
     cleanBody.isActive = cleanBody.isActive !== false;
 
-    if (!isNewDraft && existingIdx >= 0) {
+    if (!isNewDraft) {
       await apiRequest(`/api/v1/protocols/${encodeURIComponent(cleanBody.id)}`, {
         method: 'PUT',
         body: cleanBody
@@ -1017,15 +1133,12 @@ async function saveTemplate() {
         body: cleanBody
       });
     }
-    editingTpl.value._isNewDraft = false;
-    if (existingIdx >= 0) {
-      store.protocols.splice(existingIdx, 1, cloneTpl(cleanBody));
-    } else {
-      store.protocols.push(cloneTpl(cleanBody));
-    }
-    pushToast('协议数据项配置已保存生效', 'success');
-    await runHexPreview();
+    await loadProtocols();
+    loadSelectedTemplate();
+    pushToast('协议模板已保存', 'success');
+    if (rawHexInput.value) await runHexPreview();
   } catch (err) {
+    if (err.payload?.code === 'TEMPLATE_STALE') await retryProtocolLoad();
     pushToast(`保存失败：${err.message}`, 'error');
   } finally {
     savingTpl.value = false;
@@ -1035,14 +1148,6 @@ async function saveTemplate() {
 async function applyPreset(preset) {
   activePresetKey.value = preset.key;
   rawHexInput.value = preset.hex;
-  const matchingTpl =
-    store.protocols.find((p) => p.id === preset.templateId) ||
-    store.protocols.find((p) => p.versionType === preset.versionType);
-  if (matchingTpl) {
-    selectedTplId.value = matchingTpl.id;
-    editingTpl.value = cloneTpl(matchingTpl);
-    activeCmdIdx.value = 0;
-  }
   await runHexPreview();
 }
 
@@ -1059,9 +1164,37 @@ async function runHexPreview() {
   }
 }
 
+const auditPageSize = 30;
+const auditPage = ref(1);
+const auditLoading = ref(false);
+const auditHistory = ref({ rows: [], more: false });
+const recentAudit = computed(() => activeLogTab.value === 'commands' ? store.commandLogs : store.anomalyLogs);
+const displayedAuditRows = computed(() => auditPage.value === 1 ? recentAudit.value.slice(0, auditPageSize) : auditHistory.value.rows);
+const hasMoreAudit = computed(() => auditPage.value === 1 ? recentAudit.value.length > auditPageSize : auditHistory.value.more);
+watch(activeLogTab, () => { auditPage.value = 1; });
+async function goToAuditPage(page) {
+  if (page === 1) { auditPage.value = 1; return; }
+  const kind = activeLogTab.value;
+  auditLoading.value = true;
+  try {
+    const history = await loadAuditPage(kind, (page - 1) * auditPageSize, auditPageSize);
+    if (kind === activeLogTab.value) {
+      auditHistory.value = history;
+      auditPage.value = page;
+    }
+  } catch (err) {
+    pushToast(err.message, 'error');
+  } finally {
+    auditLoading.value = false;
+  }
+}
+
 async function refreshAuditLogs() {
-  await loadCommandAndAnomalyLogs();
-  pushToast('已刷新最新控制回执与异常日志', 'info');
+  try {
+    await loadCommandAndAnomalyLogs();
+    auditPage.value = 1;
+    pushToast('已刷新最新控制回执与异常日志', 'info');
+  } catch (err) { pushToast(err.message, 'error'); }
 }
 
 function receiptBadge(status) {
@@ -1074,18 +1207,29 @@ async function openUsersSubTab() {
   await loadAuthUsers().catch((err) => pushToast(`加载账号列表失败：${err.message}`, 'error'));
 }
 
+function permissionGroups(user, key) {
+  return user.scopes.filter(s => s[key]).map(s => s.siteGroup === 'ALL' ? '全部站点' : s.siteGroup).join('、') || '无';
+}
+
+function newScope(siteGroup = '') {
+  return { siteGroup, canControl: false, canManageAssets: false, canEditNocode: false, canAckAlarm: false };
+}
+
+function addScope() {
+  userForm.scopes.push(newScope(siteGroups.value.find(g => !userForm.scopes.some(s => s.siteGroup === g))));
+}
+
+function onRoleChanged() {
+  if (userForm.role === 'global_admin') {
+    userForm.scopes = [{ siteGroup: 'ALL', canControl: true, canManageAssets: true, canEditNocode: true, canAckAlarm: true }];
+  } else {
+    userForm.scopes = userForm.scopes.map(s => newScope(s.siteGroup));
+  }
+}
+
 function openCreateUserModal() {
   isEditingUser.value = false;
-  Object.assign(userForm, {
-    account: '',
-    displayName: '',
-    password: '',
-    role: 'site_operator',
-    allowedSiteGroup: 'SITE_GROUP_A',
-    canControl: true,
-    canEditNocode: false,
-    isActive: true
-  });
+  Object.assign(userForm, { account: '', displayName: '', password: '', role: 'viewer', scopes: [newScope()], isActive: true });
   showUserModal.value = true;
 }
 
@@ -1095,16 +1239,16 @@ function openEditUserModal(u) {
     account: u.account,
     displayName: u.displayName,
     password: '',
-    role: u.role,
-    allowedSiteGroup: u.allowedSiteGroup || 'SITE_GROUP_A',
-    canControl: u.canControl,
-    canEditNocode: u.canEditNocode,
+    role: u.role === 'site_operator' ? 'operator' : u.role,
+    scopes: u.scopes.length ? u.scopes.map(s => ({ ...s })) : [newScope()],
     isActive: u.isActive
   });
   showUserModal.value = true;
 }
 
 async function submitUserModal() {
+  if (!isAdminUser.value) return;
+  if (!store.authUser?.hasScopeData) return pushToast('当前网关不支持分组权限，请同步升级网关', 'error');
   if (!userForm.account || !userForm.displayName) {
     pushToast('请填写登录账号和显示姓名', 'error');
     return;
@@ -1113,17 +1257,19 @@ async function submitUserModal() {
     pushToast('请为新账号设置初始登录密码', 'error');
     return;
   }
+  if (userForm.password && new TextEncoder().encode(userForm.password.trim()).length < store.passwordMinBytes) {
+    return pushToast('新密码至少需要 ' + store.passwordMinBytes + ' 字节', 'error');
+  }
   savingUser.value = true;
   try {
-    const role = userForm.allowedSiteGroup === 'ALL' ? 'global_admin' : 'site_operator';
+    const groups = userForm.scopes.map(s => s.siteGroup);
+    if (!groups.length || groups.some(g => !g) || new Set(groups).size !== groups.length ||
+        (groups.length > 1 && groups.includes('ALL'))) throw new Error('请选择有效且不重复的分组');
     const body = {
       account: userForm.account,
       displayName: userForm.displayName,
-      role,
-      allowedSiteGroup: userForm.allowedSiteGroup,
-      allowedSiteGroups: userForm.allowedSiteGroup === 'ALL' ? ['ALL'] : [userForm.allowedSiteGroup],
-      canControl: userForm.canControl,
-      canEditNocode: userForm.canEditNocode,
+      role: userForm.role,
+      scopes: userForm.scopes,
       isActive: userForm.isActive,
       ...(userForm.password ? { password: userForm.password } : {})
     };
@@ -1151,12 +1297,16 @@ async function submitUserModal() {
 watch(
   () => store.protocols,
   (newProtos) => {
-    if (!Array.isArray(newProtos) || newProtos.length === 0) return;
-    const found = newProtos.find((p) => p.id === selectedTplId.value) || newProtos[0];
-    selectedTplId.value = found.id;
+    const found = newProtos.find(p => p.id === selectedTplId.value) ||
+      (!selectedTplId.value ? newProtos[0] : null);
+    // A refresh after reconnect must not overwrite local edits or silently
+    // upgrade their revision. Keep the old draft available to copy.
+    if (editingTpl.value.id) return;
+    selectedTplId.value = found?.id || '';
     editingTpl.value = cloneTpl(found);
     activeCmdIdx.value = 0;
-    const activePreset = presets.value.find((pr) => pr.key === activePresetKey.value) || presets.value[0];
+    previewResult.value = null;
+    const activePreset = presets.value[0];
     if (activePreset) {
       rawHexInput.value = activePreset.hex;
       runHexPreview();
@@ -1165,11 +1315,19 @@ watch(
 );
 
 onMounted(() => {
-  runHexPreview();
+  if (editingTpl.value.id && rawHexInput.value) runHexPreview();
 });
 </script>
 
 <style scoped>
+.event-option { margin-bottom: 16px; line-height: 1.5; }
+.impact { margin-bottom: 14px; }
+.impact .accordion-body { max-height: 230px; overflow: auto; font-size: 13px; }
+.impact ul { padding-left: 20px; line-height: 1.8; }
+.scope-note { margin: 0; font-size: 12px; color: var(--text-muted); }
+.scope-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.scope-row select { width: auto; max-width: 175px; }
+.scope-row label { white-space: nowrap; }
 .access-settings-page {
   display: flex;
   flex-direction: column;

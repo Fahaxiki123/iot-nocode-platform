@@ -65,23 +65,6 @@
         </button>
       </form>
 
-      <details class="login-role-guide">
-        <summary>测试环境角色权限说明</summary>
-        <div class="guide-body">
-          <div class="guide-row">
-            <strong>全局管理员</strong>
-            <span>账号 <code>admin</code>（全部站点管理与配置权限）</span>
-          </div>
-          <div class="guide-row">
-            <strong>一区运维专员</strong>
-            <span>账号 <code>operator_site_a</code>（仅查看与操作一区站点）</span>
-          </div>
-          <div class="guide-row">
-            <strong>二区运维专员</strong>
-            <span>账号 <code>operator_site_b</code>（仅查看与操作二区站点）</span>
-          </div>
-        </div>
-      </details>
     </div>
   </div>
 </template>
@@ -214,43 +197,4 @@ async function handleLogin() {
   margin-top: 4px;
 }
 
-.login-role-guide {
-  margin-top: 22px;
-  padding-top: 16px;
-  border-top: 1px solid var(--border-light);
-  font-size: 12.5px;
-  color: var(--text-muted);
-}
-
-.login-role-guide summary {
-  cursor: pointer;
-  user-select: none;
-  font-weight: 500;
-}
-
-.guide-body {
-  margin-top: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  padding: 10px 12px;
-  background: var(--bg-subtle);
-  border-radius: 8px;
-}
-
-.guide-row {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  color: var(--text-secondary);
-}
-
-.guide-row code {
-  font-family: var(--font-mono);
-  background: #ffffff;
-  padding: 1px 5px;
-  border-radius: 4px;
-  border: 1px solid var(--border-light);
-  color: var(--primary);
-}
 </style>

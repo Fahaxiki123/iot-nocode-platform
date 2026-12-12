@@ -1,7 +1,6 @@
 import { reactive, computed } from 'vue';
 import {
   cleanHex,
-  createDefaultProtocolTemplates,
   decodeHexPreviewLocal
 } from '../utils/protocolCodec.js';
 
@@ -57,10 +56,11 @@ export const RECEIPT_META = {
 export function normalizeAddr(addr) {
   if (addr === undefined || addr === null || String(addr).trim() === '') return '';
   if (typeof addr === 'number') {
-    return '0x' + (addr & 0xffff).toString(16).toUpperCase().padStart(4, '0');
+    if (!Number.isSafeInteger(addr) || addr < 0) return '';
+    return '0x' + addr.toString(16).toUpperCase().padStart(4, '0');
   }
   const s = String(addr).trim();
-  if (/^0x[0-9a-fA-F]{1,4}$/i.test(s)) {
+  if (/^0x[0-9a-fA-F]{1,16}$/i.test(s)) {
     return '0x' + s.slice(2).toUpperCase().padStart(4, '0');
   }
   if (/^[0-9a-fA-F]{1,4}$/.test(s)) {
@@ -89,7 +89,7 @@ export function getCoordSourceLabel(terminal) {
 
 export function formatReceiptBadgeText(receiptObj, fallbackText = '可远程操作') {
   if (!receiptObj) return fallbackText;
-  const base = RECEIPT_META[receiptObj.receiptStatus]?.label || receiptObj.receiptLabel || receiptObj.receiptStatus;
+  const base = receiptObj.receiptLabel || RECEIPT_META[receiptObj.receiptStatus]?.label || receiptObj.receiptStatus;
   if (receiptObj.seqId && Number(receiptObj.seqId) > 0) {
     return `${base} #${receiptObj.seqId}`;
   }
@@ -117,8 +117,8 @@ function parseNullableCoord(val) {
   return num;
 }
 
-function normalizeTerminal(raw, siteMapById = {}) {
-  const siteId = raw.siteId ?? raw.site_id ?? 1;
+export function normalizeTerminal(raw, siteMapById = {}) {
+  const siteId = raw.siteId ?? raw.site_id ?? null;
   const siteObj = siteMapById[siteId];
   const rawMetrics = raw.latestMetrics || raw.latest_metrics || raw.metrics || {};
 
@@ -150,22 +150,11 @@ function normalizeTerminal(raw, siteMapById = {}) {
       (typeof raw.online === 'boolean' ? (raw.online ? 'online' : 'offline') : 'offline')
   ).toLowerCase();
 
-  let onlineStatus = rawStatus;
-  if (onlineStatus !== 'online' && onlineStatus !== 'offline') {
-    onlineStatus = onlineStatus === 'alarm' ? 'online' : 'offline';
-  }
-
+  const onlineStatus = rawStatus === 'alarm' ? 'online'
+    : ['online', 'sleeping'].includes(rawStatus) ? rawStatus : 'offline';
   const alarmCode = Number(raw.alarmCode ?? raw.alarm_code ?? metrics.alarm_code ?? 0);
-  const alarmActive = Boolean(
-    onlineStatus === 'online' &&
-      (rawStatus === 'alarm' ||
-        raw.alarmActive ||
-        raw.alarm_active ||
-        raw.hasAlarm ||
-        alarmCode > 0 ||
-        (Number.isFinite(Number(metrics.pressure)) && Number(metrics.pressure) > 0.72) ||
-        (Number.isFinite(Number(metrics.temperature)) && Number(metrics.temperature) > 65))
-  );
+  const alarmActive = Boolean(raw.alarmActive ?? raw.alarm_active ?? raw.hasAlarm ??
+    (rawStatus === 'alarm' || alarmCode > 0));
 
   // Strict Nullable GPS (#17): NEVER default missing/null/0,0 coordinates to fake Taihu coordinates!
   let lon = parseNullableCoord(raw.lon ?? raw.longitude);
@@ -182,12 +171,27 @@ function normalizeTerminal(raw, siteMapById = {}) {
     id: raw.id ?? raw.terminalId ?? raw.terminal_id ?? addr,
     deviceAddr: addr,
     name: raw.name || raw.terminalName || raw.terminal_name || `设备 ${addr}`,
-    projectId: raw.projectId ?? raw.project_id ?? siteObj?.projectId ?? 1,
+    projectId: raw.projectId ?? raw.project_id ?? siteObj?.projectId ?? null,
     siteId,
-    siteGroup: raw.siteGroup || raw.site_group || siteObj?.siteGroup || 'SITE_GROUP_A',
+    siteGroup: raw.siteGroup || raw.site_group || siteObj?.siteGroup || '',
     siteName: raw.siteName || raw.site_name || siteObj?.name || `站点 #${siteId}`,
     protocolVersion: protoVer,
-    templateId: raw.templateId || raw.template_id || (protoVer === '10+4N' ? 'tpl-10n-legacy' : 'tpl-14n-default'),
+    templateId: raw.templateId || raw.template_id || '',
+    templateRevision: raw.templateRevision ?? null,
+    claimStatus: raw.claimStatus || 'claimed',
+    commMode: raw.commMode || 'always_online',
+    reportIntervalSec: Number(raw.reportIntervalSec || 0),
+    maxMissedReports: Number(raw.maxMissedReports ?? 2),
+    graceSec: Number(raw.graceSec ?? 180),
+    lastCommAt: raw.lastCommAt || raw.lastSeenAt || null,
+    lastRegularAt: raw.lastRegularAt || null,
+    metricCommands: raw.metricCommands || {},
+    lastCollectedAt: raw.lastCollectedAt || null,
+    nextExpectedCheckinAt: raw.nextExpectedCheckinAt || null,
+    offlineDeadlineAt: raw.offlineDeadlineAt || null,
+    downlinkSessionAvailable: raw.downlinkSessionAvailable === true,
+    metricCollectedAt: raw.metricCollectedAt || {},
+    staleMetrics: raw.staleMetrics || [],
     lon,
     lat,
     coordSystem: raw.coordSystem || raw.coord_system || 'WGS84',
@@ -196,7 +200,7 @@ function normalizeTerminal(raw, siteMapById = {}) {
     onlineStatus,
     alarmActive,
     alarmCode,
-    alarmMessage: raw.alarmMessage || raw.alarm_message || (alarmActive ? `遥测越限告警 (状态码:${alarmCode || 102})` : ''),
+    alarmMessage: alarmActive ? (raw.alarmMessage || raw.alarm_message || (alarmCode ? '设备告警码 ' + alarmCode : '设备告警')) : '',
     lastSeenAt: raw.lastSeenAt || raw.last_seen_at || raw.recordedAt || raw.recorded_at || null,
     firmwareVer: raw.firmwareVer || raw.firmware_ver || '',
     remark: raw.remark || '',
@@ -225,41 +229,72 @@ export function businessTypeToBackendType(label) {
   }
 }
 
-function normalizeAuthUser(u) {
-  if (!u || typeof u !== 'object') return null;
-  const account = u.account || u.username || '';
+export function normalizeAuthUser(u) {
+  const account = u?.account || u?.username;
   if (!account) return null;
-  const role = u.role || (account === 'admin' ? 'global_admin' : 'operator');
-  const isAdmin = role === 'global_admin' || role === 'admin' || account === 'admin';
-  const rawGroups = u.allowedSiteGroups || u.allowed_site_groups || (u.allowedSiteGroup || u.allowed_site_group ? [u.allowedSiteGroup || u.allowed_site_group] : []);
-  const allowedGroups = rawGroups.includes('ALL') || isAdmin
-    ? ['SITE_GROUP_A', 'SITE_GROUP_B']
-    : rawGroups.length > 0
-      ? rawGroups
-      : ['SITE_GROUP_A'];
-  const scopeLabel = isAdmin || rawGroups.includes('ALL')
-    ? '全部站点'
-    : allowedGroups.includes('SITE_GROUP_B') && !allowedGroups.includes('SITE_GROUP_A')
-      ? '二区站点'
-      : '一区站点';
-
-  const cleanDisplayName = String(u.displayName || u.display_name || account)
-    .replace(/[（(][^）)]*站点[^）)]*[）)]\s*$/, '')
-    .trim();
-
+  const role = u.role || 'operator';
+  const legacy = u.allowedSiteGroups || u.allowed_site_groups || [u.allowedSiteGroup || u.allowed_site_group];
+  const raw = Array.isArray(u.scopes) ? u.scopes : legacy.filter(Boolean).map(siteGroup => ({
+    siteGroup, canControl: legacy.length === 1 && u.canControl,
+    canEditNocode: legacy.length === 1 && u.canEditNocode, canManageAssets: legacy.length === 1 && u.canManageAssets
+  }));
+  const scopes = raw.filter(s => s.siteGroup).map(s => ({
+    siteGroup: s.siteGroup,
+    canControl: role !== 'viewer' && s.canControl === true,
+    canEditNocode: role !== 'viewer' && s.canEditNocode === true,
+    canManageAssets: role !== 'viewer' && s.canManageAssets === true,
+    canAckAlarm: role !== 'viewer' && s.canAckAlarm === true
+  }));
+  const allowedGroups = scopes.map(s => s.siteGroup);
+  const isAdmin = role === 'global_admin' && u.isActive !== false && allowedGroups.length === 1 && allowedGroups[0] === 'ALL';
   return {
-    id: u.id,
-    account,
-    displayName: cleanDisplayName || account,
-    role,
-    isAdmin,
-    allowedGroups,
-    allowedSiteGroup: isAdmin ? 'ALL' : allowedGroups[0] || 'SITE_GROUP_A',
-    scopeLabel,
-    canControl: Boolean(u.canControl ?? u.can_control ?? true),
-    canEditNocode: Boolean(u.canEditNocode ?? u.can_edit_nocode ?? isAdmin),
-    isActive: Boolean(u.isActive ?? u.is_active ?? true)
+    account, id: u.id, displayName: u.displayName || u.display_name || account,
+    role, isAdmin, scopes, allowedGroups, hasScopeData: Array.isArray(u.scopes),
+    scopeLabel: allowedGroups.includes('ALL') ? '全部站点' : allowedGroups.join('、') || '未授权',
+    canEditNocode: scopes.some(s => s.siteGroup === 'ALL' && s.canEditNocode),
+    isActive: u.isActive ?? true
   };
+}
+
+export function hasScope(group, permission) {
+  const user = store.authUser;
+  if (!group || !user?.isActive) return false;
+  const scope = user.scopes.find(s => s.siteGroup === group) || user.scopes.find(s => s.siteGroup === 'ALL');
+  return Boolean(scope?.[permission]);
+}
+
+export function previewSchedule({ reportIntervalSec, maxMissedReports, graceSec, lastRegularAt }) {
+  if (![reportIntervalSec, maxMissedReports, graceSec].every(n => Number.isSafeInteger(n) && n >= 0)) return null;
+  const seconds = reportIntervalSec * (maxMissedReports + 1) + graceSec;
+  if (reportIntervalSec === 0 || seconds > 9223372036) return null;
+  const origin = Date.parse(lastRegularAt);
+  const when = offsetSec => Number.isFinite(origin) ? formatDateTime(origin + offsetSec * 1000) : '';
+  return {
+    duration: seconds % 60 ? seconds + ' 秒' : seconds / 60 + ' 分钟',
+    next: when(reportIntervalSec), deadline: when(seconds)
+  };
+}
+
+export function terminalStatus(t) {
+  if (!t) return '未选设备';
+  if (t.claimStatus === 'pending_claim') return '待认领';
+  if (t.onlineStatus === 'offline') return '失联';
+  if (t.alarmActive) return '告警';
+  return t.onlineStatus === 'sleeping' ? '按计划等待' : '在线';
+}
+
+export function isMetricStale(terminal, key) {
+  const stale = terminal?.staleMetrics;
+  return [key, resolveMetricSource(terminal, key)].some(k => k && (stale?.includes?.(k) || stale?.[k] === true));
+}
+
+export function metricTime(terminal, key) {
+  const times = terminal?.metricCollectedAt || {};
+  const source = resolveMetricSource(terminal, key);
+  const ts = times[key] || times[source];
+  const stale = isMetricStale(terminal, key);
+  if (!ts) return stale ? '已过期 · 无采样时间' : '无独立采样时间';
+  return (stale ? '已过期 · ' : '') + formatDateTime(ts);
 }
 
 const SESSION_TOKEN_KEY = 'iot_v2_session_token';
@@ -287,7 +322,14 @@ export const store = reactive({
   walPendingCount: 0,
 
   // Live Scoped Data Collections
-  protocols: createDefaultProtocolTemplates(),
+  protocols: [],
+  protocolsError: '',
+  passwordMinBytes: 8,
+  localPreview: false,
+  nocobaseEnabled: false,
+  pendingTerminals: [],
+  layoutGroup: '',
+  savedLayouts: [],
   nocodeTables: [],
   mappings: [],
   projects: [],
@@ -315,10 +357,11 @@ let toastSeq = 1;
 export function pushToast(message, type = 'info', durationMs = 3600) {
   const id = toastSeq++;
   store.toasts.push({ id, message, type });
-  setTimeout(() => {
+  const timer = setTimeout(() => {
     const idx = store.toasts.findIndex((t) => t.id === id);
     if (idx !== -1) store.toasts.splice(idx, 1);
   }, durationMs);
+  timer.unref?.();
 }
 
 /* ---------- Computed Views & Dynamic No-Code Metrics (#14) ---------- */
@@ -326,6 +369,23 @@ export const isAuthenticated = computed(() => Boolean(store.authUser?.account));
 export const isAdminUser = computed(() => Boolean(store.authUser?.isAdmin));
 export const canEditNocodeConfig = computed(() => Boolean(store.authUser?.canEditNocode));
 
+export const siteGroups = computed(() => [...new Set([
+  ...store.sites.map(s => s.siteGroup),
+  ...(store.authUser?.allowedGroups || []),
+  ...store.usersList.flatMap(u => u.allowedGroups)
+].filter(g => g && g !== 'ALL'))].sort());
+
+export const layoutGroups = computed(() => {
+  const groups = store.authUser?.allowedGroups || [];
+  if (!groups.includes('ALL')) return groups;
+  return store.authUser?.isAdmin ? ['ALL', ...siteGroups.value] : siteGroups.value;
+});
+export const canEditLayout = computed(() => store.authUser?.hasScopeData && (
+  store.authUser.isAdmin || (store.layoutGroup !== 'ALL' && hasScope(store.layoutGroup, 'canEditNocode'))
+));
+export const layoutTerminals = computed(() => store.terminals.filter(
+  t => store.layoutGroup === 'ALL' || t.siteGroup === store.layoutGroup
+));
 export const visibleProjects = computed(() => store.projects);
 export const visibleSites = computed(() => store.sites);
 export const visibleTerminals = computed(() => store.terminals);
@@ -335,33 +395,24 @@ export const globalStats = computed(() => {
   const list = visibleTerminals.value;
   const total = list.length;
   let online = 0;
-  let offline = 0;
-  let alarm = 0;
-  let unknownGps = 0;
+  let offline = 0, alarm = 0, sleeping = 0, unknownGps = 0;
   for (const t of list) {
     if (!hasTerminalCoords(t)) unknownGps++;
-    if (t.onlineStatus === 'online') {
-      online++;
+    if (t.onlineStatus === 'offline') offline++;
+    else {
+      if (t.onlineStatus === 'sleeping') sleeping++;
       if (t.alarmActive) alarm++;
-    } else {
-      offline++;
+      online++;
     }
   }
   const onlineRate = total > 0 ? ((online / total) * 100).toFixed(1) : '0.0';
-  return { total, online, offline, alarm, unknownGps, onlineRate };
+  return { total, online, sleeping, offline, alarm, unknownGps, onlineRate };
 });
 
 export const selectedTerminal = computed(() => {
   const list = visibleTerminals.value;
   return list.find((t) => t.deviceAddr === store.selectedTerminalAddr) || list[0] || null;
 });
-
-const DEFAULT_FALLBACK_METRICS = [
-  { key: 'pressure', label: '出水压力', unit: 'MPa', min: 0, max: 1.0 },
-  { key: 'flow_rate', label: '瞬时流量', unit: 'm³/h', min: 0, max: 500 },
-  { key: 'temperature', label: '出水温度', unit: '°C', min: 0, max: 80 },
-  { key: 'voltage', label: '供电电压', unit: 'V', min: 0, max: 420 }
-];
 
 const METRIC_RANGE_DEFAULTS = {
   pressure: { min: 0, max: 1.0 },
@@ -393,14 +444,25 @@ export const dynamicNumericMetrics = computed(() => {
       }
     }
   }
-  if (out.length === 0) return DEFAULT_FALLBACK_METRICS;
+  for (const template of store.protocols) {
+    if (!template.isActive) continue;
+    for (const command of template.commands || []) {
+      if (command.direction !== 'uplink') continue;
+      for (const slot of command.slots || []) {
+        const k = slot.fieldKey;
+        if (!k || seen.has(k) || ['lon', 'lat', 'alarm_code'].includes(k)) continue;
+        seen.add(k);
+        out.push({ key: k, label: slot.label || k, unit: slot.unit || '', min: slot.min ?? 0, max: slot.max ?? 100 });
+      }
+    }
+  }
   return out;
 });
 
 export function getMetricMetaByKey(key) {
   return (
     dynamicNumericMetrics.value.find((m) => m.key === key) ||
-    DEFAULT_FALLBACK_METRICS.find((m) => m.key === key) || {
+    {
       key,
       label: key,
       unit: '',
@@ -414,37 +476,44 @@ export function getMetricMetaByKey(key) {
  * Resolve a live metric value for a terminal, supporting both direct keys
  * and mapped No-Code target column aliases (e.g. oxygen_raw -> oxygen_percent).
  */
-export function resolveTerminalMetric(terminal, metricKey) {
-  if (!terminal || !metricKey) return undefined;
-  const metrics = terminal.latestMetrics || {};
-  if (metrics[metricKey] !== undefined && metrics[metricKey] !== null) {
-    return metrics[metricKey];
-  }
-  const tplId = terminal.templateId || '';
-  const exactMap = store.mappings.find(
-    (m) => m.targetColumn === metricKey && (!tplId || m.templateId === tplId)
-  );
-  if (exactMap && metrics[exactMap.fieldKey] !== undefined && metrics[exactMap.fieldKey] !== null) {
-    return metrics[exactMap.fieldKey];
-  }
-  const anyMap = store.mappings.find((m) => m.targetColumn === metricKey);
-  if (anyMap && metrics[anyMap.fieldKey] !== undefined && metrics[anyMap.fieldKey] !== null) {
-    return metrics[anyMap.fieldKey];
-  }
+function resolveMetricSource(terminal, key) {
+  if (!terminal?.templateId) return undefined;
+  const sources = new Set(store.mappings
+    .filter(m => {
+      const cmd = terminal.metricCommands?.[m.fieldKey];
+      return m.targetColumn === key && m.templateId === terminal.templateId &&
+        cmd && m.cmdHex && cleanHex(cmd) === cleanHex(m.cmdHex);
+    })
+    .map(m => m.fieldKey));
+  if (sources.size === 1) return [...sources][0];
   return undefined;
 }
 
-/**
- * Find the exact bound ProtocolTemplate for a terminal (NEVER silently falling back
- * to another template when an explicit templateId is configured!).
- */
-export function findTerminalTemplate(terminal) {
-  if (!terminal) return null;
-  if (terminal.templateId) {
-    return store.protocols.find((p) => p.id === terminal.templateId) || null;
+export function resolveTerminalMetric(terminal, metricKey) {
+  if (!terminal || !metricKey) return undefined;
+  const metrics = terminal.latestMetrics || {};
+  const template = findTerminalTemplate(terminal);
+  if ((terminal.templateId && !template) || (terminal.templateRevision && terminal.templateRevision !== template?.revision)) return undefined;
+  if (Object.hasOwn(metrics, metricKey)) {
+    // Alias samples may survive a mapping change until the next frame. Check
+    // the command that sampled the alias itself, not the last device activity.
+    const mappings = store.mappings.filter(m => m.targetColumn === metricKey);
+    if (mappings.length) {
+      const cmd = cleanHex(terminal.metricCommands?.[metricKey]);
+      const direct = template?.commands.some(c => c.direction === 'uplink' && cleanHex(c.cmdHex) === cmd &&
+        c.slots?.some(s => s.fieldKey === metricKey));
+      if (!direct && (!cmd || !mappings.some(m => m.templateId === terminal.templateId && cleanHex(m.cmdHex) === cmd))) return undefined;
+    }
+    return metrics[metricKey] ?? undefined;
   }
-  const defaultId = (terminal.protocolVersion || '14+4N') === '10+4N' ? 'tpl-10n-legacy' : 'tpl-14n-default';
-  return store.protocols.find((p) => p.id === defaultId) || null;
+  const field = resolveMetricSource(terminal, metricKey);
+  return field && Object.hasOwn(metrics, field) ? metrics[field] : undefined;
+}
+
+export function findTerminalTemplate(terminal) {
+  if (!terminal?.templateId) return null;
+  return store.protocols.find(p => p.id === terminal.templateId && p.isActive &&
+    p.versionType === terminal.protocolVersion) || null;
 }
 
 function parseNullableBound(v) {
@@ -456,7 +525,8 @@ function parseNullableBound(v) {
 function normalizeControlSlot(slot, idx = 0) {
   const fieldKey = slot.fieldKey || slot.field_key || slot.key || `slot_${idx}`;
   const rawWidget = String(slot.controlWidget || slot.control_widget || slot.controlKind || slot.control_kind || '').toLowerCase();
-  const inferredSwitch = rawWidget === 'switch' || (!rawWidget && (fieldKey.toLowerCase().includes('switch') || (slot.enumLabels && Object.keys(slot.enumLabels).length === 2)));
+  const inferredSwitch = rawWidget === 'switch' || (!rawWidget && (fieldKey.toLowerCase().includes('switch') ||
+    (slot.enumLabels && Object.keys(slot.enumLabels).sort().join(',') === '0,1')));
   const widget = inferredSwitch ? 'switch' : 'number';
   const rawMin = parseNullableBound(slot.min);
   const rawMax = parseNullableBound(slot.max);
@@ -494,12 +564,14 @@ export function getTerminalControlCommands(terminal) {
   return tpl.commands
     .filter((c) => {
       const dir = String(c?.direction || '').toLowerCase();
-      return dir === 'downlink' || dir === 'down' || Boolean(c?.isControl);
+      return (dir === 'downlink' || dir === 'down') && /^(?:0x)?[a-f0-9]{4}$/i.test(c.cmdHex || c.cmd_hex || '');
     })
     .map((c) => {
       const rawSlots = Array.isArray(c.slots) ? c.slots : Array.isArray(c.fields) ? c.fields : [];
       return {
         ...c,
+        templateId: tpl.id,
+        templateRevision: tpl.revision,
         cmdHex: cleanHex(c.cmdHex || c.cmd_hex || ''),
         name: c.name || `控制指令 0x${cleanHex(c.cmdHex || c.cmd_hex || '')}`,
         slots: rawSlots.map((s, idx) => normalizeControlSlot(s, idx))
@@ -529,38 +601,80 @@ export function getTerminalCapabilities(terminal) {
  * Anti-Blind-Control Check
  */
 export function getControlLockState(terminal) {
+  if (store.localPreview) return { locked: true, reason: '本机演示不提供设备下发功能' };
   if (!terminal || !terminal.deviceAddr) {
     return { locked: true, reason: '未绑定有效设备，已禁止远程控制' };
   }
-  if (store.authUser && !store.authUser.canControl) {
-    return { locked: true, reason: '当前账号无远程控制权限' };
+  if (terminal.claimStatus === 'pending_claim') return { locked: true, reason: '设备待认领，禁止控制' };
+  if (!hasScope(terminal.siteGroup, 'canControl')) return { locked: true, reason: '当前账号无此站点的控制权限' };
+  if (!store.wsConnected) return { locked: true, reason: '实时连接已断开，禁止控制' };
+  if (terminal.onlineStatus === 'offline') return { locked: true, reason: '设备已失联，禁止控制' };
+  if (!terminal.downlinkSessionAvailable || terminal.onlineStatus === 'sleeping') {
+    return { locked: true, reason: terminal.onlineStatus === 'sleeping' ? '按计划等待 · 当前不可下发' : '当前无可用下行通道' };
   }
-  if (!store.wsConnected) {
-    return { locked: true, reason: '实时连接已断开，已禁止远程控制' };
+  const tpl = findTerminalTemplate(terminal);
+  if (!tpl || !Number.isSafeInteger(tpl.revision) || tpl.revision < 1 || (terminal.templateRevision && tpl.revision !== terminal.templateRevision)) {
+    return { locked: true, reason: '协议模板缺失、停用或已变更，请刷新并核对绑定' };
   }
-  if (terminal.onlineStatus !== 'online') {
-    return { locked: true, reason: '设备当前离线，已禁止远程控制' };
-  }
+  if (!getTerminalControlCommands(terminal).length) return { locked: true, reason: '只读设备，未配置下行命令' };
   return { locked: false, reason: '' };
+}
+
+/** Pinned controls must be re-bound explicitly after a terminal, template or command changes. */
+export function bindingIssue(binding, terminal) {
+  if (!binding) return '';
+  if (!terminal || !/^(?:0x)?[a-f0-9]{4}$/i.test(binding.cmdHex || '') || !binding.templateId || binding.terminalId == null || !binding.templateRevision) {
+    return '请在编辑模式下绑定设备和控制命令';
+  }
+  const tpl = findTerminalTemplate(terminal);
+  const matched = getTerminalControlCommands(terminal).find(c => c.cmdHex === cleanHex(binding.cmdHex));
+  if (!tpl || binding.templateId !== tpl.id || binding.templateRevision !== tpl.revision ||
+      String(binding.terminalId) !== String(terminal.id) ||
+      !matched || binding.commandSignature !== commandSignature(matched)) {
+    return '绑定的设备、模板或命令已变更，请重新绑定';
+  }
+  return '';
+}
+
+function commandSignature(c) {
+  return JSON.stringify([c.cmdHex, c.pairedCmdHex, c.slots.map(s => [
+    s.slotIndex, s.fieldKey, s.dataType, s.scale, s.offset, s.unit, s.ackFieldKey, s.controlWidget,
+    s.min, s.max, Object.entries(s.enumLabels || {}).sort()
+  ])]);
+}
+
+export function bindCommand(binding, terminal, cmdHex) {
+  const command = getTerminalControlCommands(terminal).find(c => c.cmdHex === cleanHex(cmdHex));
+  Object.assign(binding, {
+    cmdHex: command?.cmdHex || '',
+    terminalId: command ? terminal.id : null,
+    templateId: command?.templateId || '',
+    templateRevision: command?.templateRevision || null,
+    commandSignature: command ? commandSignature(command) : ''
+  });
 }
 
 /* ---------- Dynamic History Ring Buffer ---------- */
 function appendTerminalHistory(terminal) {
-  if (!terminal || !terminal.deviceAddr || terminal.onlineStatus !== 'online') return;
+  if (!terminal?.deviceAddr || terminal.onlineStatus === 'offline') return;
   const addr = terminal.deviceAddr;
   if (!store.historyByDevice[addr]) {
     store.historyByDevice[addr] = [];
   }
   const buf = store.historyByDevice[addr];
-  const sample = { ts: terminal.lastSeenAt || new Date().toISOString() };
+  const ts = terminal.lastCollectedAt || terminal.lastSeenAt;
+  if (!ts || buf.at(-1)?.ts === ts) return;
+  const sample = { ts };
   for (const [k, v] of Object.entries(terminal.latestMetrics || {})) {
-    const num = Number(v);
+    if (v == null || v === '' || (typeof v === 'string' && /^-?\d+$/.test(v) && !Number.isSafeInteger(Number(v)))) continue;
+    if (isMetricStale(terminal, k) || (terminal.metricCollectedAt[k] && terminal.metricCollectedAt[k] !== ts)) continue;
+    const num = Number(resolveTerminalMetric(terminal, k));
     if (Number.isFinite(num)) sample[k] = num;
   }
   // Project active mapped target columns (e.g. oxygen_raw -> oxygen_percent) into live trend history
   for (const m of store.mappings) {
     if (m.targetColumn && sample[m.targetColumn] === undefined && sample[m.fieldKey] !== undefined) {
-      if (!terminal.templateId || m.templateId === terminal.templateId) {
+      if (resolveMetricSource(terminal, m.targetColumn) === m.fieldKey) {
         sample[m.targetColumn] = sample[m.fieldKey];
       }
     }
@@ -572,7 +686,12 @@ function appendTerminalHistory(terminal) {
 }
 
 /* ---------- Unified Authenticated API Client (Zero X-User-Account trust!) ---------- */
+let authGeneration = 0;
 export async function apiRequest(path, options = {}) {
+  const generation = authGeneration;
+  function assertSession() {
+    if (generation !== authGeneration) throw new Error('会话已切换，请重新操作');
+  }
   const headers = {
     ...(options.body && !(options.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
     ...(store.authToken ? { Authorization: `Bearer ${store.authToken}` } : {}),
@@ -580,6 +699,7 @@ export async function apiRequest(path, options = {}) {
   };
 
   const resp = await fetch(path, {
+    signal: options.signal,
     method: options.method || 'GET',
     credentials: 'include',
     headers,
@@ -589,6 +709,7 @@ export async function apiRequest(path, options = {}) {
         : options.body
   });
 
+  assertSession();
   if (resp.status === 401 && !options.skipAuthRedirect) {
     clearClientAuthState();
     const err = new Error('登录会话已失效，请重新登录');
@@ -611,11 +732,14 @@ export async function apiRequest(path, options = {}) {
       err.status = resp.status;
       throw err;
     }
-    return await resp.blob();
+    const blob = await resp.blob();
+    assertSession();
+    return blob;
   }
 
   let data = null;
   const text = await resp.text();
+  assertSession();
   if (text) {
     try {
       data = JSON.parse(text);
@@ -636,8 +760,22 @@ export async function apiRequest(path, options = {}) {
 
 /* ---------- Real Authentication Lifecycle (#2) ---------- */
 function clearClientAuthState() {
+  authGeneration++;
   disconnectRealtimeWs();
   store.authUser = null;
+  store.apiConnected = false;
+  store.nocobaseEnabled = false;
+  store.localPreview = false;
+  store.protocolsError = '';
+  store.passwordMinBytes = 8;
+  store.protocols = [];
+  store.nocodeTables = [];
+  store.mappings = [];
+  store.pendingTerminals = [];
+  store.layoutGroup = '';
+  store.savedLayouts = [];
+  store.toasts = [];
+  store.lastWsTickAt = null;
   store.authToken = '';
   if (typeof window !== 'undefined') {
     window.sessionStorage.removeItem(SESSION_TOKEN_KEY);
@@ -732,12 +870,16 @@ export async function loadAuthUsers() {
 /* ---------- Data Loaders ---------- */
 export async function refreshAllData() {
   if (!store.authUser) return;
-  const [sitesRes, projectsRes, terminalsRes, snapsRes] = await Promise.all([
+  const [sitesRes, projectsRes, terminalsRes, snapsRes, health] = await Promise.all([
     apiRequest('/api/v1/ledgers/sites'),
     apiRequest('/api/v1/ledgers/projects'),
     apiRequest('/api/v1/ledgers/terminals'),
-    apiRequest('/api/v1/realtime/snapshots').catch(() => null)
+    apiRequest('/api/v1/realtime/snapshots').catch(() => null),
+    apiRequest('/api/v1/health').catch(() => null)
   ]);
+  store.nocobaseEnabled = health?.capabilities?.nocobaseEnabled === true;
+  if (health) store.localPreview = health.capabilities?.localPreview === true;
+  store.passwordMinBytes = health?.capabilities?.passwordMinBytes === 16 ? 16 : 8;
 
   store.apiConnected = true;
 
@@ -747,7 +889,7 @@ export async function refreshAllData() {
     code: s.code || `SITE-${s.id}`,
     name: s.name || `站点 #${s.id}`,
     address: s.address || '',
-    siteGroup: s.siteGroup || s.site_group || 'SITE_GROUP_A',
+    siteGroup: s.siteGroup || s.site_group || '',
     contactPerson: s.contactPerson || s.contact_person || ''
   }));
   store.sites = sitesList;
@@ -779,10 +921,10 @@ export async function refreshAllData() {
       })
     : snapTerminals;
 
-  store.terminals = mergedRaw.map((t) => normalizeTerminal(t, siteMap));
-  for (const t of store.terminals.slice(0, 50)) {
-    appendTerminalHistory(t);
-  }
+  const normalized = mergedRaw.map(t => normalizeTerminal(t, siteMap));
+  store.pendingTerminals = normalized.filter(t => t.claimStatus === 'pending_claim');
+  store.terminals = normalized.filter(t => t.claimStatus !== 'pending_claim');
+  for (const t of store.terminals) appendTerminalHistory(t);
 
   if (
     store.terminals.length > 0 &&
@@ -801,7 +943,9 @@ export async function refreshAllData() {
   if (store.authUser?.isAdmin) {
     tasks.push(loadAuthUsers());
   }
-  await Promise.allSettled(tasks);
+  const results = await Promise.allSettled(tasks);
+  const failed = results.find(r => r.status === 'rejected');
+  if (failed && store.authUser) pushToast('部分配置未能载入，' + failed.reason.message, 'error');
 }
 
 function normalizeProtocolCommand(cmd, idx = 0) {
@@ -827,6 +971,7 @@ function normalizeProtocolCommand(cmd, idx = 0) {
     const maxVal = parseNullableBound(s.max);
     const rawEnum = s.enumLabels || s.enum_labels || null;
     return {
+      ...s,
       slotIndex: Number(s.slotIndex ?? s.slot_index ?? sIdx),
       fieldKey: fKey,
       key: s.key || fKey,
@@ -847,10 +992,8 @@ function normalizeProtocolCommand(cmd, idx = 0) {
       coordSystem: s.coordSystem || s.coord_system || 'WGS84'
     };
   });
-  const cleanCmdHex = String(cmd?.cmdHex || cmd?.cmd_hex || '0001')
-    .replace(/^0x/i, '')
-    .toUpperCase()
-    .padStart(4, '0');
+  const hex = String(cmd?.cmdHex || cmd?.cmd_hex || '').replace(/^0x/i, '').toUpperCase();
+  const cleanCmdHex = /^[A-F0-9]{1,4}$/.test(hex) ? hex.padStart(4, '0') : '';
   const count = Number(cmd?.expectedSlots ?? cmd?.slotCount ?? cmd?.expectedN ?? slots.length);
   const rawDir = String(cmd?.direction || 'uplink').toLowerCase();
   const direction = rawDir === 'ack' ? 'receipt' : rawDir === 'up' ? 'uplink' : rawDir === 'down' ? 'downlink' : rawDir;
@@ -859,6 +1002,9 @@ function normalizeProtocolCommand(cmd, idx = 0) {
     cmdHex: cleanCmdHex,
     name: cmd?.name || `指令 #${idx + 1}`,
     direction,
+    eventOnly: direction === 'uplink' && (cmd.eventOnly ?? cmd.event_only) === true,
+    isControl: direction === 'downlink',
+    isReceipt: direction === 'receipt',
     capabilities: Array.isArray(cmd?.capabilities) ? cmd.capabilities : undefined,
     pairedAckCmd: cmd?.pairedAckCmd || cmd?.paired_ack_cmd,
     pairedDownCmd: cmd?.pairedDownCmd || cmd?.paired_down_cmd,
@@ -871,28 +1017,30 @@ function normalizeProtocolCommand(cmd, idx = 0) {
 }
 
 export async function loadProtocols() {
-  const res = await apiRequest('/api/v1/protocols');
-  const list = extractList(res, ['protocols', 'data', 'items']);
-  if (list.length > 0) {
-    store.protocols = list.map((p) => {
-      const rawCmds = Array.isArray(p.commands)
-        ? p.commands
-        : typeof p.commands === 'string'
-          ? JSON.parse(p.commands)
-          : createDefaultProtocolTemplates()[0].commands;
+  try {
+    const res = await apiRequest('/api/v1/protocols');
+    const list = extractList(res, ['protocols', 'data', 'items']);
+    store.protocolsError = '';
+    store.protocols = list.map(p => {
+      const raw = typeof p.commands === 'string' ? JSON.parse(p.commands) : p.commands;
       return {
         id: p.id,
         name: p.name,
+        revision: Number(p.revision ?? 0),
         versionType: p.versionType || p.version_type || '14+4N',
         specStatus: p.specStatus || p.spec_status || 'pending_board_lock',
         headerHex: p.headerHex || p.header_hex || 'AA55',
         tailHex: p.tailHex || p.tail_hex || '55AA',
         endianness: p.endianness || 'little',
         checksumAlgo: p.checksumAlgo || p.checksum_algo || 'CRC16-MODBUS',
-        isActive: p.isActive ?? p.is_active ?? true,
-        commands: (rawCmds || []).map((c, idx) => normalizeProtocolCommand(c, idx))
+        isActive: (p.isActive ?? p.is_active) === true,
+        commands: Array.isArray(raw) ? raw.map(normalizeProtocolCommand) : []
       };
     });
+  } catch (err) {
+    store.protocols = [];
+    store.protocolsError = err.message || '暂时无法读取模板';
+    throw err;
   }
 }
 
@@ -910,6 +1058,8 @@ export async function loadNocodeTablesAndMappings() {
       isSystem: Boolean(t.isSystem ?? t.is_system ?? false),
       storagePolicy: {
         mode: sp.mode || 'periodic',
+        deltaThresholds: { ...(sp.deltaThresholds ?? sp.delta_thresholds ?? {}) },
+        highFreqIntervalMs: Number(sp.highFreqIntervalMs ?? sp.high_freq_interval_ms ?? 1000),
         periodicIntervalSec: Number(sp.periodicIntervalSec ?? sp.periodic_interval_sec ?? sp.intervalSec ?? sp.interval_sec ?? 15),
         onChangeEnabled: Boolean(sp.onChangeEnabled ?? sp.on_change_enabled ?? true),
         deltaThreshold: Number(sp.deltaThreshold ?? sp.delta_threshold ?? sp.defaultDeltaThreshold ?? 0.05),
@@ -930,8 +1080,8 @@ export async function loadNocodeTablesAndMappings() {
   const maps = extractList(mapRes, ['mappings', 'data', 'items']);
   store.mappings = maps.map((m) => ({
     id: m.id,
-    templateId: m.templateId || m.template_id || 'tpl-14n-default',
-    cmdHex: m.cmdHex || m.cmd_hex || '0001',
+    templateId: m.templateId || m.template_id || '',
+    cmdHex: cleanHex(m.cmdHex || m.cmd_hex || ''),
     fieldKey: m.fieldKey || m.field_key,
     targetTable: m.targetTable || m.target_table || 'telemetry_records',
     targetColumn: m.targetColumn || m.target_column,
@@ -1041,7 +1191,7 @@ function applyCommandRecordToReceiptState(cmdObj) {
     store.latestReceiptsByDevice[addr] = {
       commandUid: effective.commandUid,
       receiptStatus: effective.receiptStatus,
-      receiptLabel: RECEIPT_META[effective.receiptStatus]?.label || effective.receiptLabel,
+      receiptLabel: effective.receiptLabel || RECEIPT_META[effective.receiptStatus]?.label,
       seqId: effective.seqId,
       stateVersion: Number(effective.stateVersion || 0),
       issuedAt: effective.issuedAt,
@@ -1049,6 +1199,17 @@ function applyCommandRecordToReceiptState(cmdObj) {
     };
   }
   return effective;
+}
+
+export async function loadAuditPage(kind, offset, size) {
+  const logs = kind === 'commands';
+  const endpoint = logs ? 'commands/logs' : 'anomalies';
+  const response = await apiRequest('/api/v1/' + endpoint + '?limit=' + (size + 1) + '&offset=' + offset);
+  const rows = extractList(response, [kind, 'logs', 'data', 'items']);
+  return {
+    rows: rows.slice(0, size).map(logs ? normalizeCommandLog : normalizeAnomalyLog),
+    more: rows.length > size
+  };
 }
 
 export async function loadCommandAndAnomalyLogs() {
@@ -1084,12 +1245,12 @@ function normalizeCommandLog(c) {
     commandUid: c.commandUid || c.command_uid || `CMD-${c.id || Date.now()}`,
     deviceAddr: normalizeAddr(c.deviceAddr ?? c.device_addr),
     protocolVersion: c.protocolVersion || c.protocol_version || '14+4N',
-    cmdHex: c.cmdHex || c.cmd_hex || '0x0101',
+    cmdHex: c.cmdHex || c.cmd_hex || '',
     seqId: Number(c.seqId ?? c.seq_id ?? 0),
     stateVersion: Number(c.stateVersion ?? c.state_version ?? 0),
     actionLabel: c.actionLabel || c.action_label || c.action || '远程控制指令',
     receiptStatus: status,
-    receiptLabel: RECEIPT_META[status]?.label || c.receiptLabel || c.receipt_label || status,
+    receiptLabel: c.receiptLabel || c.receipt_label || RECEIPT_META[status]?.label || status,
     retryCount: Number(c.retryCount ?? c.retry_count ?? 0),
     issuedBy: c.issuedBy || c.issued_by || '',
     issuedAt: c.issuedAt || c.issued_at || c.createdAt || new Date().toISOString(),
@@ -1099,23 +1260,14 @@ function normalizeCommandLog(c) {
 }
 
 function normalizeAnomalyLog(a) {
-  const reason = a.reason || a.anomalyType || 'crc_mismatch';
+  const reason = a.reason || a.anomalyType || 'unknown';
   return {
     id: a.id || Date.now() + Math.random(),
     occurredAt: a.occurredAt || a.occurred_at || a.timestamp || new Date().toISOString(),
     sourceAddr: a.sourceAddr || a.source_addr || 'TCP:9100',
     transport: (a.transport || 'TCP').toUpperCase(),
     reason,
-    recoveryAction:
-      a.recoveryAction ||
-      a.recovery_action ||
-      (reason === 'incomplete_frame_timeout'
-        ? '半帧等待超时 (500ms) -> 1字节滑动重同步'
-        : reason === 'bad_length'
-          ? '非法帧长拦截 -> 1字节滑动重同步'
-          : reason === 'tail_mismatch'
-            ? '帧尾失配拦截 -> 1字节滑动重同步'
-            : '校验不通过 -> 1字节滑动重同步'),
+    recoveryAction: a.recoveryAction || a.recovery_action || a.detail || '—',
     rawHex: a.rawHex || a.raw_hex || ''
   };
 }
@@ -1216,20 +1368,48 @@ function normalizeCanvasLayoutConfig(cfg) {
   };
 }
 
+export function selectLayoutGroup(group) {
+  store.layoutGroup = layoutGroups.value.includes(group) ? group : (layoutGroups.value[0] || '');
+  const next = { grid: null, canvas: null };
+  for (const item of store.savedLayouts) {
+    if (item.siteGroup !== store.layoutGroup) continue;
+    const cfg = typeof item.configJson === 'string' ? JSON.parse(item.configJson) : item.configJson;
+    if (item.layoutKey === 'default_pump_scada') next.canvas = normalizeCanvasLayoutConfig(cfg);
+    if (item.layoutKey === 'default_grid_overview') next.grid = normalizeGridLayoutConfig(cfg);
+  }
+  store.layouts = next;
+}
+
 export async function loadSavedLayouts() {
   const res = await apiRequest('/api/v1/layouts');
-  const list = extractList(res, ['layouts', 'data', 'items']);
-  for (const item of list) {
-    const rawMode = String(item.mode || '').toLowerCase();
-    const keyStr = String(item.layoutKey || item.layout_key || '').toLowerCase();
-    const isCanvas = rawMode === 'canvas' || rawMode === 'scada' || keyStr.includes('canvas') || keyStr.includes('scada');
-    const cfg = typeof item.configJson === 'string'
-      ? JSON.parse(item.configJson)
-      : item.configJson || item.config_json || item.config;
-    if (!isCanvas && cfg) store.layouts.grid = normalizeGridLayoutConfig(cfg);
-    if (isCanvas && cfg) store.layouts.canvas = normalizeCanvasLayoutConfig(cfg);
-  }
+  store.savedLayouts = extractList(res, ['layouts', 'data', 'items']);
+  selectLayoutGroup(store.layoutGroup);
 }
+
+export async function saveLayout(mode, configJson) {
+  if (!canEditLayout.value) throw new Error('当前账号无该分组布局写入权限');
+  const isGrid = mode === 'grid';
+  const body = {
+    layoutKey: isGrid ? 'default_grid_overview' : 'default_pump_scada',
+    title: isGrid ? '运行总览' : '工艺画面',
+    mode, siteGroup: store.layoutGroup, configJson
+  };
+  if (new Blob([JSON.stringify(body)]).size > 2 * 1024 * 1024) throw new Error('布局超过 2 MB，请缩小底图后再保存');
+  await apiRequest('/api/v1/layouts', { method: 'POST', body });
+  await loadSavedLayouts();
+}
+
+export const commandRejections = {
+  TERMINAL_OFFLINE: '设备失联或无可用下行通道',
+  OFFLINE_BLIND_CONTROL: '设备失联或无可用下行通道',
+  TEMPLATE_STALE: '模板已更新，请核对配置并重新绑定',
+  DEVICE_COMMAND_IN_FLIGHT: '本设备有指令正在执行',
+  TERMINAL_UNCLAIMED: '设备尚未认领，禁止控制',
+  INTERLOCK_PRECONDITION_FAILED: '工况不满足控制条件',
+  IDEMPOTENCY_KEY_CONFLICT: '同一请求号的参数不一致',
+  COMMAND_RETRY_FORBIDDEN: '此指令已不可重试',
+  CROSS_SESSION_RETRY_FORBIDDEN: '设备会话已变更，禁止重试'
+};
 
 /* ---------- Strict Template-Driven Command Dispatch (Zero Implicit Slot Filling!) ---------- */
 export async function dispatchTerminalCommand({
@@ -1257,10 +1437,13 @@ export async function dispatchTerminalCommand({
     return { ok: false, receiptStatus: 'no_control_commands' };
   }
 
-  const targetHex = cleanHex(cmdDef?.cmdHex || cmdHex || '');
-  const resolvedCmd =
-    (targetHex && downlinkCmds.find((c) => cleanHex(c.cmdHex) === targetHex)) ||
-    (downlinkCmds.length === 1 && !targetHex ? downlinkCmds[0] : null);
+  const target = cmdDef?.cmdHex || cmdHex || '';
+  const targetHex = /^(?:0x)?[a-f0-9]{4}$/i.test(target) ? cleanHex(target) : '';
+  const resolvedCmd = downlinkCmds.find(c => c.cmdHex === targetHex);
+  if (cmdDef && (cmdDef.templateId !== terminal.templateId || cmdDef.templateRevision !== resolvedCmd?.templateRevision || !resolvedCmd || commandSignature(cmdDef) !== commandSignature(resolvedCmd))) {
+    pushToast('命令绑定已变更，请重新选择', 'error');
+    return { ok: false, receiptStatus: 'template_stale' };
+  }
 
   if (!resolvedCmd) {
     pushToast(`控制命令 0x${targetHex || '????'} 未在当前设备协议模板中声明`, 'error');
@@ -1282,9 +1465,16 @@ export async function dispatchTerminalCommand({
       pushToast(`请明确填写参数「${s.label}」后再下发`, 'error');
       return { ok: false, receiptStatus: 'missing_required_slots' };
     }
+    if (!['string', 'number'].includes(typeof rawVal) || String(rawVal).trim() === '') {
+      return { ok: false, receiptStatus: 'missing_required_slots' };
+    }
     const num = Number(rawVal);
     if (!Number.isFinite(num)) {
       pushToast(`参数「${s.label}」数值非法`, 'error');
+      return { ok: false, receiptStatus: 'param_out_of_range' };
+    }
+    if (s.enumLabels && !Object.hasOwn(s.enumLabels, String(num))) {
+      pushToast('参数不在允许的选项中', 'error');
       return { ok: false, receiptStatus: 'param_out_of_range' };
     }
     if (s.controlWidget === 'switch' && num !== 0 && num !== 1) {
@@ -1308,7 +1498,7 @@ export async function dispatchTerminalCommand({
   }
 
   const addr = terminal.deviceAddr;
-  const clientUid = `cmd-ui-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const clientUid = 'cmd-ui-' + Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, '0')).join('');
   const nowIso = new Date().toISOString();
 
   applyCommandRecordToReceiptState({
@@ -1326,6 +1516,8 @@ export async function dispatchTerminalCommand({
       commandUid: clientUid,
       deviceAddr: addr,
       cmdHex: cleanCmdHex,
+      templateId: resolvedCmd.templateId,
+      templateRevision: resolvedCmd.templateRevision,
       actionLabel: actionLabel || resolvedCmd.name || `控制指令 0x${cleanCmdHex}`,
       params: cleanParams,
       payload: cleanParams,
@@ -1344,23 +1536,19 @@ export async function dispatchTerminalCommand({
     const isBadStatus = ['readback_mismatch', 'exec_failed', 'invalid_receipt', 'rejected_offline'].includes(cmdObj.receiptStatus);
     const isWarnStatus = ['unknown_or_timeout', 'session_disconnected'].includes(cmdObj.receiptStatus);
     pushToast(
-      `${terminal.name} (${addr})：${RECEIPT_META[cmdObj.receiptStatus]?.label || cmdObj.receiptLabel}${cmdObj.seqId ? ` [#${cmdObj.seqId}]` : ''}`,
+      `${terminal.name} (${addr})：${cmdObj.receiptLabel || RECEIPT_META[cmdObj.receiptStatus]?.label}${cmdObj.seqId ? ` [#${cmdObj.seqId}]` : ''}`,
       isBadStatus ? 'error' : isWarnStatus ? 'info' : 'success'
     );
     return { ok: !isBadStatus, ...cmdObj };
   } catch (err) {
     if (err.status === 409) {
-      applyCommandRecordToReceiptState({
-        commandUid: clientUid,
-        deviceAddr: addr,
-        receiptStatus: 'rejected_offline',
-        receiptLabel: RECEIPT_META.rejected_offline.label,
-        seqId: 0,
-        issuedAt: new Date().toISOString()
-      });
-      pushToast(`防误控拦截：${err.message}`, 'error');
-      await loadCommandAndAnomalyLogs().catch(() => {});
-      return { ok: false, receiptStatus: 'rejected_offline' };
+      const code = err.payload?.code || err.payload?.error || 'CONFLICT';
+      const command = err.payload?.command;
+      if (command) applyCommandRecordToReceiptState(upsertCommandLogMonotonic(normalizeCommandLog(command)));
+      else if (store.latestReceiptsByDevice[addr]?.commandUid === clientUid) delete store.latestReceiptsByDevice[addr];
+      pushToast(commandRejections[code] || err.message, 'error');
+      if (code === 'TEMPLATE_STALE') await loadProtocols().catch(() => {});
+      return { ok: false, receiptStatus: code, reason: err.message };
     }
     if (store.latestReceiptsByDevice[addr]?.commandUid === clientUid && store.latestReceiptsByDevice[addr]?.receiptStatus === 'pending') {
       delete store.latestReceiptsByDevice[addr];
@@ -1427,7 +1615,7 @@ function normalizeServerPreviewFrame(sf, localFallbackFrame, tpl) {
     direction: sf.direction || cmdDef?.direction || 'uplink',
     seqId: Number(sf.seqId ?? 0),
     slotCount: Number(sf.slotCount ?? decodedFields.length),
-    crcValid: Boolean(sf.crcValid ?? sf.checksumOk ?? true),
+    crcValid: Boolean(sf.crcValid ?? sf.checksumOk ?? sf.checksumValid ?? false),
     expectedCrcHex: sf.expectedCrcHex || sf.expectedChecksumHex || localFallbackFrame?.expectedCrcHex || '',
     actualCrcHex: sf.actualCrcHex || sf.checksumHex || localFallbackFrame?.actualCrcHex || '',
     segments: rawSegments,
@@ -1460,8 +1648,9 @@ export async function previewProtocolHex(rawHex, template) {
     ? serverRes.frames
     : serverRes?.frame
       ? [serverRes.frame]
-      : [];
-  const srvAnoms = Array.isArray(serverRes?.anomalies) ? serverRes.anomalies : [];
+      : serverRes?.valid === true && (serverRes.fields || serverRes.segments) ? [serverRes] : [];
+  const srvAnoms = Array.isArray(serverRes?.anomalies) ? serverRes.anomalies :
+    serverRes?.anomalyReason ? [{ reason: serverRes.anomalyReason, message: serverRes.message }] : [];
   const normFrames = srvFramesRaw.map((sf, idx) => normalizeServerPreviewFrame(sf, localDecoded.frames?.[idx], template));
   const hasValidFrame = normFrames.length > 0;
   const hasAnomalies = srvAnoms.length > 0;
@@ -1469,7 +1658,7 @@ export async function previewProtocolHex(rawHex, template) {
   return {
     source: 'gateway_api',
     serverResponse: serverRes,
-    valid: Boolean(serverRes?.valid ?? (hasValidFrame && !hasAnomalies)),
+    valid: hasValidFrame && Boolean(serverRes?.valid ?? !hasAnomalies),
     hasValidFrame,
     recoveredAfterSliding: Boolean(serverRes?.recoveredAfterSliding ?? (hasValidFrame && hasAnomalies)),
     versionType: serverRes?.versionType || normFrames[0]?.versionType || template?.versionType || '14+4N',
@@ -1484,6 +1673,7 @@ export async function previewProtocolHex(rawHex, template) {
 let wsInstance = null;
 let wsReconnectTimer = null;
 let currentWsSession = 0;
+let reconnectAttempt = 0;
 
 export function disconnectRealtimeWs() {
   currentWsSession++;
@@ -1507,6 +1697,27 @@ export function connectRealtimeWs() {
   if (!store.authUser) return;
   disconnectRealtimeWs();
   const mySession = currentWsSession;
+  function scheduleReconnect() {
+    if (mySession !== currentWsSession || !store.authUser) return;
+    const delay = Math.min(2000, 250 * (2 ** Math.min(reconnectAttempt++, 3)));
+    wsReconnectTimer = setTimeout(async () => {
+      if (mySession !== currentWsSession || !store.authUser) return;
+      try {
+        const res = await apiRequest('/api/v1/auth/me', { signal: AbortSignal.timeout(1800) });
+        if (mySession !== currentWsSession) return;
+        const fresh = normalizeAuthUser(res?.user || res?.data || res);
+        if (!fresh || fresh.account !== store.authUser.account || fresh.role !== store.authUser.role ||
+            JSON.stringify(fresh.scopes) !== JSON.stringify(store.authUser.scopes)) {
+          clearClientAuthState();
+          pushToast('账号或权限已变更，请重新登录', 'error');
+          return;
+        }
+        connectRealtimeWs();
+      } catch {
+        scheduleReconnect();
+      }
+    }, delay);
+  }
 
   if (typeof window === 'undefined') return;
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -1519,7 +1730,8 @@ export function connectRealtimeWs() {
 
     ws.onopen = () => {
       if (mySession !== currentWsSession) return;
-      store.wsConnected = true;
+      // Wait for an authoritative snapshot before re-enabling controls.
+      if (reconnectAttempt) loadProtocols().catch(() => {});
       store.apiConnected = true;
       store.lastWsTickAt = new Date().toISOString();
       // Re-fetch command receipts on WS reconnect monotonically (terminal states never regress!)
@@ -1533,6 +1745,10 @@ export function connectRealtimeWs() {
       try {
         const msg = JSON.parse(evt.data);
         handleWsEvent(msg);
+        if (msg.type === 'snapshot_tick' || Array.isArray(msg.terminals) || Array.isArray(msg.snapshots)) {
+          store.wsConnected = true;
+          reconnectAttempt = 0;
+        }
       } catch {
         // ignore malformed frame
       }
@@ -1556,34 +1772,22 @@ export function connectRealtimeWs() {
         pushToast('登录会话已失效或权限已变更，请重新登录', 'error');
         return;
       }
-      if (store.authUser) {
-        // Verify session immediately so server-side logout/disable kicks back to LoginView right away
-        apiRequest('/api/v1/auth/me')
-          .then(() => {
-            if (mySession === currentWsSession && store.authUser) {
-              wsReconnectTimer = setTimeout(() => {
-                if (mySession === currentWsSession && store.authUser) connectRealtimeWs();
-              }, 2500);
-            }
-          })
-          .catch(() => {
-            // 401 already cleared client auth state via apiRequest
-          });
-      }
+      scheduleReconnect();
     };
   } catch {
     store.wsConnected = false;
+    scheduleReconnect();
   }
 }
 
-function handleWsEvent(msg) {
+export function handleWsEvent(msg) {
   const type = msg.type || msg.event || (msg.snapshots || msg.terminals ? 'snapshot_tick' : '');
   if (type === 'snapshot_tick' || Array.isArray(msg.terminals) || Array.isArray(msg.snapshots) || Array.isArray(msg.data)) {
     const incoming = extractList(msg, ['terminals', 'snapshots', 'data', 'items']);
     if (typeof msg.walPendingCount === 'number') {
       store.walPendingCount = msg.walPendingCount;
     }
-    if (incoming.length === 0) return;
+    if (incoming.length === 0 && msg.partial) return;
 
     const siteMap = {};
     for (const s of store.sites) siteMap[s.id] = s;
@@ -1591,6 +1795,7 @@ function handleWsEvent(msg) {
     for (const t of store.terminals) existingByAddr[t.deviceAddr] = t;
 
     const updatedList = [];
+    const pending = [];
     const seenAddrs = new Set();
 
     for (const raw of incoming) {
@@ -1598,15 +1803,18 @@ function handleWsEvent(msg) {
       if (!addr) continue;
       seenAddrs.add(addr);
       const prev = existingByAddr[addr] || {};
-      const merged = { ...prev, ...raw };
+      const merged = msg.partial ? { ...prev, ...raw } : raw;
       const norm = normalizeTerminal(merged, siteMap);
       if (norm.onlineStatus !== 'online' && prev.lastSeenAt && !raw.lastSeenAt && !raw.last_seen_at) {
         norm.lastSeenAt = prev.lastSeenAt;
       }
-      updatedList.push(norm);
-      if (updatedList.length <= 60 || addr === store.selectedTerminalAddr) {
-        appendTerminalHistory(norm);
+      if (norm.claimStatus === 'pending_claim') {
+        pending.push(norm);
+        continue;
       }
+      if (prev.templateId !== norm.templateId || prev.templateRevision !== norm.templateRevision || prev.id !== norm.id || prev.siteGroup !== norm.siteGroup) delete store.historyByDevice[addr];
+      updatedList.push(norm);
+      appendTerminalHistory(norm);
     }
 
     if (msg.partial) {
@@ -1614,7 +1822,14 @@ function handleWsEvent(msg) {
         if (!seenAddrs.has(oldT.deviceAddr)) updatedList.push(oldT);
       }
     }
+    if (!msg.partial) {
+      for (const addr of Object.keys(store.historyByDevice)) {
+        if (!seenAddrs.has(addr)) delete store.historyByDevice[addr];
+      }
+      store.pendingTerminals = pending;
+    }
     store.terminals = updatedList;
+    if (!updatedList.length) store.selectedTerminalAddr = '';
     if (
       store.terminals.length > 0 &&
       !store.terminals.some((t) => t.deviceAddr === store.selectedTerminalAddr)
@@ -1666,6 +1881,7 @@ export function startPortalLifecycle() {
 export function formatMetricNumber(val, fallback = '—') {
   if (val === null || val === undefined || val === '') return fallback;
   if (typeof val === 'boolean') return val ? '1' : '0';
+  if (typeof val === 'string' && /^-?\d+$/.test(val)) return val;
   const num = Number(val);
   if (!Number.isFinite(num)) return String(val);
   return Number.isInteger(num) ? String(num) : String(Number(num.toFixed(2)));

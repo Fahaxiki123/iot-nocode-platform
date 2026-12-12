@@ -32,6 +32,7 @@ const (
 	CapabilityPumpSwitch  = "pump_switch"
 	CapabilitySetPressure = "set_pressure"
 
+	AnomalyBindingMismatch        = "binding_mismatch"
 	AnomalyBadLength              = "bad_length"
 	AnomalyCRCMismatch            = "crc_mismatch"
 	AnomalyTailMismatch           = "tail_mismatch"
@@ -53,6 +54,7 @@ const (
 
 // SlotDef defines one 4-byte slot inside the N*4B payload of a 10+4N or 14+4N frame.
 type SlotDef struct {
+	AckFieldKey   string            `json:"ackFieldKey,omitempty"`
 	SlotIndex     int               `json:"slotIndex"`
 	FieldKey      string            `json:"fieldKey"`
 	Label         string            `json:"label"`
@@ -73,14 +75,15 @@ type SlotDef struct {
 
 // CommandDef defines a command code (2B), capabilities, paired receipt command, and exact N*4B slot layout.
 type CommandDef struct {
-	CmdHex        string    `json:"cmdHex"`                  // e.g. "0x0001", "0x0101", "0x8101"
-	Name          string    `json:"name"`                    // human-readable description
-	Direction     string    `json:"direction"`               // "uplink" | "downlink" | "receipt"
-	ExpectedSlots int       `json:"expectedSlots"`           // exact N slots (0..124)
-	IsReceipt     bool      `json:"isReceipt"`               // true for ACK/receipt frames (e.g. 0x8101)
-	IsControl     bool      `json:"isControl"`               // true for downlink control frames
-	PairedCmdHex  string    `json:"pairedCmdHex,omitempty"`  // e.g. "0x8101" on 0x0101, "0x0101" on 0x8101
-	Capabilities  []string  `json:"capabilities,omitempty"`  // e.g. ["pump_switch", "set_pressure"]
+	EventOnly     bool      `json:"eventOnly,omitempty"`
+	CmdHex        string    `json:"cmdHex"`                 // e.g. "0x0001", "0x0101", "0x8101"
+	Name          string    `json:"name"`                   // human-readable description
+	Direction     string    `json:"direction"`              // "uplink" | "downlink" | "receipt"
+	ExpectedSlots int       `json:"expectedSlots"`          // exact N slots (0..124)
+	IsReceipt     bool      `json:"isReceipt"`              // true for ACK/receipt frames (e.g. 0x8101)
+	IsControl     bool      `json:"isControl"`              // true for downlink control frames
+	PairedCmdHex  string    `json:"pairedCmdHex,omitempty"` // e.g. "0x8101" on 0x0101, "0x0101" on 0x8101
+	Capabilities  []string  `json:"capabilities,omitempty"` // e.g. ["pump_switch", "set_pressure"]
 	Slots         []SlotDef `json:"slots"`
 }
 
@@ -108,6 +111,7 @@ func (c CommandDef) HasCapability(capName string) bool {
 
 // ProtocolTemplate represents a web-configurable binary framing template.
 type ProtocolTemplate struct {
+	Revision        int          `json:"revision"`
 	ID              string       `json:"id"`
 	Name            string       `json:"name"`
 	VersionType     string       `json:"versionType"`     // "10+4N" | "14+4N"
@@ -149,29 +153,30 @@ type GPSPoint struct {
 
 // DecodedFrame represents a successfully validated and parsed 10+4N or 14+4N frame.
 type DecodedFrame struct {
-	TemplateID   string             `json:"templateId"`
-	VersionType  string             `json:"versionType"`
-	RawBytes     []byte             `json:"-"`
-	RawHex       string             `json:"rawHex"`
-	FrameLen     int                `json:"frameLen"`
-	SlotCount    int                `json:"slotCount"`
-	HeaderHex    string             `json:"headerHex"`
-	TailHex      string             `json:"tailHex"`
-	DeviceAddr   string             `json:"deviceAddr"`
-	DeviceAddrID uint16             `json:"deviceAddrId"`
-	CmdCode      uint16             `json:"cmdCode"`
-	CmdHex       string             `json:"cmdHex"`
-	CmdName      string             `json:"cmdName"`
-	Direction    string             `json:"direction"`
-	IsReceipt    bool               `json:"isReceipt"`
-	PairedCmdHex string             `json:"pairedCmdHex,omitempty"`
-	SeqID        uint16             `json:"seqId"`
-	ChecksumAlgo string             `json:"checksumAlgo"`
-	ChecksumHex  string             `json:"checksumHex"`
-	Fields       []DecodedField     `json:"fields"`
-	Values       map[string]float64 `json:"decodedValues"`
-	GPS          GPSPoint           `json:"gps"`
-	ReceivedAt   time.Time          `json:"receivedAt"`
+	TemplateRevision int                `json:"templateRevision,omitempty"`
+	TemplateID       string             `json:"templateId"`
+	VersionType      string             `json:"versionType"`
+	RawBytes         []byte             `json:"-"`
+	RawHex           string             `json:"rawHex"`
+	FrameLen         int                `json:"frameLen"`
+	SlotCount        int                `json:"slotCount"`
+	HeaderHex        string             `json:"headerHex"`
+	TailHex          string             `json:"tailHex"`
+	DeviceAddr       string             `json:"deviceAddr"`
+	DeviceAddrID     uint16             `json:"deviceAddrId"`
+	CmdCode          uint16             `json:"cmdCode"`
+	CmdHex           string             `json:"cmdHex"`
+	CmdName          string             `json:"cmdName"`
+	Direction        string             `json:"direction"`
+	IsReceipt        bool               `json:"isReceipt"`
+	PairedCmdHex     string             `json:"pairedCmdHex,omitempty"`
+	SeqID            uint16             `json:"seqId"`
+	ChecksumAlgo     string             `json:"checksumAlgo"`
+	ChecksumHex      string             `json:"checksumHex"`
+	Fields           []DecodedField     `json:"fields"`
+	Values           map[string]float64 `json:"decodedValues"`
+	GPS              GPSPoint           `json:"gps"`
+	ReceivedAt       time.Time          `json:"receivedAt"`
 }
 
 // FrameSegment describes a byte range inside a frame for the visual protocol studio previewer.
@@ -217,6 +222,8 @@ type PreviewResult struct {
 
 // FrameAnomalyLog records rejected/resynchronized malformed packets with deterministic RecordUID for WAL idempotency.
 type FrameAnomalyLog struct {
+	DeviceAddr string    `json:"deviceAddr,omitempty"`
+	SiteID     int64     `json:"siteId,omitempty"`
 	ID         int64     `json:"id"`
 	RecordUID  string    `json:"recordUid"`
 	OccurredAt time.Time `json:"occurredAt"`

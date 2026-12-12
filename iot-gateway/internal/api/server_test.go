@@ -350,7 +350,7 @@ func TestV20Anonymous401SessionAuthRBACPaginationExportAndAntiBlindControl(t *te
 // - PATCH /api/v1/nocode/tables/:table/columns/:col rejects dataType change with 400 UNSUPPORTED_COLUMN_TYPE_CHANGE.
 // - /ws/realtime strictly rejects URL ?token= (401), accepts Cookie/Bearer, and immediately disconnects (<200ms)
 //   with RFC 6455 close code 4401 on logout, user deactivation, OR allowedSiteGroup change!
-// - /api/v1/health exposes exact ingestStats counters and version 2.0.1.
+// - /api/v1/health exposes exact ingestStats counters and version 2.0.2.
 func TestV201HardeningColdStartWSRevocationVerifyAdminAndColumnImmutability(t *testing.T) {
 	// 1. Cold-start fail-closed (EmptyUntilDBSynced=true) -> 503 AUTH_STORE_UNAVAILABLE
 	regCS := protocol.NewDefaultRegistry()
@@ -434,11 +434,11 @@ func TestV201HardeningColdStartWSRevocationVerifyAdminAndColumnImmutability(t *t
 		t.Fatalf("expected 400 UNSUPPORTED_COLUMN_TYPE_CHANGE, got %d: %s", recPatchCol.Code, recPatchCol.Body.String())
 	}
 
-	// /api/v1/health exposes version 2.0.1 & ingestStats (#8)
+	// /api/v1/health exposes version 2.0.2 & ingestStats (#8)
 	recH := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recH, httptest.NewRequest(http.MethodGet, "/api/v1/health", nil))
-	if !strings.Contains(recH.Body.String(), `"version":"2.0.1"`) || !strings.Contains(recH.Body.String(), `"ingestStats"`) || !strings.Contains(recH.Body.String(), `"framesReceivedTotal"`) {
-		t.Fatalf("health missing v2.0.1 / ingestStats: %s", recH.Body.String())
+	if !strings.Contains(recH.Body.String(), `"version":"2.0.2"`) || !strings.Contains(recH.Body.String(), `"ingestStats"`) || !strings.Contains(recH.Body.String(), `"framesReceivedTotal"`) {
+		t.Fatalf("health missing v2.0.2 / ingestStats: %s", recH.Body.String())
 	}
 
 	// Live WebSocket tests:

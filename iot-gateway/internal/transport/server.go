@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -89,6 +90,7 @@ func (w *udpSeqWindow) observe(seq uint16) (dup bool, outOfOrder bool, stats UDP
 
 // Config configures the dual TCP+UDP binary ingress server.
 type Config struct {
+	TCPKeepAlive         time.Duration
 	ListenAddr           string
 	Registry             *protocol.Registry
 	Guard                *SecurityGuard
@@ -113,6 +115,7 @@ type Server struct {
 	tcpConns    map[net.Conn]struct{}
 	udpTrackers map[string]*udpSeqWindow
 	closed      bool
+	stop        chan struct{}
 	wg          sync.WaitGroup
 }
 
@@ -136,8 +139,12 @@ func NewServer(cfg Config) *Server {
 	if cfg.UDPSessionTTL <= 0 {
 		cfg.UDPSessionTTL = 45 * time.Second
 	}
+	cfg.Guard.mu.Lock()
+	cfg.Guard.udpTTL = cfg.UDPSessionTTL
+	cfg.Guard.mu.Unlock()
 	return &Server{
 		cfg:         cfg,
+		stop:        make(chan struct{}),
 		sessions:    make(map[string]*peerSession),
 		tcpConns:    make(map[net.Conn]struct{}),
 		udpTrackers: make(map[string]*udpSeqWindow),
@@ -146,7 +153,12 @@ func NewServer(cfg Config) *Server {
 
 // Start binds both TCP and UDP sockets and starts non-blocking accept/read loops.
 func (s *Server) Start(ctx context.Context) error {
-	tcpLn, err := net.Listen("tcp", s.cfg.ListenAddr)
+	ka := s.cfg.TCPKeepAlive
+	if ka <= 0 {
+		ka = -1
+	}
+	lc := net.ListenConfig{KeepAlive: ka}
+	tcpLn, err := lc.Listen(ctx, "tcp", s.cfg.ListenAddr)
 	if err != nil {
 		return fmt.Errorf("listen tcp %s: %w", s.cfg.ListenAddr, err)
 	}
@@ -164,12 +176,16 @@ func (s *Server) Start(ctx context.Context) error {
 	s.tcpListener = tcpLn
 	s.udpConn = udpConn
 
-	s.wg.Add(2)
+	s.wg.Add(3)
+	go s.expireUDPLoop(ctx)
 	go s.acceptTCPLoop(ctx)
 	go s.readUDPLoop(ctx)
 	go func() {
-		<-ctx.Done()
-		_ = s.Close()
+		select {
+		case <-ctx.Done():
+			_ = s.Close()
+		case <-s.stop:
+		}
 	}()
 	return nil
 }
@@ -198,6 +214,7 @@ func (s *Server) Close() error {
 		return nil
 	}
 	s.closed = true
+	close(s.stop)
 	if s.tcpListener != nil {
 		_ = s.tcpListener.Close()
 	}
@@ -246,7 +263,7 @@ func (s *Server) SendToDeviceSession(deviceAddr string, requiredSessionID string
 	s.mu.RLock()
 	sess, ok := s.sessions[deviceAddr]
 	udpConn := s.udpConn
-	s.mu.RUnlock()
+	defer s.mu.RUnlock()
 
 	if !ok || sess == nil {
 		return fmt.Errorf("%w: no active transport session for terminal %s", ErrSessionMismatch, deviceAddr)
@@ -335,7 +352,7 @@ func (s *Server) handleTCPConn(ctx context.Context, conn net.Conn, remoteStr str
 	var boundDevices []string
 	defer func() {
 		_ = conn.Close()
-		s.cfg.Guard.ClearPeer("tcp:" + remoteStr)
+
 		var brokenDevices []string
 		s.mu.Lock()
 		delete(s.tcpConns, conn)
@@ -361,6 +378,9 @@ func (s *Server) handleTCPConn(ctx context.Context, conn net.Conn, remoteStr str
 	)
 	readBuf := make([]byte, 4096)
 	lastReadAt := time.Now().UTC()
+	authDeadline := lastReadAt.Add(5 * time.Second)
+	authenticated := !s.cfg.Guard.RequiresToken()
+	var authBuf []byte
 
 	pollStep := s.cfg.FrameAssemblyTimeout / 3
 	if pollStep < 50*time.Millisecond {
@@ -375,7 +395,20 @@ func (s *Server) handleTCPConn(ctx context.Context, conn net.Conn, remoteStr str
 			s.emitAnomaly(a)
 		}
 		for _, f := range frames {
+			if f.Direction != "uplink" && !f.IsReceipt {
+				continue
+			}
+			if f.IsReceipt {
+				if sid, ok := s.CurrentSessionID(f.DeviceAddr); !ok || sid != connSessionID {
+					s.rejectRoute(f, remoteStr, "tcp")
+					continue
+				}
+			}
 			oldSessionID := s.bindTCPSession(f.DeviceAddr, conn, remoteStr, connSessionID)
+			if oldSessionID == connSessionID {
+				s.rejectRoute(f, remoteStr, "tcp")
+				continue
+			}
 			if oldSessionID != "" && oldSessionID != connSessionID {
 				s.notifySessionBroken(f.DeviceAddr, oldSessionID)
 			}
@@ -397,20 +430,35 @@ func (s *Server) handleTCPConn(ctx context.Context, conn net.Conn, remoteStr str
 		_ = conn.SetReadDeadline(time.Now().Add(pollStep))
 		n, err := conn.Read(readBuf)
 		now := time.Now().UTC()
+		if !authenticated && !now.Before(authDeadline) {
+			s.rejectAuth(remoteStr, "tcp", "registration timeout")
+			return
+		}
 		if n > 0 {
 			lastReadAt = now
-			chunk := readBuf[:n]
-			rem, authed := s.cfg.Guard.ConsumeAuthPreface("tcp:"+remoteStr, chunk)
-			if !authed {
-				s.emitAnomaly(protocol.FrameAnomalyLog{
-					OccurredAt: now,
-					SourceAddr: remoteStr,
-					Transport:  "tcp",
-					Reason:     protocol.AnomalyAuthRejected,
-					RawHex:     protocol.FormatHexSpaced(chunk),
-					Detail:     "missing or invalid registration token on TCP connection",
-				})
-				return
+			rem := readBuf[:n]
+			if !authenticated {
+				// AUTH line may straddle reads or precede a frame in the same read.
+				newline := bytes.IndexByte(rem, '\n')
+				end := len(rem)
+				if newline >= 0 {
+					end = newline + 1
+				}
+				if len(authBuf)+end > authLineLimit {
+					s.rejectAuth(remoteStr, "tcp", "registration line too long")
+					return
+				}
+				authBuf = append(authBuf, rem[:end]...)
+				if newline < 0 {
+					continue
+				}
+				_, authenticated = s.cfg.Guard.ConsumeAuthPreface("tcp:"+remoteStr, authBuf)
+				authBuf = nil
+				if !authenticated {
+					s.rejectAuth(remoteStr, "tcp", "invalid registration")
+					return
+				}
+				rem = rem[end:]
 			}
 			if len(rem) > 0 {
 				frames, anomalies := decoder.PushAt(rem, now)
@@ -466,14 +514,7 @@ func (s *Server) readUDPLoop(ctx context.Context) {
 
 			rem, authed := s.cfg.Guard.ConsumeAuthPreface("udp:"+remoteStr, pkt)
 			if !authed {
-				s.emitAnomaly(protocol.FrameAnomalyLog{
-					OccurredAt: time.Now().UTC(),
-					SourceAddr: remoteStr,
-					Transport:  "udp",
-					Reason:     protocol.AnomalyAuthRejected,
-					RawHex:     protocol.FormatHexSpaced(pkt),
-					Detail:     "missing or invalid registration token on UDP datagram",
-				})
+				s.rejectAuth(remoteStr, "udp", "invalid registration")
 				continue
 			}
 			if len(rem) == 0 {
@@ -485,12 +526,27 @@ func (s *Server) readUDPLoop(ctx context.Context) {
 				s.emitAnomaly(a)
 			}
 			for _, f := range frames {
+				if f.Direction != "uplink" && !f.IsReceipt {
+					continue
+				}
+				if f.IsReceipt && !s.hasUDPSession(f.DeviceAddr, remoteStr) {
+					s.rejectRoute(f, remoteStr, "udp")
+					continue
+				}
 				addrCopy := *remoteAddr
 				sessionID, oldSessionID := s.bindUDPSession(f.DeviceAddr, &addrCopy, remoteStr)
+				if sessionID == "" {
+					s.rejectRoute(f, remoteStr, "udp")
+					continue
+				}
 				if oldSessionID != "" && oldSessionID != sessionID {
 					s.notifySessionBroken(f.DeviceAddr, oldSessionID)
 				}
-				dup, ooo, stats := s.observeUDPSeq(f.DeviceAddr, f.SeqID)
+				// ACKs and telemetry have independent sequence spaces.
+				dup, ooo, stats := false, false, s.GetUDPStats(f.DeviceAddr)
+				if !f.IsReceipt {
+					dup, ooo, stats = s.observeUDPSeq(f.DeviceAddr, f.SeqID)
+				}
 				if s.cfg.OnFrame != nil {
 					s.cfg.OnFrame(f, FrameIngressMeta{
 						Transport:        "udp",
@@ -526,7 +582,12 @@ func (s *Server) bindTCPSession(deviceAddr string, conn net.Conn, remoteStr stri
 			prev.mu.Unlock()
 			return ""
 		}
+		// A second live TCP peer cannot steal the device's downlink.
+		if prev.transport == "tcp" || (now.Sub(prev.updatedAt) <= s.cfg.UDPSessionTTL && !sameHost(prev.remoteStr, remoteStr)) {
+			return connSessionID
+		}
 		oldSessionID = prev.sessionID
+		delete(s.udpTrackers, deviceAddr)
 	}
 	s.sessions[deviceAddr] = &peerSession{
 		sessionID:  connSessionID,
@@ -545,6 +606,10 @@ func (s *Server) bindUDPSession(deviceAddr string, addr *net.UDPAddr, remoteStr 
 	defer s.mu.Unlock()
 	if prev, ok := s.sessions[deviceAddr]; ok && prev != nil {
 		prev.mu.Lock()
+		if prev.transport == "tcp" || (now.Sub(prev.updatedAt) <= s.cfg.UDPSessionTTL && !sameHost(prev.remoteStr, remoteStr)) {
+			prev.mu.Unlock()
+			return "", ""
+		}
 		samePeer := prev.transport == "udp" && prev.remoteStr == remoteStr && now.Sub(prev.updatedAt) <= s.cfg.UDPSessionTTL
 		if samePeer {
 			prev.updatedAt = now
@@ -555,6 +620,7 @@ func (s *Server) bindUDPSession(deviceAddr string, addr *net.UDPAddr, remoteStr 
 		oldSessionID = prev.sessionID
 		prev.mu.Unlock()
 	}
+	delete(s.udpTrackers, deviceAddr)
 	sessionID = fmt.Sprintf("udp-%d-%s", s.sessionSeq.Add(1), remoteStr)
 	s.sessions[deviceAddr] = &peerSession{
 		sessionID:  sessionID,
@@ -603,4 +669,61 @@ func appendUnique(list []string, val string) []string {
 		}
 	}
 	return append(list, val)
+}
+
+func sameHost(a, b string) bool {
+	x, _, err1 := net.SplitHostPort(a)
+	y, _, err2 := net.SplitHostPort(b)
+	return err1 == nil && err2 == nil && x == y
+}
+
+func (s *Server) rejectAuth(remote, transport, detail string) {
+	// Registration packets contain credentials, never log their wire bytes.
+	s.emitAnomaly(protocol.FrameAnomalyLog{OccurredAt: time.Now().UTC(), Transport: transport, SourceAddr: remote, Reason: protocol.AnomalyAuthRejected, Detail: detail})
+}
+func (s *Server) rejectRoute(f *protocol.DecodedFrame, remote, transport string) {
+	s.emitAnomaly(protocol.FrameAnomalyLog{DeviceAddr: f.DeviceAddr, OccurredAt: time.Now().UTC(), Transport: transport, SourceAddr: remote, Reason: protocol.AnomalyBindingMismatch, Detail: "inactive or conflicting peer for " + f.DeviceAddr})
+}
+
+func (s *Server) hasUDPSession(addr, remote string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p := s.sessions[addr]
+	return p != nil && p.transport == "udp" && p.remoteStr == remote && time.Since(p.updatedAt) <= s.cfg.UDPSessionTTL
+}
+
+func (s *Server) expireUDPLoop(ctx context.Context) {
+	defer s.wg.Done()
+	tick := time.NewTicker(min(time.Second, max(10*time.Millisecond, s.cfg.UDPSessionTTL/4)))
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.stop:
+			return
+		case now := <-tick.C:
+			var expired []*peerSession
+			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				return
+			}
+			for addr, p := range s.sessions {
+				if p.transport == "udp" && now.Sub(p.updatedAt) > s.cfg.UDPSessionTTL {
+					delete(s.sessions, addr)
+					delete(s.udpTrackers, addr)
+					expired = append(expired, p)
+				}
+			}
+			s.mu.Unlock()
+			for _, p := range expired {
+				s.notifySessionBroken(p.deviceAddr, p.sessionID)
+			}
+			g := s.cfg.Guard
+			g.mu.Lock()
+			g.expireLocked(now)
+			g.mu.Unlock()
+		}
+	}
 }
