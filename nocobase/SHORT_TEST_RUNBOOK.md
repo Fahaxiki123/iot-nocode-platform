@@ -29,6 +29,8 @@ node deploy/ops/check-compose.mjs
 
 [检查脚本](../deploy/ops/check-compose.mjs)会验证 HTTPS、管理员登录、代理路由和部分数据库授权。它不代替使用旧门户自身账号登录并核对已有业务数据。
 
+容器与网关都请求 `/nocobase/api/__health_check`，仅在 HTTP 200 且响应正文为 `ok` 时认为应用就绪。检查依据见 [NocoBase v1.6.15 服务端](https://github.com/nocobase/nocobase/blob/v1.6.15/packages/core/server/src/gateway/index.ts#L239-L265)。网关每 10 秒更新状态，若刚启停旧服务，请等一次轮询再刷新门户。
+
 ## 数据与权限
 
 - 用管理员在统一工作台新建业务表、增加测点列并保存映射。在旧门户核对允许查看的内容。当前版本不支持由旧门户直接改动平台业务结构。

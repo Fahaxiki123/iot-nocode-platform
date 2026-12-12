@@ -72,9 +72,16 @@ jobs:
           export IOT_UI_TEST_ADMIN_PASSWORD="$(sed -n 's/^BOOTSTRAP_ADMIN_PASSWORD=//p' .env)"
           node web-portal/tests/live-vue.mjs
       - name: Check optional legacy service and read-only business access
+        id: legacy
         run: |
           docker compose --profile legacy-nocobase up --no-build --wait --wait-timeout 360
           node deploy/ops/check-compose.mjs --legacy
+      - name: Report failed legacy probes without printing environment values
+        if: failure() && steps.legacy.outcome == 'failure'
+        run: |
+          docker compose --profile legacy-nocobase ps -a
+          docker inspect --format '{{range .State.Health.Log}}{{println .ExitCode .Output}}{{end}}' iot-nocobase-app
+          docker logs --tail 300 iot-nocobase-app 2>&1 | grep -Eio '(permission denied for (schema|table|database|sequence|relation|function) [a-z_0-9]+|must be owner of [a-z_ ]+|ECONNREFUSED|EACCES|ENOTFOUND|MODULE_NOT_FOUND|Sequelize[A-Za-z]+Error|relation "[a-z_0-9]+" (already exists|does not exist)|password authentication failed)' | sort -u || true
       - name: Confirm rollback to default services
         run: |
           docker compose --profile legacy-nocobase stop nocobase-app

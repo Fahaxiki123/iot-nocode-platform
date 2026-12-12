@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"errors"
-	"iot-gateway/internal/auth"
-	"iot-gateway/internal/storage"
+	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"iot-gateway/internal/auth"
+	"iot-gateway/internal/storage"
 )
 
 func checkProduction(cfg storage.MultiRolePGConfigs, secret, bootstrap string) error {
@@ -26,6 +28,24 @@ func checkProduction(cfg storage.MultiRolePGConfigs, secret, bootstrap string) e
 	return nil
 }
 
+// The static page is served by nginx even while the application is starting.
+func legacyReady(ctx context.Context, client *http.Client, base string) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+"/nocobase/api/__health_check", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 32))
+	return err == nil && len(body) < 32 && strings.TrimSpace(string(body)) == "ok"
+}
+
 // Legacy service discovery never blocks the gateway's readiness check.
 func legacyProbe(ctx context.Context, base string) func() bool {
 	var enabled atomic.Bool
@@ -35,15 +55,7 @@ func legacyProbe(ctx context.Context, base string) func() bool {
 			ticker := time.NewTicker(10 * time.Second)
 			defer ticker.Stop()
 			for {
-				req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+"/nocobase/", nil)
-				if err != nil {
-					return
-				}
-				resp, err := client.Do(req)
-				enabled.Store(err == nil && resp.StatusCode >= 200 && resp.StatusCode < 400)
-				if resp != nil {
-					resp.Body.Close()
-				}
+				enabled.Store(legacyReady(ctx, &client, base))
 				select {
 				case <-ctx.Done():
 					return

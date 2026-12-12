@@ -61,10 +61,22 @@ services:
       - ./nocobase:/app/nocobase/bootstrap:ro
     expose: ["80"]
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:80/nocobase/ || wget -q -O /dev/null http://127.0.0.1:80/api/__health"]
-      interval: 15s
+      # Use the app runtime and the same route checked by the gateway.
+      test:
+        - CMD
+        - node
+        - -e
+        - |
+          fetch('http://127.0.0.1/nocobase/api/__health_check', {
+            signal: AbortSignal.timeout(4000), redirect: 'manual'
+          }).then(async res => {
+            const ready = res.status === 200 && (await res.text()).trim() === 'ok';
+            console.log('NocoBase API:', res.status, 'ready:', ready);
+            process.exitCode = ready ? 0 : 1;
+          }).catch(err => { console.error(err.name); process.exitCode = 1; });
+      interval: 10s
       timeout: 5s
-      retries: 10
+      retries: 15
       start_period: 40s
     networks: [iot_internal]
 
